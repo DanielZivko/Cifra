@@ -39,12 +39,15 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
       const store = useCifraStore.getState();
       const mod = e.metaKey || e.ctrlKey;
 
-      // Read-Only Visualization / Stage Mode: block all edits, allow Esc + Prev/Next song!
+      // Read-Only Visualization / Stage Mode: block all edits, allow Esc, Space (Play/Pause) & Prev/Next song!
       if (store.focusMode) {
         if (isInputFocused(e.target)) return;
         if (e.key === 'Escape') {
           e.preventDefault();
           store.toggleFocusMode();
+        } else if (e.code === 'Space') {
+          e.preventDefault();
+          audioController?.togglePlayPause();
         } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
           e.preventDefault();
           store.stepActiveSongInSetlist(1);

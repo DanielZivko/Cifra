@@ -989,4 +989,54 @@ describe('Cifra App UI & KeyEngine integration', () => {
       .setlists.find((sl) => sl.name === 'Setlist iReal UI');
     expect(mergedSetlist?.entries).toHaveLength(2);
   });
+
+  it('renders StageViewBar at top, compact StageMiniPlayer at bottom, and auto-transposes audio pitch with Stage key (D -> E = +2 st)', () => {
+    const { container } = render(<App />);
+
+    // Set song key to D major with linked audio and switch into Visualization Mode (focusMode = true)
+    act(() => {
+      const st = useCifraStore.getState();
+      st.updateMeta({ key: 'D' });
+      st.setAudioConfig({
+        sourceType: 'local',
+        url: '',
+        localFileName: 'samba-em-re.mp3',
+        localAudioId: 'audio_test_d',
+      });
+      st.updateAudioRuntime({ durationMs: 180000, currentTimeMs: 15000, ready: true, isPlaying: false });
+      if (!st.focusMode) {
+        st.toggleFocusMode();
+      }
+    });
+
+    const topBar = screen.getByTestId('stage-top-bar');
+    const mainCanvas = container.querySelector('main')!;
+    const miniPlayer = screen.getByTestId('stage-mini-player');
+
+    // Verify vertical order: StageViewBar (top) -> main sheet canvas -> StageMiniPlayer (bottom)
+    expect(topBar.compareDocumentPosition(mainCanvas) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(mainCanvas.compareDocumentPosition(miniPlayer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Verify StageMiniPlayer has ONLY Restart (left of Play/Pause), unified Play/Pause, and Progress Slider
+    const restartBtn = within(miniPlayer).getByRole('button', { name: 'Voltar ao começo' });
+    const playBtn = within(miniPlayer).getByRole('button', { name: 'Tocar áudio' });
+    const slider = within(miniPlayer).getByRole('slider', { name: 'Progresso do áudio' });
+    expect(within(miniPlayer).getAllByRole('button')).toHaveLength(2);
+    expect(restartBtn.compareDocumentPosition(playBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(slider).toBeTruthy();
+    expect(screen.queryByTestId('stage-audio-pitch-badge')).toBeNull();
+
+    // Transpose from D major to E major (+2 semitones / +1 tom acima) via top StageViewBar!
+    fireEvent.click(within(topBar).getByRole('button', { name: 'Selecionar tonalidade' }));
+    fireEvent.click(screen.getByRole('option', { name: 'E' }));
+
+    expect(useCifraStore.getState().stageTransposeSemitones).toBe(2);
+    const pitchBadge = screen.getByTestId('stage-audio-pitch-badge');
+    expect(pitchBadge.textContent).toBe('+2 st');
+
+    // Returning to Original resets transposition to 0 semitones
+    fireEvent.click(within(topBar).getByTitle('Voltar ao tom original'));
+    expect(useCifraStore.getState().stageTransposeSemitones).toBe(0);
+    expect(screen.queryByTestId('stage-audio-pitch-badge')).toBeNull();
+  });
 });

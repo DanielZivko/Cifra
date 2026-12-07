@@ -198,6 +198,7 @@ interface AppSliderProps {
   value: number;
   onChange: (value: number) => void;
   ariaLabel?: string;
+  disabled?: boolean;
   className?: string;
 }
 
@@ -212,6 +213,7 @@ export const AppSlider: React.FC<AppSliderProps> = ({
   value,
   onChange,
   ariaLabel,
+  disabled = false,
   className = 'w-full',
 }) => {
   const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
@@ -223,9 +225,10 @@ export const AppSlider: React.FC<AppSliderProps> = ({
       max={max}
       step={step}
       value={value}
+      disabled={disabled}
       onChange={(e) => onChange(Number(e.target.value))}
       style={{ '--slider-pct': `${pct}%` } as React.CSSProperties}
-      className={`cifra-slider ${className}`}
+      className={`cifra-slider disabled:opacity-40 disabled:cursor-not-allowed ${className}`}
     />
   );
 };

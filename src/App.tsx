@@ -4,6 +4,7 @@ import { useCifraStore } from './store/useCifraStore';
 import { cifraDb } from './store/db';
 import { isNativeMacApp } from './platform/tauriBridge';
 import { CifraAudioController } from './audio/audioController';
+import { useSongAudioLoader } from './audio/useSongAudioLoader';
 import {
   attachLocalAudioFileToActiveSong,
   isSupportedAudioFile,
@@ -14,6 +15,7 @@ import { Toolbar } from './ui/components/Toolbar';
 import { Inspector } from './ui/components/Inspector';
 import { PlayerDock } from './ui/components/PlayerDock';
 import { StageViewBar } from './ui/components/StageViewBar';
+import { StageMiniPlayer } from './ui/components/StageMiniPlayer';
 import { UpdateCheckButton } from './ui/components/UpdateCheckButton';
 import { SheetCanvas } from './ui/sheet/SheetCanvas';
 import {
@@ -134,6 +136,14 @@ export const App: React.FC = () => {
     };
   }, [initLibrary]);
 
+  // Keep saved song audio loaded across BOTH Visualization Mode & Editor Mode
+  useSongAudioLoader(audioRef.current);
+
+  // Automatic real-time audio pitch transposition in Visualization Mode matching the visual key!
+  useEffect(() => {
+    audioRef.current?.setPitchSemitones(focusMode ? stageTransposeSemitones : 0);
+  }, [focusMode, stageTransposeSemitones]);
+
   // Global ultra-fast keyboard engine
   useKeyEngine(audioRef.current);
 
@@ -233,10 +243,15 @@ export const App: React.FC = () => {
     </div>
   ) : null;
 
-  // Read-Only Visualization / Stage Mode: fit-to-screen cropped chord sheet + toggleable left songs/setlists drawer + minimalist bottom stage bar + discreet top-right update button!
+  // Read-Only Visualization / Stage Mode: top stage bar + fit-to-screen cropped chord sheet + toggleable left songs/setlists drawer + compact bottom mini player!
   if (focusMode) {
     return (
       <div className="relative flex h-[100dvh] w-screen flex-col gap-2 sm:gap-3 bg-[#262626] p-2 sm:p-3 overflow-hidden select-none">
+        <StageViewBar
+          sidebarOpen={stageSidebarOpen}
+          onToggleSidebar={() => setStageSidebarOpen((v) => !v)}
+        />
+
         <div className="relative flex min-h-0 flex-1 gap-3">
           {/* Setlists panel: docked left on desktop (default open), slide-over drawer on mobile phones */}
           {stageSidebarOpen && (
@@ -277,10 +292,7 @@ export const App: React.FC = () => {
           </main>
         </div>
 
-        <StageViewBar
-          sidebarOpen={stageSidebarOpen}
-          onToggleSidebar={() => setStageSidebarOpen((v) => !v)}
-        />
+        <StageMiniPlayer audioController={audioRef.current} />
         {dropOverlay}
         {toastMessage && (
           <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#1e1e1e]/95 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-xl ring-1 ring-amber-400/35 backdrop-blur">

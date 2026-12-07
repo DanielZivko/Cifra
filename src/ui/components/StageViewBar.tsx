@@ -12,9 +12,9 @@ interface StageViewBarProps {
 }
 
 /**
- * Minimalist bottom bar shown exclusively in Read-Only Visualization / Stage Mode:
+ * Minimalist top bar shown exclusively in Read-Only Visualization / Stage Mode:
  * - Toggleable Músicas / Setlists drawer on the left
- * - Live Key Selector (non-destructive transposition + -1/+1 semitone)
+ * - Live Key Selector (non-destructive transposition + -1/+1 semitone, synced with audio pitch)
  * - Subtle blinking BPM beat indicator
  * - Previous / Next song in setlist
  * - Exit Visualization Mode (Esc)
@@ -93,7 +93,10 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   const hasMultipleSongs = setlistSongs.length > 1;
 
   return (
-    <footer className="shrink-0 mx-auto w-full max-w-[920px] rounded-2xl bg-[#2f2f2f]/95 px-2.5 sm:px-4 py-1.5 sm:py-2 text-neutral-100 shadow-2xl ring-1 ring-white/10 backdrop-blur">
+    <header
+      data-testid="stage-top-bar"
+      className="relative z-30 shrink-0 mx-auto w-full max-w-[920px] rounded-2xl bg-[#2f2f2f]/95 px-2.5 sm:px-4 py-1.5 sm:py-2 text-neutral-100 shadow-2xl ring-1 ring-white/10 backdrop-blur"
+    >
       <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-3">
         {/* Far Left: Expand / Collapse Songs & Setlists Sidebar + Live Key Selection (Tom) */}
         <div className="flex items-center gap-2">
@@ -131,7 +134,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
             ariaLabel="Selecionar tonalidade"
             value={String(effectiveSemitone)}
             onChange={(val) => handleSelectTargetSemitone(Number(val))}
-            placement="top"
+            placement="bottom"
             align="left"
             menuWidthClass="w-[184px]"
             groups={[
@@ -247,6 +250,6 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
           <span>Editor</span>
         </button>
       </div>
-    </footer>
+    </header>
   );
 };
