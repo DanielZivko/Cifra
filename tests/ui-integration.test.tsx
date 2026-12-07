@@ -273,6 +273,45 @@ describe('Cifra App UI & KeyEngine integration', () => {
     );
   });
 
+  it('applies unfolded Linear View permanently via "Aplicar" button (removing all repeats, voltas, D.S./Coda, %/ //) with Undo support', () => {
+    render(<App />);
+    const origSong = useCifraStore.getState().getActiveSong();
+    const origLen = origSong.measures.length;
+
+    // Add a D.S. al Coda text annotation and nav marker to ensure they are completely stripped too
+    act(() => {
+      const st = useCifraStore.getState();
+      st.toggleMeasureNavMarker(0, 'segno');
+      st.addAnnotation(origLen - 1, 'D.S. al Coda', 'above');
+    });
+
+    fireEvent.click(screen.getByLabelText('Alternar visão linear'));
+    const banner = screen.getByTestId('linear-view-banner');
+    const applyBtn = within(banner).getByTestId('linear-view-apply-btn');
+    expect(applyBtn.textContent?.trim()).toBe('Aplicar');
+
+    fireEvent.click(applyBtn);
+
+    // Exits preview mode and materializes all unfolded bars permanently without any form symbols!
+    expect(useCifraStore.getState().linearView).toBe(false);
+    const appliedSong = useCifraStore.getState().getActiveSong();
+    expect(appliedSong.measures.length).toBeGreaterThan(origLen);
+    for (const m of appliedSong.measures) {
+      expect(m.leftBarline).not.toBe('repeat-start');
+      expect(m.rightBarline).not.toBe('repeat-end');
+      expect(m.volta).toBeUndefined();
+      expect(m.navMarkers).toBeUndefined();
+      expect(m.repeatSymbol).toBeUndefined();
+      expect(m.annotations.some((a) => /D\.S\. al Coda/i.test(a.text))).toBe(false);
+    }
+
+    // Undo cleanly restores the original compact chart with symbols!
+    act(() => {
+      useCifraStore.getState().undo();
+    });
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(origLen);
+  });
+
   it('opens D.C. and D.S. complement popovers (al Fine, al Coda, 2x–4x) and renders them on the SVG sheet', () => {
     const { container } = render(<App />);
 

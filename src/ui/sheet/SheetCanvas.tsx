@@ -354,6 +354,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const applySuggestion = useCifraStore((s) => s.applySuggestion);
   const dismissSuggestion = useCifraStore((s) => s.dismissSuggestion);
   const toggleLinearView = useCifraStore((s) => s.toggleLinearView);
+  const expandChartToLinear = useCifraStore((s) => s.expandChartToLinear);
   const showToast = useCifraStore((s) => s.showToast);
 
   const song = useMemo(
@@ -1506,9 +1507,18 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
             <button
               type="button"
               onClick={toggleLinearView}
-              className="rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-neutral-950 hover:bg-amber-300 transition"
+              className="rounded-full bg-amber-400 px-2.5 py-0.5 text-[10px] font-semibold text-neutral-950 hover:bg-amber-300 transition"
             >
               Voltar p/ símbolos
+            </button>
+            <button
+              type="button"
+              data-testid="linear-view-apply-btn"
+              title="Aplicar esta cifra aberta de forma permanente (remove retornellos, voltas, D.S./D.C., Coda e %/ //)"
+              onClick={expandChartToLinear}
+              className="rounded-full bg-emerald-400 px-2.5 py-0.5 text-[10px] font-semibold text-neutral-950 hover:bg-emerald-300 transition"
+            >
+              Aplicar
             </button>
           </div>
         )}

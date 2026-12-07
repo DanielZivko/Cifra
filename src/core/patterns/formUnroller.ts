@@ -217,6 +217,41 @@ export function getFormRealBarStats(measures: Measure[]): FormRealBarStats {
   };
 }
 
+function stripNavigationAnnotations(annotations: Measure['annotations']): Measure['annotations'] {
+  const out: Measure['annotations'] = [];
+  for (const ann of annotations) {
+    const raw = ann.text ?? '';
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+
+    // Remove pure navigation/form labels like "Fine", "To Coda", "Coda", "Al Coda"
+    if (/^(?:fine|to\s+coda|al\s+coda|coda|segno|dal\s+segno|da\s+capo)\.?$/i.test(trimmed)) {
+      continue;
+    }
+
+    const navJump = parseNavJumpText(raw);
+    if (navJump) {
+      const rest = navJump.trailing.replace(/^[\s\-–—:,;]+/, '').trim();
+      if (rest) {
+        out.push({ ...ann, text: rest });
+      }
+      continue;
+    }
+
+    const repCount = parseRepeatCountText(raw);
+    if (repCount) {
+      const rest = repCount.trailing.replace(/^[\s\-–—:,;]+/, '').trim();
+      if (rest) {
+        out.push({ ...ann, text: rest });
+      }
+      continue;
+    }
+
+    out.push(ann);
+  }
+  return out;
+}
+
 /**
  * Builds a non-destructive linear view of a SongDocument, resolving all repeats ({: :}),
  * voltas (1..4), D.S./D.C., Segno/Coda, and local repeat symbols (% and //) while preserving
@@ -257,6 +292,8 @@ export function buildLinearViewSong(song: SongDocument): {
       i > 0 && (effTs.beats !== prevEffTs.beats || effTs.beatType !== prevEffTs.beatType);
     prevEffTs = effTs;
 
+    const cleanAnns = stripNavigationAnnotations(src.annotations);
+
     linearMeasures.push({
       id: `lin_${i}_${src.id}`,
       section: src.section,
@@ -265,7 +302,7 @@ export function buildLinearViewSong(song: SongDocument): {
       timeSignature: meterChanged ? { ...effTs } : i === 0 ? src.timeSignature : undefined,
       widthScale: src.widthScale,
       slots: resolvedSlots.map((s, sIdx) => ({ ...s, id: `lin_${i}_s_${sIdx}` })),
-      annotations: src.annotations.map((a, aIdx) => ({ ...a, id: `lin_${i}_a_${aIdx}` })),
+      annotations: cleanAnns.map((a, aIdx) => ({ ...a, id: `lin_${i}_a_${aIdx}` })),
       rhythmAnnotations: src.rhythmAnnotations?.map((r, rIdx) => ({
         ...r,
         id: `lin_${i}_r_${rIdx}`,
@@ -281,6 +318,25 @@ export function buildLinearViewSong(song: SongDocument): {
     },
     steps,
   };
+}
+
+/**
+ * Materializes the exact unfolded Linear View into permanent editable Measure[] with fresh IDs,
+ * completely removing all repeat barlines, voltas, D.S./D.C., Segno, Coda, To Coda, Fine, % and //.
+ */
+export function materializeLinearMeasures(song: SongDocument): Measure[] {
+  const { linearSong } = buildLinearViewSong(song);
+  return linearSong.measures.map((m) => ({
+    ...m,
+    id: genId('m'),
+    slots: m.slots.map((s) => ({ ...s, id: genId('slot') })),
+    annotations: m.annotations.map((a) => ({ ...a, id: genId('ann') })),
+    rhythmAnnotations: m.rhythmAnnotations?.map((r) => ({
+      ...r,
+      id: genId('rhy'),
+      events: r.events.map((ev) => ({ ...ev, id: genId('rev') })),
+    })),
+  }));
 }
 
 /**

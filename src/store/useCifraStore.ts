@@ -58,8 +58,8 @@ import {
   type PatternSuggestion,
 } from '../core/patterns/patternEngine';
 import {
-  expandToLinearMeasures,
   getFormRealBarStats,
+  materializeLinearMeasures,
   unrollForm,
 } from '../core/patterns/formUnroller';
 import {
@@ -3084,10 +3084,19 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     expandChartToLinear: () => {
       commitSongChange((draft) => {
-        draft.measures = expandToLinearMeasures(draft.measures);
+        draft.measures = materializeLinearMeasures(draft);
       });
-      set({ cursor: { measureIndex: 0, slotIndex: 0 } });
-      get().showToast('Cifra expandida para visão linear completa');
+      const count = get().getActiveSong().measures.length;
+      set({
+        linearView: false,
+        cursor: { measureIndex: 0, slotIndex: 0 },
+        selection: null,
+        inlineTextEdit: null,
+        ghostSectionPaste: null,
+      });
+      get().showToast(
+        `Visão linear aplicada (${count} compassos abertos — Ctrl+Z para desfazer)`,
+      );
     },
 
     undo: () => {
