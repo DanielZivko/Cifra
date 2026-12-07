@@ -1,4 +1,4 @@
-import type { BeatSyncMap, Measure, TimeSignature } from '../model/types';
+import type { BeatSyncMap, Measure, SongDocument, TimeSignature } from '../model/types';
 import { getEffectiveTimeSignature } from '../model/defaults';
 import { unrollForm } from '../patterns/formUnroller';
 
@@ -314,4 +314,22 @@ export function estimateBpm(map: BeatSyncMap | undefined, beatsPerBar: number): 
   if (totalMs <= 0) return null;
   const avgBeatMs = totalMs / (beatTimes.length - 1);
   return Math.round(60000 / avgBeatMs);
+}
+
+/**
+ * Resolves the effective BPM of a song:
+ * - Uses the user's explicit manual `song.meta.bpm` whenever set.
+ * - Otherwise automatically falls back to the average BPM of the song's audio BeatSyncMap!
+ */
+export function getEffectiveSongBpm(
+  song: Pick<SongDocument, 'meta' | 'audio'>,
+): { bpm: number | undefined; fromSync: boolean } {
+  if (song.meta.bpm !== undefined && song.meta.bpm > 0) {
+    return { bpm: song.meta.bpm, fromSync: false };
+  }
+  const syncBpm = estimateBpm(song.audio?.syncMap, song.meta.timeSignature.beats);
+  if (syncBpm !== null && syncBpm > 0 && syncBpm <= 320) {
+    return { bpm: syncBpm, fromSync: true };
+  }
+  return { bpm: undefined, fromSync: false };
 }

@@ -9,6 +9,7 @@ import type {
   TimeSignature,
 } from '../model/types';
 import { createSlotsForTimeSignature, genId } from '../model/defaults';
+import { getEffectiveSongBpm } from '../sync/beatSyncEngine';
 import { parseChord } from '../chord/chordEngine';
 
 function escXml(str: string): string {
@@ -138,8 +139,9 @@ export function exportToMusicXml(song: SongDocument): string {
   lines.push('    </encoding>');
   lines.push('    <miscellaneous>');
   lines.push(`      <miscellaneous-field name="genre">${escXml(meta.genre)}</miscellaneous-field>`);
-  if (meta.bpm && meta.bpm > 0) {
-    lines.push(`      <miscellaneous-field name="cifra-bpm">${meta.bpm}</miscellaneous-field>`);
+  const effectiveBpm = getEffectiveSongBpm(song).bpm;
+  if (effectiveBpm && effectiveBpm > 0) {
+    lines.push(`      <miscellaneous-field name="cifra-bpm">${effectiveBpm}</miscellaneous-field>`);
   }
   lines.push(`      <miscellaneous-field name="cifra-bars-per-system">${meta.barsPerSystem}</miscellaneous-field>`);
   if (meta.measureWidthScale && meta.measureWidthScale !== 1) {
@@ -235,8 +237,8 @@ export function exportToMusicXml(song: SongDocument): string {
     }
 
     // Standard MusicXML tempo element on measure 1
-    if (idx === 0 && meta.bpm && meta.bpm > 0) {
-      lines.push(`      <sound tempo="${meta.bpm}"/>`);
+    if (idx === 0 && effectiveBpm && effectiveBpm > 0) {
+      lines.push(`      <sound tempo="${effectiveBpm}"/>`);
     }
 
     // Rehearsal section badge ([A], [B], [In], ...)

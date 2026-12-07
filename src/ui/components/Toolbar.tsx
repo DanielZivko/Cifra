@@ -23,6 +23,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { UpdateCheckButton } from './UpdateCheckButton';
+import { AppSlider } from './CustomControls';
 import { useCifraStore } from '../../store/useCifraStore';
 import {
   computeKeyTransposition,
@@ -1045,15 +1046,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           title="Zoom da página (Ctrl + Scroll · clique na % para 100%)"
         >
           <ZoomIn className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
-          <input
-            type="range"
-            aria-label="Zoom da página"
+          <AppSlider
+            ariaLabel="Zoom da página"
             min={0.6}
             max={2.0}
             step={0.05}
             value={sheetZoom}
-            onChange={(e) => setSheetZoom(Number(e.target.value))}
-            className="h-1 w-14 sm:w-16 cursor-pointer accent-amber-400"
+            onChange={(val) => setSheetZoom(val)}
+            className="w-14 sm:w-16"
           />
           <button
             type="button"

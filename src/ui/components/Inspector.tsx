@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CornerDownLeft } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
 import { GENRE_TEMPLATES, getSetlistEntries } from '../../core/model/defaults';
 import {
@@ -8,8 +9,28 @@ import {
   MINOR_KEY_OPTIONS,
 } from '../../core/chord/chordEngine';
 import { layoutSongScene } from '../../core/render/layoutEngine';
+import { getEffectiveSongBpm } from '../../core/sync/beatSyncEngine';
 import { recordTapTempoClick } from '../../core/sync/tapTempo';
 import type { ChordStyle, TimeSignature } from '../../core/model/types';
+import { AppSelect, AppSlider } from './CustomControls';
+import {
+  BarlineDoubleLeftIcon,
+  BarlineDoubleRightIcon,
+  BarlineFinalIcon,
+  BarlineSingleIcon,
+  CodaIcon,
+  DiamondIcon,
+  FermataIcon,
+  OneBarRepeatIcon,
+  RepeatEndIcon,
+  RepeatStartIcon,
+  SecondaryChordIcon,
+  SegnoIcon,
+  SpaceAboveIcon,
+  TimeSigIcon,
+  TwoBarRepeatIcon,
+  VoltaIcon,
+} from './MusicalIcons';
 
 const TIME_SIGNATURES: Array<{ label: string; value: TimeSignature }> = [
   { label: '2/4', value: { beats: 2, beatType: 4 } },
@@ -22,45 +43,6 @@ const TIME_SIGNATURES: Array<{ label: string; value: TimeSignature }> = [
   { label: '9/8', value: { beats: 9, beatType: 8 } },
   { label: '12/8', value: { beats: 12, beatType: 8 } },
 ];
-
-/** Authentic musical Coda vector icon (crosshairs extending cleanly outside oval) */
-const CodaIcon: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }) => (
-  <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
-    <ellipse cx="10" cy="10" rx="5.2" ry="6.2" stroke="currentColor" strokeWidth="1.7" />
-    <line x1="10" y1="1.6" x2="10" y2="18.4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-    <line x1="2.2" y1="10" x2="17.8" y2="10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-  </svg>
-);
-
-/** Authentic musical Segno vector icon (calligraphic S + diagonal slash + two side dots) */
-const SegnoIcon: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }) => (
-  <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
-    <path
-      d="M13.3 5.2C12.3 3.4 9.0 3.2 7.6 4.9C6.4 6.3 7.2 8.2 9.7 9.4C12.3 10.6 13.6 12.2 12.6 14.4C11.7 16.4 8.2 16.8 6.7 14.8"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-    />
-    <circle cx="13.5" cy="5.5" r="1.0" fill="currentColor" />
-    <circle cx="6.5" cy="14.5" r="1.0" fill="currentColor" />
-    <line x1="4.2" y1="16.4" x2="15.8" y2="3.6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-    <circle cx="4.8" cy="9.4" r="1.35" fill="currentColor" />
-    <circle cx="15.2" cy="10.6" r="1.35" fill="currentColor" />
-  </svg>
-);
-
-/** Authentic musical Fermata vector icon (clean arch + centered dot) */
-const FermataIcon: React.FC<{ className?: string }> = ({ className = 'h-4 w-4' }) => (
-  <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
-    <path
-      d="M3 13.5C4.5 6.8 15.5 6.8 17 13.5"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-    />
-    <circle cx="10" cy="12.6" r="1.5" fill="currentColor" />
-  </svg>
-);
 
 export const Inspector: React.FC = () => {
   const songs = useCifraStore((s) => s.songs);
@@ -120,12 +102,16 @@ export const Inspector: React.FC = () => {
   );
   const [keyChangeMode, setKeyChangeMode] = useState<'nominal' | 'transpose'>('transpose');
 
+  // Effective BPM: manual song.meta.bpm when set, otherwise auto average BPM from synced audio!
+  const { bpm, fromSync: bpmFromSync } = useMemo(() => getEffectiveSongBpm(song), [song]);
+  const [bpmEditing, setBpmEditing] = useState(false);
+  const [bpmDraft, setBpmDraft] = useState('');
+
   // Tap Tempo state (average of last 4 clicks; resets after 2s idle) + subtle visual beat blinker
   const tapTimestampsRef = useRef<number[]>([]);
   const [blinkEnabled, setBlinkEnabled] = useState(true);
   const [beatFlash, setBeatFlash] = useState(false);
   const [blinkEpoch, setBlinkEpoch] = useState(0);
-  const bpm = song.meta.bpm;
 
   // D.S. / D.C. / Repeat-End popover state
   const [navJumpPopover, setNavJumpPopover] = useState<'ds' | 'dc' | 'repeat-end' | null>(null);
@@ -192,9 +178,10 @@ export const Inspector: React.FC = () => {
   const effectiveLeftBarline = currentMeasure?.leftBarline ?? 'single';
   const effectiveRightBarline = currentMeasure?.rightBarline ?? 'single';
 
-  // Reset tap history when switching songs
+  // Reset tap history & BPM draft when switching songs
   useEffect(() => {
     tapTimestampsRef.current = [];
+    setBpmEditing(false);
   }, [song.id]);
 
   // Subtle LED blink synced to exact BPM (60000 / bpm ms)
@@ -230,6 +217,7 @@ export const Inspector: React.FC = () => {
     setBlinkEnabled(true);
     setBlinkEpoch((n) => n + 1);
     if (res.bpm !== null) {
+      setBpmEditing(false);
       updateMeta({ bpm: res.bpm });
     }
   };
@@ -250,65 +238,88 @@ export const Inspector: React.FC = () => {
   }, [song, mIdx, currentMeasure?.spaceAbove]);
 
   const palBtn =
-    'flex h-7 items-center justify-center rounded-[5px] bg-[#5a5a5a] text-[11px] font-semibold text-neutral-100 hover:bg-amber-500 hover:text-neutral-950 active:scale-95 transition select-none';
+    'flex h-9 items-center justify-center rounded-lg bg-[#4d4d4d] text-neutral-100 ring-1 ring-white/5 hover:bg-amber-400 hover:text-neutral-950 active:scale-95 transition select-none cursor-pointer';
+
+  const navBtn =
+    'flex h-9 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/8 hover:bg-amber-400 hover:text-neutral-950 active:scale-95 transition select-none cursor-pointer';
+
+  const meterOverrideLabel = meterStartMeasure?.timeSignature
+    ? `${meterStartMeasure.timeSignature.beats}/${meterStartMeasure.timeSignature.beatType}`
+    : '';
 
   return (
-    <aside className="flex h-full w-[256px] shrink-0 flex-col justify-between rounded-2xl bg-[#383838] p-4 text-neutral-200 shadow-inner overflow-y-auto">
-      {/* Top Metadata Fields matching the sketch */}
-      <div className="space-y-3">
+    <aside className="flex h-full w-[268px] shrink-0 flex-col justify-between rounded-2xl bg-[#383838] p-3 text-neutral-200 shadow-inner overflow-y-auto">
+      {/* Compact Top Metadata Section — frees generous vertical space for the 6-col symbol palette */}
+      <div className="space-y-1.5">
         <div>
-          <label className="mb-1 block text-xs text-neutral-300">Título</label>
+          <label className="mb-0.5 block text-[10.5px] font-medium text-neutral-400">Título</label>
           <input
             type="text"
             value={song.meta.title}
             onChange={(e) => updateMeta({ title: e.target.value })}
             placeholder="Nome da música"
-            className="w-full rounded-lg bg-[#272727] px-3 py-1.5 text-[13px] text-neutral-100 outline-none ring-1 ring-white/5 focus:ring-amber-400/60"
+            className="w-full rounded-lg bg-[#262626] px-2.5 py-1 text-[12.5px] text-neutral-100 outline-none ring-1 ring-white/8 focus:ring-amber-400/70 transition"
           />
         </div>
 
         <div>
-          <label className="mb-1 block text-xs text-neutral-300">Autor</label>
+          <label className="mb-0.5 block text-[10.5px] font-medium text-neutral-400">Autor</label>
           <input
             type="text"
             value={song.meta.composer}
             onChange={(e) => updateMeta({ composer: e.target.value })}
             placeholder="Compositor / Intérprete"
-            className="w-full rounded-lg bg-[#272727] px-3 py-1.5 text-[13px] text-neutral-100 outline-none ring-1 ring-white/5 focus:ring-amber-400/60"
+            className="w-full rounded-lg bg-[#262626] px-2.5 py-1 text-[12.5px] text-neutral-100 outline-none ring-1 ring-white/8 focus:ring-amber-400/70 transition"
           />
         </div>
 
-        <div>
-          <label className="mb-1 block text-xs text-neutral-300">Arranjador</label>
-          <input
-            type="text"
-            value={song.meta.arranger}
-            onChange={(e) => updateMeta({ arranger: e.target.value })}
-            placeholder="Ex: Daniel Zivko"
-            className="w-full rounded-lg bg-[#272727] px-3 py-1.5 text-[13px] text-neutral-100 outline-none ring-1 ring-white/5 focus:ring-amber-400/60"
-          />
+        <div className="grid grid-cols-2 gap-1.5">
+          <div>
+            <label className="mb-0.5 block text-[10.5px] font-medium text-neutral-400">
+              Arranjador
+            </label>
+            <input
+              type="text"
+              value={song.meta.arranger}
+              onChange={(e) => updateMeta({ arranger: e.target.value })}
+              placeholder="Arranjador"
+              className="w-full rounded-lg bg-[#262626] px-2.5 py-1 text-[12px] text-neutral-100 outline-none ring-1 ring-white/8 focus:ring-amber-400/70 transition"
+            />
+          </div>
+          <div>
+            <label className="mb-0.5 block text-[10.5px] font-medium text-neutral-400">
+              Gênero
+            </label>
+            <input
+              type="text"
+              list="cifra-genres"
+              value={song.meta.genre}
+              onChange={(e) => updateMeta({ genre: e.target.value })}
+              placeholder="Samba, Jazz..."
+              className="w-full rounded-lg bg-[#262626] px-2.5 py-1 text-[12px] text-neutral-100 outline-none ring-1 ring-white/8 focus:ring-amber-400/70 transition"
+            />
+            <datalist id="cifra-genres">
+              {GENRE_TEMPLATES.map((g) => (
+                <option key={g.genre} value={g.genre} />
+              ))}
+            </datalist>
+          </div>
         </div>
 
-        <div>
-          <label className="mb-1 block text-xs text-neutral-300">Gênero</label>
-          <input
-            type="text"
-            list="cifra-genres"
-            value={song.meta.genre}
-            onChange={(e) => updateMeta({ genre: e.target.value })}
-            placeholder="Samba, Jazz, MPB..."
-            className="w-full rounded-lg bg-[#272727] px-3 py-1.5 text-[13px] text-neutral-100 outline-none ring-1 ring-white/5 focus:ring-amber-400/60"
-          />
-          <datalist id="cifra-genres">
-            {GENRE_TEMPLATES.map((g) => (
-              <option key={g.genre} value={g.genre} />
-            ))}
-          </datalist>
-        </div>
-
-        {/* BPM + subtle visual pulse LED + 4-click Tap Tempo (2s auto-reset) */}
+        {/* BPM + auto-sync badge + pulse LED + 4-click Tap Tempo */}
         <div className="flex items-center justify-between pt-0.5">
-          <span className="text-xs text-neutral-300">BPM</span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11.5px] text-neutral-300">BPM</span>
+            {bpmFromSync && (
+              <span
+                data-testid="bpm-sync-badge"
+                title="BPM médio preenchido automaticamente pela sincronia do áudio (você pode alterar manualmente se quiser)"
+                className="rounded bg-emerald-500/20 px-1.5 py-[1px] text-[9.5px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30"
+              >
+                Sync
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-1.5">
             {bpm && bpm > 0 && (
               <button
@@ -320,7 +331,7 @@ export const Inspector: React.FC = () => {
                     : `Indicador pausado (${bpm} BPM — clique para ativar)`
                 }
                 aria-label="Indicador visual de BPM"
-                className="flex h-6 w-6 items-center justify-center rounded-full bg-[#272727] ring-1 ring-white/5 hover:ring-amber-400/40 transition"
+                className="flex h-6 w-6 items-center justify-center rounded-full bg-[#262626] ring-1 ring-white/8 hover:ring-amber-400/50 transition cursor-pointer"
               >
                 <span
                   className={`h-2.5 w-2.5 rounded-full transition-all duration-75 ${
@@ -336,9 +347,14 @@ export const Inspector: React.FC = () => {
             <input
               type="text"
               inputMode="numeric"
-              value={bpm ? String(bpm) : ''}
+              value={bpmEditing ? bpmDraft : bpm ? String(bpm) : ''}
+              onFocus={() => {
+                setBpmEditing(true);
+                setBpmDraft(bpm ? String(bpm) : '');
+              }}
               onChange={(e) => {
                 const digits = e.target.value.replace(/\D/g, '');
+                setBpmDraft(digits);
                 if (!digits) {
                   updateMeta({ bpm: undefined });
                   return;
@@ -346,36 +362,37 @@ export const Inspector: React.FC = () => {
                 const parsed = Math.min(320, Number(digits));
                 updateMeta({ bpm: parsed > 0 ? parsed : undefined });
               }}
+              onBlur={() => setBpmEditing(false)}
               placeholder="---"
               aria-label="BPM"
-              className="w-[56px] rounded-lg bg-[#272727] px-2 py-1 text-center font-mono text-xs font-semibold text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/10 focus:ring-amber-400/60"
+              className="w-[54px] rounded-lg bg-[#262626] px-2 py-1 text-center font-mono text-xs font-semibold text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/10 focus:ring-amber-400/70 transition"
             />
             <button
               type="button"
               onClick={handleTapTempo}
               title="Tap Tempo (média dos últimos 4 cliques · reinicia após 2s sem clicar)"
-              className="rounded-lg bg-[#2a2a2a] px-2.5 py-1 text-[11px] font-semibold text-neutral-200 ring-1 ring-white/10 hover:bg-amber-400 hover:text-neutral-950 active:scale-95 transition select-none"
+              className="rounded-lg bg-[#2a2a2a] px-2.5 py-1 text-[11px] font-semibold text-neutral-200 ring-1 ring-white/10 hover:bg-amber-400 hover:text-neutral-950 active:scale-95 transition select-none cursor-pointer"
             >
               Tap
             </button>
           </div>
         </div>
 
-        {/* Tonalidade da cifra (Auto / Nominal / Transpor) + Tom na Setlist */}
-        <div className="space-y-1.5 pt-1">
+        {/* Tonalidade (custom AppSelect, zero native OS dropdown!) + Tom na Setlist */}
+        <div className="space-y-1">
           <div className="flex items-center justify-between gap-1">
             <span
-              className="text-xs text-neutral-300"
-              title="Tonalidade escrita na cifra (C padrão se vazia; selecione Nominal para só renomear ou Transpor para transpor os acordes)"
+              className="text-[11.5px] text-neutral-300"
+              title="Tonalidade escrita na cifra (selecione Nominal para só renomear ou Transpor para transpor os acordes)"
             >
               Tom{' '}
-              <span className="text-[10px] text-neutral-400">
+              <span className="text-[9.5px] text-neutral-400">
                 ({writtenKey.isAuto ? 'Auto' : 'Manual'})
               </span>
             </span>
             <div className="flex items-center gap-1">
               <div
-                className="flex rounded-md bg-[#232323] p-0.5 text-[9.5px]"
+                className="flex rounded-lg bg-[#232323] p-0.5 text-[9.5px] ring-1 ring-white/5"
                 role="group"
                 aria-label="Modo de alteração da tonalidade"
               >
@@ -383,7 +400,7 @@ export const Inspector: React.FC = () => {
                   type="button"
                   title="Altera apenas o rótulo da tonalidade sem mudar os acordes escritos"
                   onClick={() => setKeyChangeMode('nominal')}
-                  className={`rounded px-1.5 py-0.5 font-medium transition ${
+                  className={`rounded-md px-1.5 py-0.5 font-medium transition cursor-pointer ${
                     keyChangeMode === 'nominal'
                       ? 'bg-amber-400 text-neutral-950 font-semibold'
                       : 'text-neutral-400 hover:text-neutral-200'
@@ -395,7 +412,7 @@ export const Inspector: React.FC = () => {
                   type="button"
                   title="Transpõe todos os acordes escritos da cifra para a nova tonalidade"
                   onClick={() => setKeyChangeMode('transpose')}
-                  className={`rounded px-1.5 py-0.5 font-medium transition ${
+                  className={`rounded-md px-1.5 py-0.5 font-medium transition cursor-pointer ${
                     keyChangeMode === 'transpose'
                       ? 'bg-amber-400 text-neutral-950 font-semibold'
                       : 'text-neutral-400 hover:text-neutral-200'
@@ -404,35 +421,35 @@ export const Inspector: React.FC = () => {
                   Transpor
                 </button>
               </div>
-              <select
-                aria-label="Tonalidade da música"
+              <AppSelect
+                ariaLabel="Tonalidade da música"
                 value={writtenKey.isAuto ? '__auto__' : writtenKey.label}
-                onChange={(e) => {
-                  const val = e.target.value;
+                displayLabel={writtenKey.isAuto ? autoKey.label : writtenKey.label}
+                onChange={(val) => {
                   if (val === '__auto__') {
                     setSongWrittenKey(undefined, 'nominal');
                   } else {
                     setSongWrittenKey(val, keyChangeMode);
                   }
                 }}
-                className="rounded-lg bg-[#272727] px-2 py-1 text-xs font-semibold text-neutral-100 outline-none ring-1 ring-white/10 focus:ring-amber-400/60 cursor-pointer"
-              >
-                <option value="__auto__">Auto ({autoKey.label})</option>
-                <optgroup label="Maiores">
-                  {KEY_OPTIONS.map((k) => (
-                    <option key={k.label} value={k.label}>
-                      {k.label}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="Menores">
-                  {MINOR_KEY_OPTIONS.map((k) => (
-                    <option key={k.label} value={k.label}>
-                      {k.label}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
+                menuWidthClass="w-[196px]"
+                groups={[
+                  {
+                    columns: 1,
+                    options: [{ value: '__auto__', label: `Auto (${autoKey.label})` }],
+                  },
+                  {
+                    label: 'Maiores',
+                    columns: 4,
+                    options: KEY_OPTIONS.map((k) => ({ value: k.label, label: k.label })),
+                  },
+                  {
+                    label: 'Menores',
+                    columns: 4,
+                    options: MINOR_KEY_OPTIONS.map((k) => ({ value: k.label, label: k.label })),
+                  },
+                ]}
+              />
             </div>
           </div>
 
@@ -444,70 +461,74 @@ export const Inspector: React.FC = () => {
               >
                 Tom na Setlist
               </span>
-              <select
-                aria-label="Tonalidade na playlist"
+              <AppSelect
+                ariaLabel="Tonalidade na playlist"
                 value={activePlaylistEntry.targetKey ?? ''}
-                onChange={(e) =>
-                  setPlaylistEntryKey(activeSetlist.id, song.id, e.target.value || undefined)
+                displayLabel={
+                  activePlaylistEntry.targetKey
+                    ? activePlaylistEntry.targetKey
+                    : `Original (${writtenKey.label})`
                 }
-                className={`rounded px-2 py-0.5 text-[11px] font-bold outline-none cursor-pointer transition ${
-                  activePlaylistEntry.targetKey && activePlaylistEntry.targetKey !== writtenKey.label
-                    ? 'bg-amber-400 text-neutral-950'
-                    : 'bg-[#202020] text-neutral-200'
-                }`}
-              >
-                <option value="">Original ({writtenKey.label})</option>
-                <optgroup label="Maiores">
-                  {KEY_OPTIONS.map((k) => (
-                    <option key={k.label} value={k.label}>
-                      {k.label}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="Menores">
-                  {MINOR_KEY_OPTIONS.map((k) => (
-                    <option key={k.label} value={k.label}>
-                      {k.label}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
+                highlighted={Boolean(
+                  activePlaylistEntry.targetKey &&
+                    activePlaylistEntry.targetKey !== writtenKey.label,
+                )}
+                onChange={(val) => setPlaylistEntryKey(activeSetlist.id, song.id, val || undefined)}
+                menuWidthClass="w-[196px]"
+                groups={[
+                  {
+                    columns: 1,
+                    options: [{ value: '', label: `Original (${writtenKey.label})` }],
+                  },
+                  {
+                    label: 'Maiores',
+                    columns: 4,
+                    options: KEY_OPTIONS.map((k) => ({ value: k.label, label: k.label })),
+                  },
+                  {
+                    label: 'Menores',
+                    columns: 4,
+                    options: MINOR_KEY_OPTIONS.map((k) => ({ value: k.label, label: k.label })),
+                  },
+                ]}
+              />
             </div>
           )}
         </div>
 
-        {/* Compasso row (matching sketch pill!) */}
-        <div className="flex items-center justify-between pt-1">
-          <span className="text-xs text-neutral-300">Compasso</span>
-          <select
+        {/* Compasso inicial + Comp./linha */}
+        <div className="flex items-center justify-between">
+          <span className="text-[11.5px] text-neutral-300">Compasso</span>
+          <AppSelect
+            ariaLabel="Compasso inicial da música"
             value={currentTsLabel}
-            onChange={(e) => {
-              const found = TIME_SIGNATURES.find((t) => t.label === e.target.value);
+            onChange={(val) => {
+              const found = TIME_SIGNATURES.find((t) => t.label === val);
               if (found) changeTimeSignature(found.value);
             }}
-            className="rounded-lg bg-[#272727] px-3 py-1 text-xs font-semibold text-neutral-100 outline-none ring-1 ring-white/10 focus:ring-amber-400/60 cursor-pointer"
-          >
-            {TIME_SIGNATURES.map((t) => (
-              <option key={t.label} value={t.label}>
-                {t.label}
-              </option>
-            ))}
-          </select>
+            menuWidthClass="w-[172px]"
+            groups={[
+              {
+                label: 'Fórmula inicial',
+                columns: 3,
+                options: TIME_SIGNATURES.map((t) => ({ value: t.label, label: t.label })),
+              },
+            ]}
+          />
         </div>
 
-        {/* Bars per system + Visual Chord Dialect */}
         <div className="flex items-center justify-between">
-          <span className="text-xs text-neutral-300">Comp./linha</span>
+          <span className="text-[11.5px] text-neutral-300">Comp./linha</span>
           <div className="flex gap-1">
             {[4, 6, 8].map((n) => (
               <button
                 key={n}
                 type="button"
                 onClick={() => updateMeta({ barsPerSystem: n })}
-                className={`rounded-md px-2 py-0.5 text-xs font-semibold transition ${
+                className={`rounded-md px-2 py-0.5 text-[11.5px] font-semibold transition cursor-pointer ${
                   song.meta.barsPerSystem === n
                     ? 'bg-amber-400 text-neutral-950'
-                    : 'bg-[#272727] text-neutral-300 hover:bg-white/10'
+                    : 'bg-[#262626] text-neutral-300 ring-1 ring-white/8 hover:bg-white/10'
                 }`}
               >
                 {n}
@@ -516,17 +537,17 @@ export const Inspector: React.FC = () => {
           </div>
         </div>
 
-        {/* Global horizontal measure width slider */}
+        {/* Global horizontal measure width custom AppSlider */}
         <div className="space-y-1">
           <div className="flex items-center justify-between">
             <span
-              className="text-xs text-neutral-300"
+              className="text-[11.5px] text-neutral-300"
               title="Largura horizontal geral dos compassos (você também pode arrastar qualquer barra na folha!)"
             >
               Largura
             </span>
             <div className="flex items-center gap-1.5">
-              <span className="font-mono text-[11px] text-neutral-300">
+              <span className="font-mono text-[10.5px] text-neutral-300">
                 {Math.round((song.meta.measureWidthScale ?? 1.0) * 100)}%
               </span>
               {((song.meta.measureWidthScale ?? 1.0) !== 1.0 ||
@@ -535,26 +556,25 @@ export const Inspector: React.FC = () => {
                   type="button"
                   onClick={resetAllMeasureWidths}
                   title="Restaurar largura padrão de todos os compassos"
-                  className="rounded bg-[#272727] px-1.5 py-0.5 text-[10px] text-amber-300 hover:bg-white/15"
+                  className="rounded bg-[#262626] px-1.5 py-0.5 text-[10px] text-amber-300 ring-1 ring-white/10 hover:bg-white/15 cursor-pointer"
                 >
                   Reset
                 </button>
               )}
             </div>
           </div>
-          <input
-            type="range"
+          <AppSlider
+            ariaLabel="Largura horizontal dos compassos"
             min={55}
             max={160}
             step={5}
             value={Math.round((song.meta.measureWidthScale ?? 1.0) * 100)}
-            onChange={(e) => updateMeta({ measureWidthScale: Number(e.target.value) / 100 })}
-            className="h-1.5 w-full cursor-pointer accent-amber-400"
+            onChange={(val) => updateMeta({ measureWidthScale: val / 100 })}
           />
         </div>
 
         <div className="flex items-center justify-between">
-          <span className="text-xs text-neutral-300">Estilo</span>
+          <span className="text-[11.5px] text-neutral-300">Estilo</span>
           <div className="flex gap-1">
             {(
               [
@@ -567,10 +587,10 @@ export const Inspector: React.FC = () => {
                 key={st.id}
                 type="button"
                 onClick={() => updateMeta({ chordStyle: st.id })}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition cursor-pointer ${
                   song.meta.chordStyle === st.id
                     ? 'bg-amber-400 text-neutral-950 font-semibold'
-                    : 'bg-[#272727] text-neutral-300 hover:bg-white/10'
+                    : 'bg-[#262626] text-neutral-300 ring-1 ring-white/8 hover:bg-white/10'
                 }`}
               >
                 {st.label}
@@ -580,33 +600,39 @@ export const Inspector: React.FC = () => {
         </div>
       </div>
 
-      {/* Bottom 4x8 iReal Pro Symbol Palette — faithful to the user's sketch! */}
-      <div className="mt-4 pt-3 border-t border-white/10">
-        <div className="mb-2 flex items-center justify-between gap-1 text-[10.5px] text-neutral-400">
-          <span className="truncate">
+      {/* Bottom Musical Symbol Palette — larger 6-per-row engraving buttons + descriptive actions */}
+      <div className="mt-2.5 pt-2.5 border-t border-white/10">
+        {/* Current target indicator */}
+        <div className="mb-1.5 flex items-center justify-between text-[10.5px] text-neutral-400">
+          <span>
             {selection ? (
               meterStartIdx === meterEndIdx ? (
                 <>
-                  Comp. <strong className="text-sky-300">{meterStartIdx + 1}</strong> (sel.)
+                  Compasso <strong className="text-sky-300">{meterStartIdx + 1}</strong> selecionado
                 </>
               ) : (
                 <>
-                  Comps.{' '}
+                  Compassos{' '}
                   <strong className="text-sky-300">
                     {meterStartIdx + 1}–{(meterEndIdx ?? meterStartIdx) + 1}
-                  </strong>
+                  </strong>{' '}
+                  selecionados
                 </>
               )
             ) : (
               <>
-                Comp. <strong className="text-neutral-200">{mIdx + 1}</strong> · T.
+                Compasso <strong className="text-neutral-200">{mIdx + 1}</strong> · Tempo{' '}
                 <strong className="text-neutral-200">{cursor.slotIndex + 1}</strong>
               </>
             )}
           </span>
-          <div className="flex items-center gap-1 shrink-0">
-            <select
-              aria-label="Mudança de compasso neste compasso"
+        </div>
+
+        {/* Standardized, descriptive action rows: Fórmula de compasso & Quebra de linha */}
+        <div className="mb-2.5 space-y-1.5">
+          <div className="w-full [&>div]:w-full">
+            <AppSelect
+              ariaLabel="Mudança de compasso neste compasso"
               title={
                 selection
                   ? 'Alterar fórmula de compasso somente na seleção (volta automaticamente ao original no próximo compasso)'
@@ -614,13 +640,23 @@ export const Inspector: React.FC = () => {
                     ? 'Fórmula de compasso inicial'
                     : 'Inserir mudança de fórmula de compasso a partir deste compasso'
               }
-              value={
-                meterStartMeasure?.timeSignature
-                  ? `${meterStartMeasure.timeSignature.beats}/${meterStartMeasure.timeSignature.beatType}`
-                  : ''
+              value={meterOverrideLabel}
+              displayLabel={
+                meterOverrideLabel
+                  ? `Fórmula de compasso · ${meterOverrideLabel}`
+                  : 'Fórmula de compasso'
               }
-              onChange={(e) => {
-                const val = e.target.value;
+              leading={<TimeSigIcon className="h-4 w-4 shrink-0" />}
+              highlighted={Boolean(meterOverrideLabel)}
+              placement="top"
+              align="right"
+              menuWidthClass="w-[216px]"
+              triggerClassName={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold outline-none transition cursor-pointer select-none ${
+                meterOverrideLabel
+                  ? 'bg-amber-400 text-neutral-950 ring-1 ring-amber-300/80 hover:bg-amber-300'
+                  : 'bg-[#262626] text-neutral-200 ring-1 ring-white/10 hover:bg-[#303030] hover:text-white'
+              }`}
+              onChange={(val) => {
                 if (!val) {
                   setMeasureTimeSignature(meterStartIdx, undefined, meterEndIdx);
                   return;
@@ -628,37 +664,139 @@ export const Inspector: React.FC = () => {
                 const found = TIME_SIGNATURES.find((t) => t.label === val);
                 if (found) setMeasureTimeSignature(meterStartIdx, found.value, meterEndIdx);
               }}
-              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold outline-none cursor-pointer transition ${
-                meterStartMeasure?.timeSignature
-                  ? 'bg-amber-400 text-neutral-950'
-                  : 'bg-[#2a2a2a] text-neutral-300 hover:bg-white/15'
-              }`}
-            >
-              <option value="">{!selection && mIdx === 0 ? currentTsLabel : 'Meter —'}</option>
-              {TIME_SIGNATURES.map((t) => (
-                <option key={t.label} value={t.label}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              title="Forçar quebra de linha após este compasso"
-              onClick={() => toggleLineBreakAfter(mIdx)}
-              className={`rounded px-1.5 py-0.5 text-[10px] transition ${
-                currentMeasure?.lineBreakAfter
-                  ? 'bg-amber-400 text-neutral-950 font-semibold'
-                  : 'bg-[#2a2a2a] text-neutral-300 hover:bg-white/15'
-              }`}
-            >
-              ↵ Quebra
-            </button>
+              groups={[
+                ...(meterOverrideLabel
+                  ? [
+                      {
+                        columns: 1 as const,
+                        options: [{ value: '', label: 'Remover mudança (usar padrão)' }],
+                      },
+                    ]
+                  : []),
+                {
+                  label: selection
+                    ? 'Aplicar apenas na seleção'
+                    : mIdx === 0
+                      ? 'Fórmula inicial'
+                      : `A partir do compasso ${mIdx + 1}`,
+                  columns: 3,
+                  options: TIME_SIGNATURES.map((t) => ({ value: t.label, label: t.label })),
+                },
+              ]}
+            />
           </div>
+
+          <button
+            type="button"
+            aria-label="Quebra de linha"
+            aria-pressed={Boolean(currentMeasure?.lineBreakAfter)}
+            title="Forçar quebra de linha após este compasso"
+            onClick={() => toggleLineBreakAfter(mIdx)}
+            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold transition cursor-pointer select-none ${
+              currentMeasure?.lineBreakAfter
+                ? 'bg-amber-400 text-neutral-950 ring-1 ring-amber-300/80 hover:bg-amber-300'
+                : 'bg-[#262626] text-neutral-200 ring-1 ring-white/10 hover:bg-[#303030] hover:text-white'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <CornerDownLeft className="h-3.5 w-3.5 shrink-0" />
+              <span>Quebra de linha</span>
+            </span>
+            <span
+              className={`rounded px-1.5 py-[1px] text-[9.5px] font-bold ${
+                currentMeasure?.lineBreakAfter
+                  ? 'bg-neutral-950/20 text-neutral-950'
+                  : 'bg-white/8 text-neutral-400'
+              }`}
+            >
+              {currentMeasure?.lineBreakAfter ? 'Ativa' : 'Off'}
+            </span>
+          </button>
         </div>
 
-        <div className="space-y-1">
-          {/* Row 1: %, //, N.C., Fermata, Diamond, ↓, ↓↓, ↓↓↓ */}
-          <div className="grid grid-cols-8 gap-1">
+        {/* 6-Column Musical Symbol Grid with authentic SVG engraving assets */}
+        <div ref={navPopoverRef} className="relative space-y-1.5">
+          {/* Row 1 (6 cols): Barlines & Repeats */}
+          <div className="grid grid-cols-6 gap-1.5">
+            <button
+              type="button"
+              title="Barra simples esquerda"
+              aria-label="Barra simples esquerda"
+              aria-pressed={effectiveLeftBarline === 'single'}
+              onClick={() => setMeasureLeftBarline(mIdx, 'single')}
+              className={`${palBtn} ${
+                effectiveLeftBarline === 'single' ? '!bg-amber-400 !text-neutral-950' : ''
+              }`}
+            >
+              <BarlineSingleIcon className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              title="Barra dupla esquerda"
+              aria-label="Barra dupla esquerda"
+              aria-pressed={effectiveLeftBarline === 'double'}
+              onClick={() => setMeasureLeftBarline(mIdx, 'double')}
+              className={`${palBtn} ${
+                effectiveLeftBarline === 'double' ? '!bg-amber-400 !text-neutral-950' : ''
+              }`}
+            >
+              <BarlineDoubleLeftIcon className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              title="Barra dupla direita"
+              aria-label="Barra dupla direita"
+              aria-pressed={effectiveRightBarline === 'double'}
+              onClick={() => setMeasureRightBarline(mIdx, 'double')}
+              className={`${palBtn} ${
+                effectiveRightBarline === 'double' ? '!bg-amber-400 !text-neutral-950' : ''
+              }`}
+            >
+              <BarlineDoubleRightIcon className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              title="Barra final"
+              aria-label="Barra final"
+              aria-pressed={effectiveRightBarline === 'final'}
+              onClick={() => setMeasureRightBarline(mIdx, 'final')}
+              className={`${palBtn} ${
+                effectiveRightBarline === 'final' ? '!bg-amber-400 !text-neutral-950' : ''
+              }`}
+            >
+              <BarlineFinalIcon className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              title="Retornello início (Atalho: : na metade esquerda)"
+              aria-label="Retornello início"
+              aria-pressed={effectiveLeftBarline === 'repeat-start'}
+              onClick={() => setMeasureLeftBarline(mIdx, 'repeat-start')}
+              className={`${palBtn} ${
+                effectiveLeftBarline === 'repeat-start' ? '!bg-amber-400 !text-neutral-950' : ''
+              }`}
+            >
+              <RepeatStartIcon className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              title="Retornello fim — clique para escolher 2x, 3x, 4x ou mais repetições (Atalho: : na metade direita)"
+              aria-label="Retornello fim"
+              aria-pressed={effectiveRightBarline === 'repeat-end'}
+              aria-expanded={navJumpPopover === 'repeat-end'}
+              onClick={openRepeatEndPopover}
+              className={`${palBtn} ${
+                effectiveRightBarline === 'repeat-end' || navJumpPopover === 'repeat-end'
+                  ? '!bg-amber-400 !text-neutral-950'
+                  : ''
+              }`}
+            >
+              <RepeatEndIcon className="h-5 w-5" />
+            </button>
+          </div>
+
+          {/* Row 2 (6 cols): Repeat signs, N.C., Fermata, Diamond, Secondary chord */}
+          <div className="grid grid-cols-6 gap-1.5">
             <button
               type="button"
               title="Repetir 1 compasso (Atalho: %)"
@@ -667,7 +805,7 @@ export const Inspector: React.FC = () => {
               onClick={applyQuickOneBarRepeat}
               className={`${palBtn} ${isOneBarRepeat ? '!bg-amber-400 !text-neutral-950' : ''}`}
             >
-              %
+              <OneBarRepeatIcon className="h-5 w-5" />
             </button>
             <button
               type="button"
@@ -677,7 +815,7 @@ export const Inspector: React.FC = () => {
               onClick={applyQuickTwoBarRepeat}
               className={`${palBtn} ${isTwoBarRepeat ? '!bg-amber-400 !text-neutral-950' : ''}`}
             >
-              //
+              <TwoBarRepeatIcon className="h-5 w-5" />
             </button>
             <button
               type="button"
@@ -685,7 +823,9 @@ export const Inspector: React.FC = () => {
               aria-label="Sem acorde N.C."
               aria-pressed={isNoChord}
               onClick={applyQuickNoChord}
-              className={`${palBtn} text-[9px] ${isNoChord ? '!bg-amber-400 !text-neutral-950' : ''}`}
+              className={`${palBtn} text-[11px] font-bold tracking-tight ${
+                isNoChord ? '!bg-amber-400 !text-neutral-950' : ''
+              }`}
             >
               N.C.
             </button>
@@ -697,7 +837,7 @@ export const Inspector: React.FC = () => {
               onClick={() => toggleSlotCue('fermata')}
               className={`${palBtn} ${isFermata ? '!bg-amber-400 !text-neutral-950' : ''}`}
             >
-              <FermataIcon className="h-4 w-4" />
+              <FermataIcon className="h-5 w-5" />
             </button>
             <button
               type="button"
@@ -707,350 +847,106 @@ export const Inspector: React.FC = () => {
               onClick={() => toggleSlotCue('diamond')}
               className={`${palBtn} ${isDiamond ? '!bg-amber-400 !text-neutral-950' : ''}`}
             >
-              ◇
+              <DiamondIcon className="h-5 w-5" />
             </button>
             <button
               type="button"
-              title="Adicionar espaçamento pequeno acima desta linha (↓)"
-              onClick={() => setRowSpaceAbove(1)}
+              title="Acorde secundário acima do compasso (Atalho: Ctrl+K)"
+              aria-label="Inserir acorde secundário"
+              onClick={() => startSecondaryChordEdit()}
               className={`${palBtn} ${
-                currentRowSpaceAbove === 1 ? '!bg-amber-400 !text-neutral-950' : ''
+                currentMeasure?.slots[cursor.slotIndex]?.secondaryChord
+                  ? '!bg-amber-400 !text-neutral-950'
+                  : ''
               }`}
             >
-              ↓
-            </button>
-            <button
-              type="button"
-              title="Adicionar espaçamento médio acima desta linha (↓↓)"
-              onClick={() => setRowSpaceAbove(2)}
-              className={`${palBtn} text-[9px] tracking-tighter ${
-                currentRowSpaceAbove === 2 ? '!bg-amber-400 !text-neutral-950' : ''
-              }`}
-            >
-              ↓↓
-            </button>
-            <button
-              type="button"
-              title="Adicionar espaçamento grande acima desta linha (↓↓↓)"
-              onClick={() => setRowSpaceAbove(3)}
-              className={`${palBtn} text-[8px] tracking-tighter ${
-                currentRowSpaceAbove === 3 ? '!bg-amber-400 !text-neutral-950' : ''
-              }`}
-            >
-              ↓↓↓
+              <SecondaryChordIcon className="h-5 w-5" />
             </button>
           </div>
 
-          {/* Row 2: Barlines — |, || (esq), || (dir), |], {:, :}, D.S., D.C. */}
-          <div ref={navPopoverRef} className="relative">
-            <div className="grid grid-cols-8 gap-1">
-              <button
-                type="button"
-                title="Barra simples esquerda"
-                aria-label="Barra simples esquerda"
-                aria-pressed={effectiveLeftBarline === 'single'}
-                onClick={() => setMeasureLeftBarline(mIdx, 'single')}
-                className={`${palBtn} ${
-                  effectiveLeftBarline === 'single' ? '!bg-amber-400 !text-neutral-950' : ''
-                }`}
-              >
-                |
-              </button>
-              <button
-                type="button"
-                title="Barra dupla esquerda"
-                aria-label="Barra dupla esquerda"
-                aria-pressed={effectiveLeftBarline === 'double'}
-                onClick={() => setMeasureLeftBarline(mIdx, 'double')}
-                className={`${palBtn} ${
-                  effectiveLeftBarline === 'double' ? '!bg-amber-400 !text-neutral-950' : ''
-                }`}
-              >
-                ‖
-              </button>
-              <button
-                type="button"
-                title="Barra dupla direita"
-                aria-label="Barra dupla direita"
-                aria-pressed={effectiveRightBarline === 'double'}
-                onClick={() => setMeasureRightBarline(mIdx, 'double')}
-                className={`${palBtn} ${
-                  effectiveRightBarline === 'double' ? '!bg-amber-400 !text-neutral-950' : ''
-                }`}
-              >
-                ‖·
-              </button>
-              <button
-                type="button"
-                title="Barra final"
-                aria-label="Barra final"
-                aria-pressed={effectiveRightBarline === 'final'}
-                onClick={() => setMeasureRightBarline(mIdx, 'final')}
-                className={`${palBtn} ${
-                  effectiveRightBarline === 'final' ? '!bg-amber-400 !text-neutral-950' : ''
-                }`}
-              >
-                |]
-              </button>
-              <button
-                type="button"
-                title="Retornello início (Atalho: : na metade esquerda)"
-                aria-label="Retornello início"
-                aria-pressed={effectiveLeftBarline === 'repeat-start'}
-                onClick={() => setMeasureLeftBarline(mIdx, 'repeat-start')}
-                className={`${palBtn} ${
-                  effectiveLeftBarline === 'repeat-start' ? '!bg-amber-400 !text-neutral-950' : ''
-                }`}
-              >
-                &#123;:
-              </button>
-              <button
-                type="button"
-                title="Retornello fim — clique para escolher 2x, 3x, 4x ou mais repetições (Atalho: : na metade direita)"
-                aria-label="Retornello fim"
-                aria-pressed={effectiveRightBarline === 'repeat-end'}
-                aria-expanded={navJumpPopover === 'repeat-end'}
-                onClick={openRepeatEndPopover}
-                className={`${palBtn} ${
-                  effectiveRightBarline === 'repeat-end' || navJumpPopover === 'repeat-end'
-                    ? '!bg-amber-400 !text-neutral-950'
-                    : ''
-                }`}
-              >
-                :&#125;
-              </button>
-              <button
-                type="button"
-                title="D.S. (Dal Segno: al Fine, al Coda, 2x–4x)"
-                aria-label="D.S."
-                aria-expanded={navJumpPopover === 'ds'}
-                onClick={() => openNavJumpPopover('ds')}
-                className={`${palBtn} text-[9px] ${
-                  activeDsMarker || navJumpPopover === 'ds'
-                    ? '!bg-amber-400 !text-neutral-950'
-                    : ''
-                }`}
-              >
-                D.S.
-              </button>
-              <button
-                type="button"
-                title="D.C. (Da Capo: al Fine, al Coda, 2x–4x)"
-                aria-label="D.C."
-                aria-expanded={navJumpPopover === 'dc'}
-                onClick={() => openNavJumpPopover('dc')}
-                className={`${palBtn} text-[9px] ${
-                  activeDcMarker || navJumpPopover === 'dc'
-                    ? '!bg-amber-400 !text-neutral-950'
-                    : ''
-                }`}
-              >
-                D.C.
-              </button>
-            </div>
-
-            {navJumpPopover === 'repeat-end' && (
-              <div
-                role="dialog"
-                aria-label="Repetições do retornello final"
-                className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[216px] rounded-xl bg-[#252525] p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15"
-              >
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-amber-300">
-                    Retornello final (:&#125;)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMeasureRepeatEnd(mIdx, null);
-                      setNavJumpPopover(null);
-                    }}
-                    className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-neutral-300 hover:bg-rose-500/80 hover:text-white transition"
-                  >
-                    Remover
-                  </button>
-                </div>
-
-                <div className="mb-1.5 text-[10px] font-medium text-neutral-400">
-                  Quantidade de vezes
-                </div>
-                <div className="grid grid-cols-3 gap-1">
-                  {([2, 3, 4] as const).map((cnt) => (
-                    <button
-                      key={cnt}
-                      type="button"
-                      onClick={() => {
-                        setMeasureRepeatEnd(mIdx, cnt);
-                        setNavJumpPopover(null);
-                      }}
-                      className={`rounded-md py-1.5 text-[11px] font-semibold transition ${
-                        (currentMeasure?.repeatCount ?? 2) === cnt
-                          ? 'bg-amber-400 text-neutral-950'
-                          : 'bg-[#333333] text-neutral-200 hover:bg-amber-400/20 hover:text-amber-200'
-                      }`}
-                    >
-                      {cnt}x
-                    </button>
-                  ))}
-                </div>
-
-                <form
-                  className="mt-2 flex items-center gap-1"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const parsed = parseInt(customRepeatInput.replace(/\D/g, ''), 10);
-                    if (Number.isFinite(parsed) && parsed >= 2) {
-                      setMeasureRepeatEnd(mIdx, parsed);
-                      setNavJumpPopover(null);
-                    }
-                  }}
-                >
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    aria-label="Mais repetições"
-                    placeholder="Outro (ex: 5)"
-                    value={customRepeatInput}
-                    onChange={(e) => setCustomRepeatInput(e.target.value.replace(/\D/g, ''))}
-                    className="flex-1 rounded-md bg-[#1d1d1d] px-2 py-1 text-[11px] text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/10 focus:ring-amber-400"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-md bg-amber-400 px-2 py-1 text-[11px] font-semibold text-neutral-950 hover:bg-amber-300 transition"
-                  >
-                    OK
-                  </button>
-                </form>
-              </div>
-            )}
-
-            {(navJumpPopover === 'ds' || navJumpPopover === 'dc') && (
-              <div
-                role="dialog"
-                aria-label={navJumpPopover === 'ds' ? 'Opções de D.S.' : 'Opções de D.C.'}
-                className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[216px] rounded-xl bg-[#252525] p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15"
-              >
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-amber-300">
-                    {navJumpPopover === 'ds' ? 'D.S. (Dal Segno)' : 'D.C. (Da Capo)'}
-                  </span>
-                  {((navJumpPopover === 'ds' && activeDsMarker) ||
-                    (navJumpPopover === 'dc' && activeDcMarker)) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMeasureNavJump(mIdx, null);
-                        setNavJumpPopover(null);
-                      }}
-                      className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-neutral-300 hover:bg-rose-500/80 hover:text-white transition"
-                    >
-                      Remover
-                    </button>
-                  )}
-                </div>
-
-                {/* Complemento: al Fine / al Coda / Apenas D.S. ou D.C. */}
-                <div className="space-y-1">
-                  {(
-                    [
-                      {
-                        marker: (navJumpPopover === 'ds' ? 'ds-al-fine' : 'dc-al-fine') as
-                          | 'ds-al-fine'
-                          | 'dc-al-fine',
-                        label: `${navJumpPopover === 'ds' ? 'D.S.' : 'D.C.'} al Fine`,
-                      },
-                      {
-                        marker: (navJumpPopover === 'ds' ? 'ds-al-coda' : 'dc-al-coda') as
-                          | 'ds-al-coda'
-                          | 'dc-al-coda',
-                        label: `${navJumpPopover === 'ds' ? 'D.S.' : 'D.C.'} al Coda`,
-                      },
-                      {
-                        marker: navJumpPopover as 'ds' | 'dc',
-                        label:
-                          navJumpPopover === 'ds'
-                            ? 'D.S. (até este ponto)'
-                            : 'D.C. (até este ponto)',
-                      },
-                    ] as const
-                  ).map((opt) => {
-                    const isSelected = currentMeasure?.navMarkers?.includes(opt.marker);
-                    return (
-                      <button
-                        key={opt.marker}
-                        type="button"
-                        onClick={() => {
-                          setMeasureNavJump(mIdx, opt.marker, navJumpRepeat);
-                          setNavJumpPopover(null);
-                        }}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium transition ${
-                          isSelected
-                            ? 'bg-amber-400 text-neutral-950 font-semibold'
-                            : 'bg-[#333333] text-neutral-100 hover:bg-amber-400/20 hover:text-amber-200'
-                        }`}
-                      >
-                        <span>{opt.label}</span>
-                        {navJumpRepeat > 1 && (
-                          <span
-                            className={`rounded px-1 text-[10px] font-bold ${
-                              isSelected
-                                ? 'bg-neutral-950/20 text-neutral-950'
-                                : 'bg-amber-400/20 text-amber-300'
-                            }`}
-                          >
-                            {navJumpRepeat}x
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Repetições: 1x (padrão), 2x, 3x, 4x */}
-                <div className="mt-2.5 border-t border-white/10 pt-2">
-                  <div className="mb-1 text-[10px] font-medium text-neutral-400">
-                    Repetições (voltas)
-                  </div>
-                  <div className="grid grid-cols-4 gap-1">
-                    {([1, 2, 3, 4] as const).map((cnt) => (
-                      <button
-                        key={cnt}
-                        type="button"
-                        onClick={() => {
-                          setNavJumpRepeat(cnt);
-                          const existing =
-                            navJumpPopover === 'ds' ? activeDsMarker : activeDcMarker;
-                          if (existing) {
-                            setMeasureNavJump(
-                              mIdx,
-                              existing as
-                                | 'ds'
-                                | 'dc'
-                                | 'ds-al-coda'
-                                | 'dc-al-coda'
-                                | 'ds-al-fine'
-                                | 'dc-al-fine',
-                              cnt,
-                            );
-                          }
-                        }}
-                        className={`rounded-md py-1 text-[11px] font-semibold transition ${
-                          navJumpRepeat === cnt
-                            ? 'bg-amber-400 text-neutral-950'
-                            : 'bg-[#333333] text-neutral-300 hover:bg-white/15'
-                        }`}
-                      >
-                        {cnt}x
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
+          {/* Row 3 (6 cols): Musical Navigation — Segno, Coda, To Coda, D.S., D.C., Fine */}
+          <div className="grid grid-cols-6 gap-1.5">
+            <button
+              type="button"
+              title="Segno"
+              aria-label="Segno"
+              onClick={() => toggleMeasureNavMarker(mIdx, 'segno')}
+              className={`${navBtn} ${
+                currentMeasure?.navMarkers?.includes('segno')
+                  ? '!bg-amber-400 !text-neutral-950'
+                  : ''
+              }`}
+            >
+              <SegnoIcon className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              title="Coda"
+              aria-label="Coda"
+              onClick={() => toggleMeasureNavMarker(mIdx, 'coda')}
+              className={`${navBtn} ${
+                currentMeasure?.navMarkers?.includes('coda')
+                  ? '!bg-amber-400 !text-neutral-950'
+                  : ''
+              }`}
+            >
+              <CodaIcon className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              title="To Coda"
+              aria-label="To Coda"
+              onClick={() => toggleMeasureNavMarker(mIdx, 'to-coda')}
+              className={`${navBtn} gap-0.5 text-[10px] font-bold ${
+                currentMeasure?.navMarkers?.includes('to-coda')
+                  ? '!bg-amber-400 !text-neutral-950'
+                  : ''
+              }`}
+            >
+              <span>To</span>
+              <CodaIcon className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title="D.S. (Dal Segno: al Fine, al Coda, 2x–4x)"
+              aria-label="D.S."
+              aria-expanded={navJumpPopover === 'ds'}
+              onClick={() => openNavJumpPopover('ds')}
+              className={`${navBtn} text-[11px] font-bold italic ${
+                activeDsMarker || navJumpPopover === 'ds' ? '!bg-amber-400 !text-neutral-950' : ''
+              }`}
+            >
+              D.S.
+            </button>
+            <button
+              type="button"
+              title="D.C. (Da Capo: al Fine, al Coda, 2x–4x)"
+              aria-label="D.C."
+              aria-expanded={navJumpPopover === 'dc'}
+              onClick={() => openNavJumpPopover('dc')}
+              className={`${navBtn} text-[11px] font-bold italic ${
+                activeDcMarker || navJumpPopover === 'dc' ? '!bg-amber-400 !text-neutral-950' : ''
+              }`}
+            >
+              D.C.
+            </button>
+            <button
+              type="button"
+              title="Fine"
+              aria-label="Fine"
+              onClick={() => toggleMeasureNavMarker(mIdx, 'fine')}
+              className={`${navBtn} text-[11px] font-bold italic ${
+                currentMeasure?.navMarkers?.includes('fine')
+                  ? '!bg-amber-400 !text-neutral-950'
+                  : ''
+              }`}
+            >
+              Fine
+            </button>
           </div>
 
-          {/* Row 3: Volta brackets 1., 2., 3., 4. (2 cols each = 4 wide buttons matching sketch!) */}
-          <div className="grid grid-cols-4 gap-1">
+          {/* Row 4 (4 wide cols): Volta brackets 1., 2., 3., 4. */}
+          <div className="grid grid-cols-4 gap-1.5">
             {([1, 2, 3, 4] as const).map((v) => {
               const active = currentMeasure?.volta === v;
               return (
@@ -1058,27 +954,23 @@ export const Inspector: React.FC = () => {
                   key={v}
                   type="button"
                   title={`Casa ${v}`}
+                  aria-label={`Casa ${v}`}
+                  aria-pressed={active}
                   onClick={() => setMeasureVolta(mIdx, v)}
-                  className={`flex h-7 items-center justify-start rounded-[5px] px-1.5 text-[10px] font-semibold transition ${
-                    active
-                      ? 'bg-amber-400 text-neutral-950'
-                      : 'bg-[#5a5a5a] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950'
+                  className={`${palBtn} px-1.5 ${
+                    active ? '!bg-amber-400 !text-neutral-950' : ''
                   }`}
                 >
-                  <span className="border-l border-t border-current pl-1 pr-2 leading-none pt-0.5">
-                    {v}.
-                  </span>
+                  <VoltaIcon num={v} className="h-5 w-10" />
                 </button>
               );
             })}
           </div>
 
-          {/* Row 4: Section badges & Navigation — [A] [B] [C] [D] [In] [V] [⊕] [𝄋] */}
-          {/* Row 4: All Section badges unified together — [A] [B] [C] [D] [E] [In] [V] */}
-          <div className="grid grid-cols-7 gap-1">
-            {(['A', 'B', 'C', 'D', 'E', 'In', 'V'] as const).map((sec) => {
-              const isActive =
-                currentMeasure?.section?.toUpperCase() === sec.toUpperCase();
+          {/* Row 5 (6 cols): Main Section badges — In, A, B, C, D, E */}
+          <div className="grid grid-cols-6 gap-1.5">
+            {(['In', 'A', 'B', 'C', 'D', 'E'] as const).map((sec) => {
+              const isActive = currentMeasure?.section?.toUpperCase() === sec.toUpperCase();
               const shortcutKey = sec === 'In' ? 'I' : sec;
               return (
                 <button
@@ -1088,7 +980,7 @@ export const Inspector: React.FC = () => {
                   aria-pressed={isActive}
                   title={`Seção ${sec} (Atalho: Alt+${shortcutKey} · clique novamente para remover)`}
                   onClick={() => triggerSectionMarker(sec)}
-                  className={`flex h-7 items-center justify-center rounded-[5px] text-[11px] font-bold ring-1 transition ${
+                  className={`flex h-9 items-center justify-center rounded-lg text-[12.5px] font-bold ring-1 transition cursor-pointer select-none ${
                     isActive
                       ? 'bg-amber-400 text-neutral-950 ring-amber-300 shadow-xs'
                       : 'bg-[#1c1c1c] text-white ring-white/15 hover:bg-amber-400 hover:text-neutral-950'
@@ -1100,92 +992,269 @@ export const Inspector: React.FC = () => {
             })}
           </div>
 
-          {/* Row 5: Navigation & Extra symbols — Coda, Segno, To Coda, Fine, END, Sec., ø */}
-          <div className="grid grid-cols-7 gap-1 pt-0.5">
-            <button
-              type="button"
-              title="Coda"
-              aria-label="Coda"
-              onClick={() => toggleMeasureNavMarker(mIdx, 'coda')}
-              className={`flex h-6 items-center justify-center rounded-[5px] transition ${
-                currentMeasure?.navMarkers?.includes('coda')
-                  ? 'bg-amber-400 text-neutral-950'
-                  : 'bg-[#2a2a2a] text-neutral-200 hover:bg-white/15'
-              }`}
-            >
-              <CodaIcon className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              title="Segno"
-              aria-label="Segno"
-              onClick={() => toggleMeasureNavMarker(mIdx, 'segno')}
-              className={`flex h-6 items-center justify-center rounded-[5px] transition ${
-                currentMeasure?.navMarkers?.includes('segno')
-                  ? 'bg-amber-400 text-neutral-950'
-                  : 'bg-[#2a2a2a] text-neutral-200 hover:bg-white/15'
-              }`}
-            >
-              <SegnoIcon className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              title="To Coda"
-              onClick={() => toggleMeasureNavMarker(mIdx, 'to-coda')}
-              className={`flex h-6 items-center justify-center gap-0.5 rounded-[5px] text-[9.5px] transition ${
-                currentMeasure?.navMarkers?.includes('to-coda')
-                  ? 'bg-amber-400 text-neutral-950 font-semibold'
-                  : 'bg-[#2a2a2a] text-neutral-300 hover:bg-white/15'
-              }`}
-            >
-              <span>To</span>
-              <CodaIcon className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              title="Fine"
-              onClick={() => toggleMeasureNavMarker(mIdx, 'fine')}
-              className={`h-6 rounded-[5px] text-[9.5px] transition ${
-                currentMeasure?.navMarkers?.includes('fine')
-                  ? 'bg-amber-400 text-neutral-950 font-semibold'
-                  : 'bg-[#2a2a2a] text-neutral-300 hover:bg-white/15'
-              }`}
-            >
-              Fine
-            </button>
+          {/* Row 6 (6 cols): V (Verso), END, ø, and 3 vertical row spacing levels */}
+          <div className="grid grid-cols-6 gap-1.5">
+            {(() => {
+              const isActiveV = currentMeasure?.section?.toUpperCase() === 'V';
+              return (
+                <button
+                  type="button"
+                  aria-label="Seção V"
+                  aria-pressed={isActiveV}
+                  title="Seção V (Atalho: Alt+V · clique novamente para remover)"
+                  onClick={() => triggerSectionMarker('V')}
+                  className={`flex h-9 items-center justify-center rounded-lg text-[12.5px] font-bold ring-1 transition cursor-pointer select-none ${
+                    isActiveV
+                      ? 'bg-amber-400 text-neutral-950 ring-amber-300 shadow-xs'
+                      : 'bg-[#1c1c1c] text-white ring-white/15 hover:bg-amber-400 hover:text-neutral-950'
+                  }`}
+                >
+                  V
+                </button>
+              );
+            })()}
             <button
               type="button"
               title="END / Final"
+              aria-label="END"
               onClick={() => toggleMeasureNavMarker(mIdx, 'end')}
-              className={`h-6 rounded-[5px] text-[9px] transition ${
+              className={`${navBtn} text-[10.5px] font-bold tracking-tight ${
                 currentMeasure?.navMarkers?.includes('end')
-                  ? 'bg-amber-400 text-neutral-950 font-semibold'
-                  : 'bg-[#2a2a2a] text-neutral-300 hover:bg-white/15'
+                  ? '!bg-amber-400 !text-neutral-950'
+                  : ''
               }`}
             >
               END
             </button>
             <button
               type="button"
-              title="Acorde secundário acima do compasso (Atalho: Ctrl+K)"
-              onClick={() => startSecondaryChordEdit()}
-              className={`h-6 rounded-[5px] text-[9.5px] transition ${
-                currentMeasure?.slots[cursor.slotIndex]?.secondaryChord
-                  ? 'bg-amber-400 text-neutral-950 font-semibold'
-                  : 'bg-[#2a2a2a] text-neutral-300 hover:bg-white/15'
-              }`}
-            >
-              Sec.
-            </button>
-            <button
-              type="button"
               title="Meio-diminuto ø (Atalho: Option+O)"
+              aria-label="Meio-diminuto"
               onClick={() => appendCharToCurrentSlot('ø')}
-              className="h-6 rounded-[5px] bg-[#2a2a2a] text-[11px] font-semibold text-neutral-200 transition hover:bg-white/15"
+              className={`${navBtn} text-[14px] font-semibold`}
             >
               ø
             </button>
+            {([1, 2, 3] as const).map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                title={
+                  lvl === 1
+                    ? 'Adicionar espaçamento pequeno acima desta linha'
+                    : lvl === 2
+                      ? 'Adicionar espaçamento médio acima desta linha'
+                      : 'Adicionar espaçamento grande acima desta linha'
+                }
+                aria-label={`Espaçamento acima nível ${lvl}`}
+                onClick={() => setRowSpaceAbove(lvl)}
+                className={`${navBtn} ${
+                  currentRowSpaceAbove === lvl ? '!bg-amber-400 !text-neutral-950' : ''
+                }`}
+              >
+                <SpaceAboveIcon level={lvl} className="h-5 w-6" />
+              </button>
+            ))}
           </div>
+
+          {/* Popovers for Repeat-End & D.S. / D.C. */}
+          {navJumpPopover === 'repeat-end' && (
+            <div
+              role="dialog"
+              aria-label="Repetições do retornello final"
+              className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[224px] rounded-xl bg-[#222222]/98 p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md"
+            >
+              <div className="mb-2 flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                  <RepeatEndIcon className="h-4 w-4" />
+                  <span>Retornello final</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMeasureRepeatEnd(mIdx, null);
+                    setNavJumpPopover(null);
+                  }}
+                  className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-neutral-300 hover:bg-rose-500/80 hover:text-white transition cursor-pointer"
+                >
+                  Remover
+                </button>
+              </div>
+
+              <div className="mb-1.5 text-[10px] font-medium text-neutral-400">
+                Quantidade de vezes
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {([2, 3, 4] as const).map((cnt) => (
+                  <button
+                    key={cnt}
+                    type="button"
+                    onClick={() => {
+                      setMeasureRepeatEnd(mIdx, cnt);
+                      setNavJumpPopover(null);
+                    }}
+                    className={`rounded-md py-1.5 text-[11px] font-semibold transition cursor-pointer ${
+                      (currentMeasure?.repeatCount ?? 2) === cnt
+                        ? 'bg-amber-400 text-neutral-950'
+                        : 'bg-[#333333] text-neutral-200 hover:bg-amber-400/20 hover:text-amber-200'
+                    }`}
+                  >
+                    {cnt}x
+                  </button>
+                ))}
+              </div>
+
+              <form
+                className="mt-2 flex items-center gap-1"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const parsed = parseInt(customRepeatInput.replace(/\D/g, ''), 10);
+                  if (Number.isFinite(parsed) && parsed >= 2) {
+                    setMeasureRepeatEnd(mIdx, parsed);
+                    setNavJumpPopover(null);
+                  }
+                }}
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  aria-label="Mais repetições"
+                  placeholder="Outro (ex: 5)"
+                  value={customRepeatInput}
+                  onChange={(e) => setCustomRepeatInput(e.target.value.replace(/\D/g, ''))}
+                  className="flex-1 rounded-md bg-[#1a1a1a] px-2 py-1 text-[11px] text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/10 focus:ring-amber-400"
+                />
+                <button
+                  type="submit"
+                  className="rounded-md bg-amber-400 px-2 py-1 text-[11px] font-semibold text-neutral-950 hover:bg-amber-300 transition cursor-pointer"
+                >
+                  OK
+                </button>
+              </form>
+            </div>
+          )}
+
+          {(navJumpPopover === 'ds' || navJumpPopover === 'dc') && (
+            <div
+              role="dialog"
+              aria-label={navJumpPopover === 'ds' ? 'Opções de D.S.' : 'Opções de D.C.'}
+              className="absolute bottom-[calc(100%+8px)] right-0 z-50 w-[224px] rounded-xl bg-[#222222]/98 p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md"
+            >
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-amber-300">
+                  {navJumpPopover === 'ds' ? 'D.S. (Dal Segno)' : 'D.C. (Da Capo)'}
+                </span>
+                {((navJumpPopover === 'ds' && activeDsMarker) ||
+                  (navJumpPopover === 'dc' && activeDcMarker)) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMeasureNavJump(mIdx, null);
+                      setNavJumpPopover(null);
+                    }}
+                    className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-neutral-300 hover:bg-rose-500/80 hover:text-white transition cursor-pointer"
+                  >
+                    Remover
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                {(
+                  [
+                    {
+                      marker: (navJumpPopover === 'ds' ? 'ds-al-fine' : 'dc-al-fine') as
+                        | 'ds-al-fine'
+                        | 'dc-al-fine',
+                      label: `${navJumpPopover === 'ds' ? 'D.S.' : 'D.C.'} al Fine`,
+                    },
+                    {
+                      marker: (navJumpPopover === 'ds' ? 'ds-al-coda' : 'dc-al-coda') as
+                        | 'ds-al-coda'
+                        | 'dc-al-coda',
+                      label: `${navJumpPopover === 'ds' ? 'D.S.' : 'D.C.'} al Coda`,
+                    },
+                    {
+                      marker: navJumpPopover as 'ds' | 'dc',
+                      label:
+                        navJumpPopover === 'ds'
+                          ? 'D.S. (até este ponto)'
+                          : 'D.C. (até este ponto)',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const isSelected = currentMeasure?.navMarkers?.includes(opt.marker);
+                  return (
+                    <button
+                      key={opt.marker}
+                      type="button"
+                      onClick={() => {
+                        setMeasureNavJump(mIdx, opt.marker, navJumpRepeat);
+                        setNavJumpPopover(null);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium transition cursor-pointer ${
+                        isSelected
+                          ? 'bg-amber-400 text-neutral-950 font-semibold'
+                          : 'bg-[#333333] text-neutral-100 hover:bg-amber-400/20 hover:text-amber-200'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {navJumpRepeat > 1 && (
+                        <span
+                          className={`rounded px-1 text-[10px] font-bold ${
+                            isSelected
+                              ? 'bg-neutral-950/20 text-neutral-950'
+                              : 'bg-amber-400/20 text-amber-300'
+                          }`}
+                        >
+                          {navJumpRepeat}x
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-2.5 border-t border-white/10 pt-2">
+                <div className="mb-1 text-[10px] font-medium text-neutral-400">
+                  Repetições (voltas)
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {([1, 2, 3, 4] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => {
+                        setNavJumpRepeat(cnt);
+                        const existing =
+                          navJumpPopover === 'ds' ? activeDsMarker : activeDcMarker;
+                        if (existing) {
+                          setMeasureNavJump(
+                            mIdx,
+                            existing as
+                              | 'ds'
+                              | 'dc'
+                              | 'ds-al-coda'
+                              | 'dc-al-coda'
+                              | 'ds-al-fine'
+                              | 'dc-al-fine',
+                            cnt,
+                          );
+                        }
+                      }}
+                      className={`rounded-md py-1 text-[11px] font-semibold transition cursor-pointer ${
+                        navJumpRepeat === cnt
+                          ? 'bg-amber-400 text-neutral-950'
+                          : 'bg-[#333333] text-neutral-300 hover:bg-white/15'
+                      }`}
+                    >
+                      {cnt}x
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </aside>

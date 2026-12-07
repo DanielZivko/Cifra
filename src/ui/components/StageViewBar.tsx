@@ -3,6 +3,8 @@ import { ChevronLeft, ChevronRight, ListMusic, Minus, PenLine, Plus, RotateCcw }
 import { useCifraStore } from '../../store/useCifraStore';
 import { getSongWrittenKey, KEY_OPTIONS } from '../../core/chord/chordEngine';
 import { getSetlistEntries } from '../../core/model/defaults';
+import { getEffectiveSongBpm } from '../../core/sync/beatSyncEngine';
+import { AppSelect } from './CustomControls';
 
 interface StageViewBarProps {
   sidebarOpen?: boolean;
@@ -50,8 +52,8 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   const baseKey = useMemo(() => getSongWrittenKey(song), [song]);
   const effectiveSemitone = (((baseKey.semitone + stageTransposeSemitones) % 12) + 12) % 12;
 
-  // Subtle BPM pulse LED
-  const bpm = song.meta.bpm;
+  // Subtle BPM pulse LED (automatically uses audio sync average BPM if no manual BPM set)
+  const bpm = getEffectiveSongBpm(song).bpm;
   const [blinkEnabled, setBlinkEnabled] = useState(true);
   const [beatFlash, setBeatFlash] = useState(false);
 
@@ -125,19 +127,25 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
             <Minus className="h-3.5 w-3.5" />
           </button>
 
-          <select
-            aria-label="Selecionar tonalidade"
-            value={effectiveSemitone}
-            onChange={(e) => handleSelectTargetSemitone(Number(e.target.value))}
-            className="h-7 rounded-lg bg-[#232323] px-2.5 text-xs font-bold text-amber-300 outline-none ring-1 ring-white/10 focus:ring-amber-400 cursor-pointer"
-          >
-            {KEY_OPTIONS.map((opt) => (
-              <option key={opt.semitone} value={opt.semitone}>
-                {opt.label}
-                {baseKey.isMinor ? 'm' : ''}
-              </option>
-            ))}
-          </select>
+          <AppSelect
+            ariaLabel="Selecionar tonalidade"
+            value={String(effectiveSemitone)}
+            onChange={(val) => handleSelectTargetSemitone(Number(val))}
+            placement="top"
+            align="left"
+            menuWidthClass="w-[184px]"
+            groups={[
+              {
+                label: 'Tonalidade',
+                columns: 4,
+                options: KEY_OPTIONS.map((opt) => ({
+                  value: String(opt.semitone),
+                  label: `${opt.label}${baseKey.isMinor ? 'm' : ''}`,
+                })),
+              },
+            ]}
+            triggerClassName="inline-flex h-7 items-center justify-between gap-1.5 rounded-lg bg-[#232323] px-2.5 text-xs font-bold text-amber-300 outline-none ring-1 ring-white/10 hover:bg-[#2f2f2f] hover:ring-amber-400/50 cursor-pointer transition"
+          />
 
           <button
             type="button"

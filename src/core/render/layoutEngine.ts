@@ -1,5 +1,6 @@
 import type { Measure, SongDocument } from '../model/types';
 import { getEffectiveTimeSignature } from '../model/defaults';
+import { getEffectiveSongBpm } from '../sync/beatSyncEngine';
 import { formatChordForRender, type FormattedChordParts } from '../chord/chordEngine';
 import { parseNavJumpText, parseRepeatCountText } from '../patterns/navTextParser';
 import {
@@ -753,7 +754,8 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
       const subtitleParts: string[] = [];
       if (meta.genre.trim()) subtitleParts.push(meta.genre.trim());
-      if (meta.bpm && meta.bpm > 0) subtitleParts.push(`${meta.bpm} bpm`);
+      const effectiveBpm = getEffectiveSongBpm(song).bpm;
+      if (effectiveBpm && effectiveBpm > 0) subtitleParts.push(`${effectiveBpm} bpm`);
 
       if (subtitleParts.length > 0) {
         primitives.push({

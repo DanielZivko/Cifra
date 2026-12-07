@@ -135,8 +135,10 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe(beforeChord);
 
     // Live key selection (D -> F = +3 semitones) transposes SVG view without mutating saved song!
-    const keySelect = screen.getByLabelText('Selecionar tonalidade');
-    fireEvent.change(keySelect, { target: { value: '5' } }); // F
+    const keySelectBtn = screen.getByRole('button', { name: 'Selecionar tonalidade' });
+    fireEvent.click(keySelectBtn);
+    const stageKeyListbox = screen.getByRole('listbox', { name: 'Selecionar tonalidade' });
+    fireEvent.click(within(stageKeyListbox).getByRole('option', { name: 'F' }));
     const svgTexts = Array.from(container.querySelectorAll('svg text')).map((el) => el.textContent);
     expect(svgTexts).toContain('F');
     expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe('D');
@@ -567,17 +569,21 @@ describe('Cifra App UI & KeyEngine integration', () => {
       useCifraStore.getState().songs.some((s) => s.id === 'song_rascunho_linear'),
     ).toBe(true);
 
-    // Inspector key controls: Nominal vs Transpor + Playlist key override
-    const keySelect = screen.getByLabelText('Tonalidade da música') as HTMLSelectElement;
+    // Inspector key controls: Nominal vs Transpor + Playlist key override (via custom AppSelect popovers)
+    const keySelectBtn = screen.getByRole('button', { name: 'Tonalidade da música' });
     fireEvent.click(screen.getByRole('button', { name: 'Nominal' }));
-    fireEvent.change(keySelect, { target: { value: 'A' } });
+    fireEvent.click(keySelectBtn);
+    const keyListbox = screen.getByRole('listbox', { name: 'Tonalidade da música' });
+    fireEvent.click(within(keyListbox).getByRole('option', { name: 'A' }));
     expect(useCifraStore.getState().getActiveSong().meta.key).toBe('A');
     // Chords stay in D because mode was Nominal!
     expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe('D');
 
     // Playlist key override updates only Setlist 1 entry
-    const plKeySelect = screen.getByLabelText('Tonalidade na playlist') as HTMLSelectElement;
-    fireEvent.change(plKeySelect, { target: { value: 'Eb' } });
+    const plKeySelectBtn = screen.getByRole('button', { name: 'Tonalidade na playlist' });
+    fireEvent.click(plKeySelectBtn);
+    const plListbox = screen.getByRole('listbox', { name: 'Tonalidade na playlist' });
+    fireEvent.click(within(plListbox).getByRole('option', { name: 'Eb' }));
     const entry = useCifraStore
       .getState()
       .setlists.find((s) => s.id === 'setlist_1')
@@ -822,15 +828,24 @@ describe('Cifra App UI & KeyEngine integration', () => {
   });
 
   it('inserting a mid-song time signature via Inspector with selected measures automatically restores original meter on the following measure', () => {
-    render(<App />);
+    const { container } = render(<App />);
+
+    // Zero native <select> controls anywhere in the app (all replaced by custom AppSelect!)
+    expect(container.querySelectorAll('select').length).toBe(0);
+
+    // Descriptive labels "Fórmula de compasso" & "Quebra de linha" present in Inspector
+    expect(screen.getByText('Fórmula de compasso')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Quebra de linha' })).toBeTruthy();
 
     // Select measures 2..3 (1-based: compassos 3–4) on O Mar Serenou (2/4)
     act(() => {
       useCifraStore.getState().setSelectionRange({ startMeasure: 2, endMeasure: 3 });
     });
 
-    const meterSelect = screen.getByLabelText('Mudança de compasso neste compasso') as HTMLSelectElement;
-    fireEvent.change(meterSelect, { target: { value: '3/4' } });
+    const meterBtn = screen.getByRole('button', { name: 'Mudança de compasso neste compasso' });
+    fireEvent.click(meterBtn);
+    const meterListbox = screen.getByRole('listbox', { name: 'Mudança de compasso neste compasso' });
+    fireEvent.click(within(meterListbox).getByRole('option', { name: '3/4' }));
 
     const measures = useCifraStore.getState().getActiveSong().measures;
     expect(measures[2].timeSignature).toEqual({ beats: 3, beatType: 4 });
@@ -840,5 +855,41 @@ describe('Cifra App UI & KeyEngine integration', () => {
     // Measure 4 (next after selection) automatically reverts to 2/4
     expect(measures[4].timeSignature).toEqual({ beats: 2, beatType: 4 });
     expect(measures[4].slots.length).toBe(2);
+  });
+
+  it('auto-populates song BPM from synced audio average BPM and allows manual override afterwards', () => {
+    const { container } = render(<App />);
+    const bpmInput = screen.getByLabelText('BPM') as HTMLInputElement;
+    expect(bpmInput.value).toBe('');
+
+    // Attach synced audio with beats every 500ms -> 120 BPM average
+    act(() => {
+      useCifraStore.getState().setAudioConfig({
+        sourceType: 'local',
+        url: '',
+        localFileName: 'samba.mp3',
+        syncMap: {
+          mode: 'per-beat',
+          anchorUnrolledIndex: 0,
+          anchorBeat: 1,
+          latencyOffsetMs: 0,
+          timestampsMs: [1000, 1500, 2000, 2500, 3000],
+        },
+      });
+    });
+
+    // BPM input and rendered SVG sheet automatically show 120 BPM with "Sync" badge!
+    expect(bpmInput.value).toBe('120');
+    expect(screen.getByTestId('bpm-sync-badge')).toBeTruthy();
+    const svgTexts = Array.from(container.querySelectorAll('svg text')).map((el) => el.textContent);
+    expect(svgTexts.some((t) => t?.includes('120 bpm'))).toBe(true);
+
+    // User can still override BPM manually at any time
+    fireEvent.focus(bpmInput);
+    fireEvent.change(bpmInput, { target: { value: '128' } });
+    fireEvent.blur(bpmInput);
+    expect(bpmInput.value).toBe('128');
+    expect(useCifraStore.getState().getActiveSong().meta.bpm).toBe(128);
+    expect(screen.queryByTestId('bpm-sync-badge')).toBeNull();
   });
 });

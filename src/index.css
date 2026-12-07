@@ -95,3 +95,65 @@ body,
 .cifra-caret {
   animation: pulseBeat 1s ease-in-out infinite;
 }
+
+/* Custom Cifra range slider (replaces native macOS/Windows/browser slider chrome) */
+.cifra-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 999px;
+  outline: none;
+  cursor: pointer;
+  background: linear-gradient(
+    to right,
+    #fbbf24 0%,
+    #fbbf24 var(--slider-pct, 50%),
+    #232323 var(--slider-pct, 50%),
+    #232323 100%
+  );
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  transition: box-shadow 150ms ease;
+}
+
+.cifra-slider:hover {
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.35);
+}
+
+.cifra-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #fafafa;
+  border: 2px solid #fbbf24;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+}
+
+.cifra-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.14);
+  background: #fef3c7;
+  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.22), 0 2px 6px rgba(0, 0, 0, 0.6);
+}
+
+.cifra-slider:active::-webkit-slider-thumb {
+  transform: scale(1.18);
+  background: #fbbf24;
+}
+
+.cifra-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #fafafa;
+  border: 2px solid #fbbf24;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.cifra-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: transparent;
+}

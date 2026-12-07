@@ -23,6 +23,7 @@ import {
 } from '../../audio/linkParser';
 import { estimateBpm, getEffectiveBeatTimestamps } from '../../core/sync/beatSyncEngine';
 import type { CifraAudioController } from '../../audio/audioController';
+import { AppSlider } from './CustomControls';
 import {
   attachLocalAudioFileToActiveSong,
   buildLocalAudioSourceKey,
@@ -743,15 +744,14 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
                 </div>
 
                 {/* Snapping range slider locked to 0.25x steps (0.25x -> 2x) */}
-                <input
-                  type="range"
+                <AppSlider
                   min={0.25}
                   max={2}
                   step={0.25}
                   value={snapPlaybackRate(audioRuntime.playbackRate)}
-                  aria-label="Slider de velocidade"
-                  onChange={(e) => handleSetSpeed(parseFloat(e.target.value))}
-                  className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-[#3c3c3c] accent-amber-400"
+                  ariaLabel="Slider de velocidade"
+                  onChange={(val) => handleSetSpeed(val)}
+                  className="w-full"
                 />
 
                 {/* Visual 0.25x step detents aligned exactly to slider thumb positions */}
