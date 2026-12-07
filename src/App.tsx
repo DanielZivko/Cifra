@@ -40,16 +40,22 @@ export const App: React.FC = () => {
 
   const audioRef = useRef<CifraAudioController | null>(null);
   const dragDepthRef = useRef(0);
+  const stageGestureRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const suppressStageClickUntilRef = useRef<number>(0);
   const [draggingAudio, setDraggingAudio] = useState(false);
   // Default open on desktop in Visualization Mode; collapsed slide-over drawer on mobile phones
   const [stageSidebarOpen, setStageSidebarOpen] = useState<boolean>(() => isDesktopViewport());
+  const [stageFullscreen, setStageFullscreen] = useState<boolean>(false);
   const [mobileDrawer, setMobileDrawer] = useState<'sidebar' | 'inspector' | null>(null);
   const [mobilePlayerOpen, setMobilePlayerOpen] = useState(false);
 
   useEffect(() => {
     if (focusMode) {
       setStageSidebarOpen(isDesktopViewport());
+      setStageFullscreen(false);
       setMobileDrawer(null);
+    } else {
+      setStageFullscreen(false);
     }
   }, [focusMode]);
 
@@ -243,18 +249,64 @@ export const App: React.FC = () => {
     </div>
   ) : null;
 
+  const isInteractiveStageTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(target.closest('button, a, input, textarea, select, [role="button"], [role="dialog"], [role="listbox"]'));
+  };
+
+  const handleStageGestureStart = (clientX: number, clientY: number, target: EventTarget | null) => {
+    if (isInteractiveStageTarget(target)) {
+      stageGestureRef.current = null;
+      return;
+    }
+    stageGestureRef.current = { x: clientX, y: clientY, time: performance.now() };
+  };
+
+  const handleStageGestureEnd = (clientX: number, clientY: number) => {
+    const start = stageGestureRef.current;
+    stageGestureRef.current = null;
+    if (!start) return;
+    const dx = clientX - start.x;
+    const dy = clientY - start.y;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+
+    // Horizontal finger swipe (>48px and clearly horizontal): next/previous song in setlist!
+    if (absX >= 48 && absX > absY * 1.25) {
+      suppressStageClickUntilRef.current = performance.now() + 400;
+      useCifraStore.getState().stepActiveSongInSetlist(dx < 0 ? 1 : -1);
+    }
+  };
+
+  const handleStageSheetClick = (e: React.MouseEvent<HTMLElement>) => {
+    if (performance.now() < suppressStageClickUntilRef.current) return;
+    if (isInteractiveStageTarget(e.target)) return;
+    setStageFullscreen((v) => !v);
+  };
+
   // Read-Only Visualization / Stage Mode: top stage bar + fit-to-screen cropped chord sheet + toggleable left songs/setlists drawer + compact bottom mini player!
+  // 1 tap/click on sheet toggles full-bleed distraction-free fullscreen; horizontal swipe changes songs!
   if (focusMode) {
     return (
-      <div className="relative flex h-[100dvh] w-screen flex-col gap-2 sm:gap-3 bg-[#262626] p-2 sm:p-3 overflow-hidden select-none">
-        <StageViewBar
-          sidebarOpen={stageSidebarOpen}
-          onToggleSidebar={() => setStageSidebarOpen((v) => !v)}
-        />
+      <div
+        data-testid="stage-root"
+        data-fullscreen={stageFullscreen ? 'true' : 'false'}
+        className={`relative flex h-[100dvh] w-screen flex-col overflow-hidden select-none ${
+          stageFullscreen
+            ? 'gap-0 bg-[#1e1e1e] p-0.5'
+            : 'gap-2 sm:gap-3 bg-[#262626] p-2 sm:p-3'
+        }`}
+      >
+        {!stageFullscreen && (
+          <StageViewBar
+            sidebarOpen={stageSidebarOpen}
+            onToggleSidebar={() => setStageSidebarOpen((v) => !v)}
+          />
+        )}
 
         <div className="relative flex min-h-0 flex-1 gap-3">
           {/* Setlists panel: docked left on desktop (default open), slide-over drawer on mobile phones */}
-          {stageSidebarOpen && (
+          {!stageFullscreen && stageSidebarOpen && (
             <div
               data-testid="stage-sidebar-panel"
               className="fixed inset-0 z-40 flex md:static md:inset-auto md:z-auto md:h-full md:shrink-0"
@@ -277,11 +329,41 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <main className="relative flex min-w-0 flex-1 items-center justify-center overflow-hidden rounded-2xl bg-[#303030] p-1.5 sm:p-2">
+          <main
+            data-testid="stage-sheet-area"
+            onClick={handleStageSheetClick}
+            onTouchStart={(e) => {
+              if (e.touches.length === 1) {
+                handleStageGestureStart(e.touches[0].clientX, e.touches[0].clientY, e.target);
+              }
+            }}
+            onTouchEnd={(e) => {
+              if (e.changedTouches.length >= 1) {
+                handleStageGestureEnd(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+              }
+            }}
+            onPointerDown={(e) => {
+              if (e.pointerType !== 'touch' && e.button === 0) {
+                handleStageGestureStart(e.clientX, e.clientY, e.target);
+              }
+            }}
+            onPointerUp={(e) => {
+              if (e.pointerType !== 'touch') {
+                handleStageGestureEnd(e.clientX, e.clientY);
+              }
+            }}
+            className={`relative flex min-w-0 flex-1 items-center justify-center overflow-hidden touch-pan-y cursor-pointer ${
+              stageFullscreen
+                ? 'rounded-lg bg-[#242424] p-0'
+                : 'rounded-2xl bg-[#303030] p-1.5 sm:p-2'
+            }`}
+          >
             {/* Discreet top-right GitHub update checker */}
-            <div className="absolute right-2.5 top-2.5 z-30">
-              <UpdateCheckButton variant="floating" />
-            </div>
+            {!stageFullscreen && (
+              <div className="absolute right-2.5 top-2.5 z-30">
+                <UpdateCheckButton variant="floating" />
+              </div>
+            )}
 
             <SheetCanvas
               audioController={audioRef.current}
@@ -292,7 +374,7 @@ export const App: React.FC = () => {
           </main>
         </div>
 
-        <StageMiniPlayer audioController={audioRef.current} />
+        {!stageFullscreen && <StageMiniPlayer audioController={audioRef.current} />}
         {dropOverlay}
         {toastMessage && (
           <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#1e1e1e]/95 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-xl ring-1 ring-amber-400/35 backdrop-blur">

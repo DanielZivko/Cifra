@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Search, Sparkles, X } from 'lucide-react';
+import { Check, CornerDownLeft, MoreHorizontal, Search, Sparkles, Type, X } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
 import {
   exportSongsToPdfBytes,
@@ -7,6 +7,26 @@ import {
   triggerDownload,
 } from '../../core/pdf/pdfExporter';
 import { exportToMusicXml } from '../../core/musicxml/musicXmlCodec';
+import {
+  BarlineDoubleLeftIcon,
+  BarlineDoubleRightIcon,
+  BarlineFinalIcon,
+  BarlineSingleIcon,
+  CodaIcon,
+  DiamondIcon,
+  FermataIcon,
+  FlatIcon,
+  OneBarRepeatIcon,
+  RepeatContextualIcon,
+  RepeatEndIcon,
+  RepeatStartIcon,
+  SecondaryChordIcon,
+  SegnoIcon,
+  SharpIcon,
+  SpaceAboveIcon,
+  TwoBarRepeatIcon,
+  VoltaIcon,
+} from './MusicalIcons';
 
 /** Non-intrusive floating pill at the top of the sheet when a repeating pattern is detected */
 export const LivePatternPill: React.FC = () => {
@@ -387,8 +407,11 @@ export const CommandPaletteModal: React.FC = () => {
   );
 };
 
-/** Compact Touch Musical Keyboard for Android / Mobile / Tablet viewports */
+/** Compact Touch Musical Keyboard for Android / Mobile / Tablet portrait viewports */
 export const MobileChordBar: React.FC = () => {
+  const songs = useCifraStore((s) => s.songs);
+  const activeSongId = useCifraStore((s) => s.activeSongId);
+  const cursor = useCifraStore((s) => s.cursor);
   const appendChar = useCifraStore((s) => s.appendCharToCurrentSlot);
   const backspace = useCifraStore((s) => s.backspaceCurrentSlot);
   const advanceBeat = useCifraStore((s) => s.advanceBeat);
@@ -397,60 +420,572 @@ export const MobileChordBar: React.FC = () => {
   const applyTwoBar = useCifraStore((s) => s.applyQuickTwoBarRepeat);
   const applyNoChord = useCifraStore((s) => s.applyQuickNoChord);
   const toggleRepeat = useCifraStore((s) => s.toggleContextualRepeatBarline);
+  const setMeasureLeftBarline = useCifraStore((s) => s.setMeasureLeftBarline);
+  const setMeasureRightBarline = useCifraStore((s) => s.setMeasureRightBarline);
+  const toggleSlotCue = useCifraStore((s) => s.toggleSlotCue);
+  const startSecondaryChordEdit = useCifraStore((s) => s.startSecondaryChordEdit);
+  const toggleMeasureNavMarker = useCifraStore((s) => s.toggleMeasureNavMarker);
+  const setMeasureVolta = useCifraStore((s) => s.setMeasureVolta);
+  const triggerSectionMarker = useCifraStore((s) => s.triggerSectionMarker);
+  const setRowSpaceAbove = useCifraStore((s) => s.setRowSpaceAbove);
+  const toggleLineBreakAfter = useCifraStore((s) => s.toggleLineBreakAfter);
+  const startInlineTextEdit = useCifraStore((s) => s.startInlineTextEdit);
+
+  const [openPopover, setOpenPopover] = useState<'ext' | 'other' | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
+
+  const song = useMemo(
+    () => songs.find((s) => s.id === activeSongId) ?? songs[0],
+    [songs, activeSongId],
+  );
+  const mIdx = cursor.measureIndex;
+  const currentMeasure = song?.measures[mIdx];
+
+  useEffect(() => {
+    if (!openPopover) return;
+    const onPointerDown = (e: MouseEvent | TouchEvent) => {
+      if (barRef.current && !barRef.current.contains(e.target as Node)) {
+        setOpenPopover(null);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('touchstart', onPointerDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('touchstart', onPointerDown);
+    };
+  }, [openPopover]);
+
+  const appendToken = (token: string) => {
+    for (const ch of token) appendChar(ch);
+  };
 
   const keyCls =
-    'flex h-9 items-center justify-center rounded-lg bg-[#272727] text-xs font-semibold text-neutral-100 active:bg-amber-400 active:text-neutral-950';
+    'flex h-9 items-center justify-center rounded-lg bg-[#272727] text-xs font-semibold text-neutral-100 active:bg-amber-400 active:text-neutral-950 transition select-none cursor-pointer';
+  const popBtnCls =
+    'flex h-9 items-center justify-center rounded-lg bg-[#2c2c2c] text-xs font-semibold text-neutral-100 hover:bg-amber-400 hover:text-neutral-950 active:bg-amber-400 active:text-neutral-950 ring-1 ring-white/8 transition select-none cursor-pointer';
+
+  const PRIMARY_EXTENSIONS = ['2', '4', '6', '9', '11', '13'] as const;
+  const EXTRA_EXTENSIONS = ['b5', '#5', 'b9', '#9', '#11', 'b13', 'add9', '6/9', '°', '°7', '+', 'alt', 'W/'] as const;
 
   return (
-    <div className="lg:hidden shrink-0 rounded-2xl bg-[#383838] p-2 space-y-1.5">
+    <div
+      ref={barRef}
+      data-testid="mobile-chord-bar"
+      className="relative lg:hidden shrink-0 rounded-2xl bg-[#383838] p-2 space-y-1.5"
+    >
+      {/* Chord Extensions Popover */}
+      {openPopover === 'ext' && (
+        <div
+          role="dialog"
+          aria-label="Extensões de acorde"
+          className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 rounded-2xl bg-[#222222]/98 p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md space-y-2"
+        >
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[11px] font-semibold text-amber-300">
+              Extensões e alterações
+            </span>
+            <button
+              type="button"
+              aria-label="Fechar extensões"
+              onClick={() => setOpenPopover(null)}
+              className="flex h-6 w-6 items-center justify-center rounded-md bg-white/8 text-neutral-300 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-6 gap-1.5">
+            {PRIMARY_EXTENSIONS.map((ext) => (
+              <button
+                key={ext}
+                type="button"
+                onClick={() => {
+                  appendToken(ext);
+                  setOpenPopover(null);
+                }}
+                className="flex h-10 items-center justify-center rounded-lg bg-[#2e2e2e] text-sm font-bold text-amber-200 ring-1 ring-amber-400/25 hover:bg-amber-400 hover:text-neutral-950 active:bg-amber-400 active:text-neutral-950 transition cursor-pointer"
+              >
+                {ext}
+              </button>
+            ))}
+          </div>
+          <div className="grid grid-cols-7 gap-1">
+            {EXTRA_EXTENSIONS.map((ext) => (
+              <button
+                key={ext}
+                type="button"
+                onClick={() => {
+                  appendToken(ext);
+                  setOpenPopover(null);
+                }}
+                className={`${popBtnCls} h-8 text-[11px]`}
+              >
+                {ext}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* "Outros" Popover — all desktop Inspector musical symbols not shown directly on portrait keyboard */}
+      {openPopover === 'other' && (
+        <div
+          role="dialog"
+          aria-label="Outros símbolos musicais"
+          className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 max-h-[60vh] overflow-y-auto rounded-2xl bg-[#222222]/98 p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md space-y-2.5"
+        >
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[11px] font-semibold text-amber-300">
+              Outros símbolos (Compasso {mIdx + 1})
+            </span>
+            <button
+              type="button"
+              aria-label="Fechar outros símbolos"
+              onClick={() => setOpenPopover(null)}
+              className="flex h-6 w-6 items-center justify-center rounded-md bg-white/8 text-neutral-300 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {/* Barras & Retornellos */}
+          <div className="space-y-1">
+            <div className="text-[10px] font-medium uppercase tracking-wider text-neutral-400">
+              Barras e Retornellos
+            </div>
+            <div className="grid grid-cols-6 gap-1.5">
+              <button
+                type="button"
+                aria-label="Barra simples"
+                title="Barra simples esquerda"
+                onClick={() => {
+                  setMeasureLeftBarline(mIdx, 'single');
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <BarlineSingleIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Barra dupla esq."
+                title="Barra dupla esquerda"
+                onClick={() => {
+                  setMeasureLeftBarline(mIdx, 'double');
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <BarlineDoubleLeftIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Barra dupla dir."
+                title="Barra dupla direita"
+                onClick={() => {
+                  setMeasureRightBarline(mIdx, 'double');
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <BarlineDoubleRightIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Barra final"
+                title="Barra final"
+                onClick={() => {
+                  setMeasureRightBarline(mIdx, 'final');
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <BarlineFinalIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Retornello início"
+                title="Retornello início"
+                onClick={() => {
+                  setMeasureLeftBarline(mIdx, 'repeat-start');
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <RepeatStartIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Retornello fim"
+                title="Retornello fim"
+                onClick={() => {
+                  setMeasureRightBarline(mIdx, 'repeat-end');
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <RepeatEndIcon className="h-5 w-5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Expressão, Layout & Texto */}
+          <div className="space-y-1">
+            <div className="text-[10px] font-medium uppercase tracking-wider text-neutral-400">
+              Expressão, Texto e Espaçamento
+            </div>
+            <div className="grid grid-cols-7 gap-1">
+              <button
+                type="button"
+                aria-label="Fermata"
+                title="Fermata"
+                onClick={() => {
+                  toggleSlotCue('fermata');
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <FermataIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Nota longa"
+                title="Nota longa / Diamond"
+                onClick={() => {
+                  toggleSlotCue('diamond');
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <DiamondIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Acorde secundário"
+                title="Acorde secundário acima do compasso"
+                onClick={() => {
+                  startSecondaryChordEdit();
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <SecondaryChordIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Texto na cifra"
+                title="Inserir texto acima/abaixo do compasso"
+                onClick={() => {
+                  startInlineTextEdit();
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <Type className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="Quebra de linha"
+                title="Quebra de linha"
+                onClick={() => {
+                  toggleLineBreakAfter(mIdx);
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <CornerDownLeft className="h-4 w-4" />
+              </button>
+              {([1, 2] as const).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  aria-label={`Espaçamento acima nível ${lvl}`}
+                  title={`Espaçamento acima nível ${lvl}`}
+                  onClick={() => {
+                    setRowSpaceAbove(lvl);
+                    setOpenPopover(null);
+                  }}
+                  className={popBtnCls}
+                >
+                  <SpaceAboveIcon level={lvl} className="h-5 w-5" />
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Navegação (Segno, Coda, D.S., D.C., Fine, END) */}
+          <div className="space-y-1">
+            <div className="text-[10px] font-medium uppercase tracking-wider text-neutral-400">
+              Navegação e Forma
+            </div>
+            <div className="grid grid-cols-5 gap-1">
+              <button
+                type="button"
+                aria-label="Segno"
+                onClick={() => {
+                  toggleMeasureNavMarker(mIdx, 'segno');
+                  setOpenPopover(null);
+                }}
+                className={`${popBtnCls} ${currentMeasure?.navMarkers?.includes('segno') ? '!bg-amber-400 !text-neutral-950' : ''}`}
+              >
+                <SegnoIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Coda"
+                onClick={() => {
+                  toggleMeasureNavMarker(mIdx, 'coda');
+                  setOpenPopover(null);
+                }}
+                className={`${popBtnCls} ${currentMeasure?.navMarkers?.includes('coda') ? '!bg-amber-400 !text-neutral-950' : ''}`}
+              >
+                <CodaIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                aria-label="To Coda"
+                onClick={() => {
+                  toggleMeasureNavMarker(mIdx, 'to-coda');
+                  setOpenPopover(null);
+                }}
+                className={`${popBtnCls} gap-0.5 text-[10px] font-bold ${currentMeasure?.navMarkers?.includes('to-coda') ? '!bg-amber-400 !text-neutral-950' : ''}`}
+              >
+                <span>To</span>
+                <CodaIcon className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Fine"
+                onClick={() => {
+                  toggleMeasureNavMarker(mIdx, 'fine');
+                  setOpenPopover(null);
+                }}
+                className={`${popBtnCls} text-[11px] italic ${currentMeasure?.navMarkers?.includes('fine') ? '!bg-amber-400 !text-neutral-950' : ''}`}
+              >
+                Fine
+              </button>
+              <button
+                type="button"
+                aria-label="END"
+                onClick={() => {
+                  toggleMeasureNavMarker(mIdx, 'end');
+                  setOpenPopover(null);
+                }}
+                className={`${popBtnCls} text-[10.5px] ${currentMeasure?.navMarkers?.includes('end') ? '!bg-amber-400 !text-neutral-950' : ''}`}
+              >
+                END
+              </button>
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {(
+                [
+                  { id: 'ds-al-coda', label: 'D.S. al Coda' },
+                  { id: 'ds-al-fine', label: 'D.S. al Fine' },
+                  { id: 'dc-al-coda', label: 'D.C. al Coda' },
+                  { id: 'dc-al-fine', label: 'D.C. al Fine' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    toggleMeasureNavMarker(mIdx, item.id);
+                    setOpenPopover(null);
+                  }}
+                  className={`${popBtnCls} h-8 text-[10px] italic ${
+                    currentMeasure?.navMarkers?.includes(item.id)
+                      ? '!bg-amber-400 !text-neutral-950'
+                      : ''
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Casas (Voltas) */}
+          <div className="grid grid-cols-4 gap-1.5">
+            {([1, 2, 3, 4] as const).map((v) => (
+              <button
+                key={v}
+                type="button"
+                aria-label={`Casa ${v}`}
+                onClick={() => {
+                  setMeasureVolta(mIdx, v);
+                  setOpenPopover(null);
+                }}
+                className={`${popBtnCls} h-8 ${
+                  currentMeasure?.volta === v ? '!bg-amber-400 !text-neutral-950' : ''
+                }`}
+              >
+                <VoltaIcon num={v} className="h-4 w-8" />
+              </button>
+            ))}
+          </div>
+
+          {/* Seções */}
+          <div className="grid grid-cols-7 gap-1">
+            {(['In', 'A', 'B', 'C', 'D', 'E', 'V'] as const).map((sec) => {
+              const active = currentMeasure?.section?.toUpperCase() === sec.toUpperCase();
+              return (
+                <button
+                  key={sec}
+                  type="button"
+                  aria-label={`Seção ${sec}`}
+                  onClick={() => {
+                    triggerSectionMarker(sec);
+                    setOpenPopover(null);
+                  }}
+                  className={`flex h-8 items-center justify-center rounded-lg text-[11.5px] font-bold ring-1 transition cursor-pointer ${
+                    active
+                      ? 'bg-amber-400 text-neutral-950 ring-amber-300'
+                      : 'bg-[#181818] text-white ring-white/15 hover:bg-amber-400 hover:text-neutral-950'
+                  }`}
+                >
+                  {sec}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Row 1: Root notes + Engraved Sharp & Flat icons */}
       <div className="grid grid-cols-9 gap-1">
-        {['C', 'D', 'E', 'F', 'G', 'A', 'B', '#', 'b'].map((k) => (
+        {['C', 'D', 'E', 'F', 'G', 'A', 'B'].map((k) => (
           <button key={k} type="button" onClick={() => appendChar(k)} className={keyCls}>
             {k}
           </button>
         ))}
+        <button
+          type="button"
+          aria-label="Sustenido"
+          title="Sustenido (#)"
+          onClick={() => appendChar('#')}
+          className={keyCls}
+        >
+          <SharpIcon className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          aria-label="Bemol"
+          title="Bemol (b)"
+          onClick={() => appendChar('b')}
+          className={keyCls}
+        >
+          <FlatIcon className="h-4 w-4" />
+        </button>
       </div>
+
+      {/* Row 2: Qualities, Extensions Popover, Slash, 1-Bar Repeat Icon, Backspace */}
       <div className="grid grid-cols-9 gap-1">
-        {['-', '7', 'Δ7', 'ø', 'sus', '/', 'w/'].map((k) => (
+        {['-', '7', 'Δ7', 'ø', 'sus'].map((k) => (
           <button
             key={k}
             type="button"
-            onClick={() => {
-              for (const ch of k) appendChar(ch);
-            }}
+            onClick={() => appendToken(k)}
             className={keyCls}
           >
             {k}
           </button>
         ))}
-        <button type="button" onClick={applyOneBar} className={keyCls}>
-          %
+        <button
+          type="button"
+          aria-label="Extensões de acorde"
+          aria-expanded={openPopover === 'ext'}
+          title="Extensões (2, 4, 6, 9, 11, 13 e alterações)"
+          onClick={() => setOpenPopover((v) => (v === 'ext' ? null : 'ext'))}
+          className={`${keyCls} text-[11px] ${
+            openPopover === 'ext'
+              ? '!bg-amber-400 !text-neutral-950 ring-1 ring-amber-300'
+              : 'text-amber-300 ring-1 ring-amber-400/25'
+          }`}
+        >
+          Ext.
         </button>
-        <button type="button" onClick={backspace} className={`${keyCls} text-rose-300`}>
+        <button
+          type="button"
+          aria-label="Barra de baixo"
+          title="Baixo (/)"
+          onClick={() => appendChar('/')}
+          className={keyCls}
+        >
+          /
+        </button>
+        <button
+          type="button"
+          aria-label="Repetir 1 compasso"
+          title="Repetir 1 compasso (%)"
+          onClick={applyOneBar}
+          className={keyCls}
+        >
+          <OneBarRepeatIcon className="h-5 w-5" />
+        </button>
+        <button
+          type="button"
+          aria-label="Apagar"
+          onClick={backspace}
+          className={`${keyCls} text-rose-300`}
+        >
           ⌫
         </button>
       </div>
-      <div className="grid grid-cols-5 gap-1">
-        <button type="button" onClick={applyTwoBar} className={keyCls}>
-          // (x)
+
+      {/* Row 3: 2-Bar Repeat Icon, N.C., Repeat Barline Icon, "Outros" Popover, Advance Beat & Measure */}
+      <div className="grid grid-cols-6 gap-1">
+        <button
+          type="button"
+          aria-label="Repetir 2 compassos"
+          title="Repetir 2 compassos"
+          onClick={applyTwoBar}
+          className={keyCls}
+        >
+          <TwoBarRepeatIcon className="h-5 w-5" />
         </button>
-        <button type="button" onClick={applyNoChord} className={keyCls}>
+        <button
+          type="button"
+          title="Sem acorde (N.C.)"
+          onClick={applyNoChord}
+          className={`${keyCls} text-[11px] font-bold`}
+        >
           N.C.
         </button>
-        <button type="button" onClick={toggleRepeat} className={keyCls}>
-          &#123;: :&#125; (:)
+        <button
+          type="button"
+          aria-label="Retornello"
+          title="Retornello início/fim"
+          onClick={toggleRepeat}
+          className={keyCls}
+        >
+          <RepeatContextualIcon className="h-5 w-6" />
+        </button>
+        <button
+          type="button"
+          aria-label="Outros símbolos musicais"
+          aria-expanded={openPopover === 'other'}
+          title="Outros símbolos (barras, voltas, seções, Segno, Coda, fermata...)"
+          onClick={() => setOpenPopover((v) => (v === 'other' ? null : 'other'))}
+          className={`${keyCls} gap-1 text-[10.5px] ${
+            openPopover === 'other'
+              ? '!bg-amber-400 !text-neutral-950 ring-1 ring-amber-300'
+              : 'text-neutral-200 ring-1 ring-white/10'
+          }`}
+        >
+          <MoreHorizontal className="h-3.5 w-3.5 shrink-0" />
+          <span>Outros</span>
         </button>
         <button
           type="button"
           onClick={advanceBeat}
-          className="h-9 rounded-lg bg-amber-400/90 text-xs font-bold text-neutral-950"
+          className="h-9 rounded-lg bg-amber-400/90 text-[11.5px] font-bold text-neutral-950 active:bg-amber-300 cursor-pointer"
         >
           Tempo ↵
         </button>
         <button
           type="button"
           onClick={() => advanceMeasure(false)}
-          className="h-9 rounded-lg bg-amber-500 text-xs font-bold text-neutral-950"
+          className="h-9 rounded-lg bg-amber-500 text-[11.5px] font-bold text-neutral-950 active:bg-amber-400 cursor-pointer"
         >
           Comp. ⇥
         </button>

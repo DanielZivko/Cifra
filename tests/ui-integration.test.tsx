@@ -1039,4 +1039,92 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(useCifraStore.getState().stageTransposeSemitones).toBe(0);
     expect(screen.queryByTestId('stage-audio-pitch-badge')).toBeNull();
   });
+
+  it('toggles distraction-free fullscreen on 1 click on stage sheet and navigates songs via horizontal touch swipe', () => {
+    render(<App />);
+
+    // Ensure at least 2 songs in the active setlist and enter Visualization Mode
+    act(() => {
+      const st = useCifraStore.getState();
+      const slId = st.activeSetlistId ?? st.setlists[0]?.id ?? null;
+      st.addSong(slId, 'Segunda Música Swipe', 'Samba');
+      st.selectSong(st.songs[0].id, slId);
+      if (!st.focusMode) st.toggleFocusMode();
+    });
+
+    const firstSongId = useCifraStore.getState().activeSongId;
+    expect(screen.getByTestId('stage-top-bar')).toBeTruthy();
+    expect(screen.getByTestId('stage-mini-player')).toBeTruthy();
+
+    // 1 click on the sheet area hides top bar, sidebar, and mini player (fullscreen!)
+    const sheetArea = screen.getByTestId('stage-sheet-area');
+    fireEvent.click(sheetArea);
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('true');
+    expect(screen.queryByTestId('stage-top-bar')).toBeNull();
+    expect(screen.queryByTestId('stage-mini-player')).toBeNull();
+    expect(screen.queryByTestId('stage-sidebar-panel')).toBeNull();
+
+    // 1 more click brings all menus back!
+    fireEvent.click(sheetArea);
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+    expect(screen.getByTestId('stage-top-bar')).toBeTruthy();
+    expect(screen.getByTestId('stage-mini-player')).toBeTruthy();
+
+    // Swipe left (right -> left) advances to next song!
+    fireEvent.touchStart(sheetArea, { touches: [{ clientX: 320, clientY: 200 }] });
+    fireEvent.touchEnd(sheetArea, { changedTouches: [{ clientX: 120, clientY: 205 }] });
+    const afterNextId = useCifraStore.getState().activeSongId;
+    expect(afterNextId).not.toBe(firstSongId);
+
+    // Swipe right (left -> right) goes back to previous song!
+    fireEvent.touchStart(sheetArea, { touches: [{ clientX: 100, clientY: 200 }] });
+    fireEvent.touchEnd(sheetArea, { changedTouches: [{ clientX: 290, clientY: 195 }] });
+    expect(useCifraStore.getState().activeSongId).toBe(firstSongId);
+  });
+
+  it('renders MobileChordBar with SVG icons, chord extensions popover (2,4,6,9,11,13), and Outros musical symbols popover', () => {
+    render(<App />);
+
+    // Switch to Editor Mode with clean slot
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.setSlotText(0, 0, 'C', false);
+      st.setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+
+    const bar = screen.getByTestId('mobile-chord-bar');
+
+    // Authentic vector SVG icons inside Sharp, Flat, 1-bar repeat, 2-bar repeat, and Repeat barline buttons
+    for (const label of [
+      'Sustenido',
+      'Bemol',
+      'Repetir 1 compasso',
+      'Repetir 2 compassos',
+      'Retornello',
+    ]) {
+      const btn = within(bar).getByRole('button', { name: label });
+      expect(btn.querySelector('svg')).toBeTruthy();
+    }
+
+    // Open chord extensions popover -> verify 2, 4, 6, 9, 11, 13 -> click 9 -> appends '9' to 'C' -> 'C9'
+    fireEvent.click(within(bar).getByRole('button', { name: 'Extensões de acorde' }));
+    const extDialog = within(bar).getByRole('dialog', { name: 'Extensões de acorde' });
+    for (const ext of ['2', '4', '6', '9', '11', '13']) {
+      expect(within(extDialog).getByRole('button', { name: ext })).toBeTruthy();
+    }
+    fireEvent.click(within(extDialog).getByRole('button', { name: '9' }));
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe('C9');
+
+    // Open "Outros" popover -> verify desktop symbols & apply Fermata + Segno
+    fireEvent.click(within(bar).getByRole('button', { name: 'Outros símbolos musicais' }));
+    const otherDialog = within(bar).getByRole('dialog', { name: 'Outros símbolos musicais' });
+    fireEvent.click(within(otherDialog).getByRole('button', { name: 'Fermata' }));
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].fermata).toBe(true);
+
+    fireEvent.click(within(bar).getByRole('button', { name: 'Outros símbolos musicais' }));
+    const otherDialog2 = within(bar).getByRole('dialog', { name: 'Outros símbolos musicais' });
+    fireEvent.click(within(otherDialog2).getByRole('button', { name: 'Segno' }));
+    expect(useCifraStore.getState().getActiveSong().measures[0].navMarkers).toContain('segno');
+  });
 });

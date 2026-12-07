@@ -202,6 +202,43 @@ export const SpaceAboveIcon: React.FC<{ level: 1 | 2 | 3; className?: string }> 
   );
 };
 
+/** Authentic engraved musical sharp accidental (♯) */
+export const SharpIcon: React.FC<IconProps> = ({ className = 'h-4 w-4' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <line x1="9.2" y1="3.5" x2="8.4" y2="20.5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+    <line x1="15.6" y1="3" x2="14.8" y2="20" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+    <line x1="5.2" y1="10.2" x2="18.8" y2="7.8" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+    <line x1="5.2" y1="16.2" x2="18.8" y2="13.8" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+  </svg>
+);
+
+/** Authentic engraved musical flat accidental (♭) */
+export const FlatIcon: React.FC<IconProps> = ({ className = 'h-4 w-4' }) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <path
+      d="M8.5 3.5V19.2C11.6 17.6 16.2 15.2 16.2 12.1C16.2 10.1 14.6 9 12.7 9.4C10.9 9.8 9.4 11 8.5 12.2"
+      stroke="currentColor"
+      strokeWidth="2.1"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/** Authentic contextual repeat barline icon (facing repeat-start & repeat-end signs) */
+export const RepeatContextualIcon: React.FC<IconProps> = ({ className = 'h-5 w-6' }) => (
+  <svg viewBox="0 0 28 24" fill="none" className={className} aria-hidden="true">
+    <rect x="3" y="4.5" width="2.5" height="15" rx="0.5" fill="currentColor" />
+    <line x1="7.6" y1="4.8" x2="7.6" y2="19.2" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    <circle cx="10.9" cy="9.4" r="1.45" fill="currentColor" />
+    <circle cx="10.9" cy="14.6" r="1.45" fill="currentColor" />
+    <circle cx="17.1" cy="9.4" r="1.45" fill="currentColor" />
+    <circle cx="17.1" cy="14.6" r="1.45" fill="currentColor" />
+    <line x1="20.4" y1="4.8" x2="20.4" y2="19.2" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    <rect x="22.5" y="4.5" width="2.5" height="15" rx="0.5" fill="currentColor" />
+  </svg>
+);
+
 /** Stacked time signature icon for the "Fórmula de compasso" button */
 export const TimeSigIcon: React.FC<IconProps> = ({ className = 'h-4 w-4' }) => (
   <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
