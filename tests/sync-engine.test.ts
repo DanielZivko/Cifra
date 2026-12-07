@@ -483,5 +483,111 @@ describe('Google Drive Sync Engine (Meu Drive/Cifra)', () => {
     expect(forceRefreshCalled).toBe(true);
     expect(manifest).toBeNull();
     expect(driveFetch).toHaveBeenCalledTimes(2);
+    expect(driveFetch.mock.calls[1]?.[1]?.cache).toBe('no-store');
+  });
+
+  it('adopts renamed playlists (e.g. Samba Silvanei) and full setlist metadata even on legacy Android devices where isPristineDemo was false', async () => {
+    const drive = new MockGoogleDriveStorage();
+
+    // Mac started from demo setlist_1, renamed it to "Samba Silvanei", reordered & set targetKey
+    const macLib = createDemoLibrary();
+    macLib.setlists[0] = {
+      ...macLib.setlists[0],
+      name: 'Samba Silvanei',
+      updatedAt: 50_000,
+      entries: [
+        { songId: macLib.songs[1].id, targetKey: 'Eb' },
+        { songId: macLib.songs[0].id },
+      ],
+    };
+    macLib.songs[0].meta.version = 'Versão 1';
+
+    await runDriveSyncCycle({
+      localSongs: macLib.songs,
+      localSetlists: macLib.setlists,
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 50_000,
+    });
+
+    // Android opened the app before (so isPristineDemo is false in syncMeta), still holding "Setlist 1" & "Setlist 2"
+    const androidLegacyDemo = createDemoLibrary();
+    const legacySyncState: PersistedSyncState = {
+      ...createEmptySyncState(),
+      isPristineDemo: false,
+    };
+
+    const androidSync = await runDriveSyncCycle({
+      localSongs: androidLegacyDemo.songs,
+      localSetlists: androidLegacyDemo.setlists,
+      syncState: legacySyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 90_000,
+    });
+
+    // Android MUST adopt "Samba Silvanei", never overwrite the Drive with "Setlist 1"!
+    expect(androidSync.setlists[0].name).toBe('Samba Silvanei');
+    expect(androidSync.setlists[0].entries).toEqual([
+      { songId: macLib.songs[1].id, targetKey: 'Eb' },
+      { songId: macLib.songs[0].id },
+    ]);
+    expect(androidSync.songs.find((s) => s.id === macLib.songs[0].id)?.meta.version).toBe('Versão 1');
+    expect(androidSync.uploadedCount).toBe(0);
+  });
+
+  it('syncs subsequent playlist renames and order/key changes cleanly between Mac and Android using real Setlist updatedAt', async () => {
+    const drive = new MockGoogleDriveStorage();
+    const s1 = makeSong('song_1', 'O Amanhã', 'A7M', 1_000);
+    const sl = makeSetlist('setlist_1', 'Ensaio Quinta', ['song_1']);
+    sl.updatedAt = 1_000;
+
+    // Initial sync on Mac & Android
+    const mac1 = await runDriveSyncCycle({
+      localSongs: [s1],
+      localSetlists: [sl],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 1_000,
+    });
+    const android1 = await runDriveSyncCycle({
+      localSongs: [],
+      localSetlists: [],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 1_100,
+    });
+    expect(android1.setlists[0].name).toBe('Ensaio Quinta');
+
+    // Mac renames playlist -> uploads
+    const macRenamed: Setlist = {
+      ...mac1.setlists[0],
+      name: 'Samba Silvanei Ao Vivo',
+      updatedAt: 8_000,
+    };
+    const mac2 = await runDriveSyncCycle({
+      localSongs: mac1.songs,
+      localSetlists: [macRenamed],
+      syncState: mac1.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 8_000,
+    });
+    expect(mac2.uploadedCount).toBe(1);
+
+    // Android opens later -> downloads renamed playlist title!
+    const android2 = await runDriveSyncCycle({
+      localSongs: android1.songs,
+      localSetlists: android1.setlists,
+      syncState: android1.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 12_000,
+    });
+    expect(android2.setlists[0].name).toBe('Samba Silvanei Ao Vivo');
+    expect(android2.setlists[0].updatedAt).toBe(8_000);
   });
 });

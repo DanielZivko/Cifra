@@ -161,6 +161,8 @@ export interface Setlist {
   collapsed?: boolean;
   /** Ordered song memberships and per-playlist key overrides */
   entries?: SetlistEntry[];
+  /** Epoch ms of last structural change (name, order, entries, targetKey) */
+  updatedAt?: number;
 }
 
 export interface CursorPosition {

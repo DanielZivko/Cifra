@@ -132,8 +132,16 @@ export class GoogleDriveClient implements DriveSyncStorage {
     const token = await this.getToken(refreshedAuth);
     const headers = new Headers(init.headers);
     headers.set('Authorization', `Bearer ${token}`);
+    const method = (init.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && !headers.has('Cache-Control')) {
+      headers.set('Cache-Control', 'no-cache, no-store');
+    }
 
-    const res = await this.execFetch(url, { ...init, headers });
+    const res = await this.execFetch(url, {
+      ...init,
+      headers,
+      cache: 'no-store',
+    });
 
     if (res.status === 401 && !refreshedAuth) {
       return this.request(url, init, attempt, true);

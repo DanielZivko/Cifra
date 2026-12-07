@@ -156,6 +156,7 @@ export function prepareCifraBundleForImport(
       order: existingSetlistCount + idx,
       collapsed: false,
       entries: remappedEntries,
+      updatedAt: now,
     };
   });
 

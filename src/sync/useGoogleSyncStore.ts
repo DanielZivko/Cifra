@@ -1,10 +1,14 @@
+import { App as CapApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import { create } from 'zustand';
 import {
   clearSyncMetadataForLogout,
+  flushPendingDbWrites,
   loadSyncStateFromDb,
   replaceSyncedLibraryInDb,
   saveSyncStateToDb,
 } from '../store/db';
+import type { Setlist } from '../core/model/types';
 import { useCifraStore } from '../store/useCifraStore';
 import {
   getValidGoogleAccessToken,
@@ -199,6 +203,7 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
         return res.accessToken;
       };
 
+      await flushPendingDbWrites();
       const driveClient = new GoogleDriveClient(getToken);
       const syncState = await loadSyncStateFromDb();
       const cifraState = useCifraStore.getState();
@@ -270,9 +275,31 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
   },
 
   startAutoSyncListeners: () => {
+    const isSetlistUiOnlyChange = (prevList: Setlist[], nextList: Setlist[]): boolean => {
+      if (prevList.length !== nextList.length) return false;
+      for (let i = 0; i < prevList.length; i += 1) {
+        const a = prevList[i];
+        const b = nextList[i];
+        if (
+          a.id !== b.id ||
+          a.name !== b.name ||
+          a.order !== b.order ||
+          a.updatedAt !== b.updatedAt ||
+          a.entries !== b.entries
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+
     const unsubStore = useCifraStore.subscribe((state, prevState) => {
       if (!state.initialized) return;
-      if (state.songs !== prevState.songs || state.setlists !== prevState.setlists) {
+      const songsChanged = state.songs !== prevState.songs;
+      const setlistsStructurallyChanged =
+        state.setlists !== prevState.setlists &&
+        !isSetlistUiOnlyChange(prevState.setlists, state.setlists);
+      if (songsChanged || setlistsStructurallyChanged) {
         get().notifyLocalMutation();
       }
     });
@@ -306,12 +333,28 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
 
+    let capAppHandle: { remove: () => Promise<void> } | null = null;
+    try {
+      if (Capacitor.isNativePlatform()) {
+        void CapApp.addListener('appStateChange', ({ isActive }) => {
+          if (isActive && get().session && isNavigatorOnline()) {
+            void get().syncNow('resume');
+          }
+        }).then((h) => {
+          capAppHandle = h;
+        });
+      }
+    } catch {
+      // Ignore in non-Capacitor test environments
+    }
+
     return () => {
       unsubStore();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
+      void capAppHandle?.remove().catch(() => {});
       if (debounceTimer) {
         clearTimeout(debounceTimer);
         debounceTimer = null;

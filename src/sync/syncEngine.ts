@@ -1,5 +1,5 @@
 import type { Setlist, SongDocument } from '../core/model/types';
-import { genId, normalizeLibrarySetlists } from '../core/model/defaults';
+import { createDemoLibrary, genId, normalizeLibrarySetlists } from '../core/model/defaults';
 import { parseCifraBundle, serializeSongBundle } from '../core/export/cifraBundle';
 import type {
   PersistedSyncState,
@@ -173,6 +173,7 @@ export function serializeSetlistForDrive(setlist: Setlist): string {
       name: setlist.name,
       order: setlist.order,
       collapsed: false,
+      updatedAt: setlist.updatedAt ?? 0,
       entries: (setlist.entries ?? []).map((e) => ({
         songId: e.songId,
         ...(e.targetKey ? { targetKey: e.targetKey } : {}),
@@ -188,6 +189,7 @@ export function parseSetlistFromDrive(rawText: string): Setlist {
     id?: string;
     name?: string;
     order?: number;
+    updatedAt?: number;
     entries?: Setlist['entries'];
   };
   const sl = parsed.setlist ?? (parsed as unknown as Setlist);
@@ -199,8 +201,65 @@ export function parseSetlistFromDrive(rawText: string): Setlist {
     name: sl.name || 'Setlist',
     order: typeof sl.order === 'number' ? sl.order : 0,
     collapsed: false,
+    updatedAt: typeof sl.updatedAt === 'number' ? sl.updatedAt : undefined,
     entries: Array.isArray(sl.entries) ? sl.entries : [],
   };
+}
+
+function computeDemoComparableSongHash(song: SongDocument): string {
+  const normalized = {
+    id: song.id,
+    setlistId: song.setlistId,
+    order: song.order,
+    meta: song.meta,
+    measures: song.measures.map((m) => ({
+      ...m,
+      id: '',
+      slots: m.slots.map((s) => ({ ...s, id: '' })),
+      annotations: m.annotations.map((a) => ({ ...a, id: '' })),
+      rhythmAnnotations: m.rhythmAnnotations?.map((r) => ({
+        ...r,
+        id: '',
+        events: r.events.map((ev) => ({ ...ev, id: '' })),
+      })),
+    })),
+  };
+  return computeCanonicalHash(normalized);
+}
+
+/**
+ * Detects whether a device's local library is still the unmodified factory demo set
+ * (e.g., on devices upgraded from IndexedDB v2 before `syncMeta.isPristineDemo` existed),
+ * so first Google Drive sync cleanly adopts the user's real cloud library without merging
+ * "Setlist 1"/"Setlist 2" or overwriting renamed playlists!
+ */
+export function isUnmodifiedFactoryDemoLibrary(
+  localSongs: SongDocument[],
+  localSetlists: Setlist[],
+): boolean {
+  if (localSongs.length === 0 && localSetlists.length === 0) return true;
+
+  const factory = createDemoLibrary();
+  const factorySongById = new Map(factory.songs.map((s) => [s.id, s]));
+  const factorySetlistById = new Map(factory.setlists.map((sl) => [sl.id, sl]));
+
+  if (localSongs.length > factory.songs.length || localSetlists.length > factory.setlists.length) {
+    return false;
+  }
+
+  for (const s of localSongs) {
+    const ref = factorySongById.get(s.id);
+    if (!ref || computeDemoComparableSongHash(s) !== computeDemoComparableSongHash(ref)) {
+      return false;
+    }
+  }
+  for (const sl of localSetlists) {
+    const ref = factorySetlistById.get(sl.id);
+    if (!ref || computeSetlistSyncHash(sl) !== computeSetlistSyncHash(ref)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function formatConflictVersionLabel(
@@ -246,6 +305,7 @@ function mergeConcurrentSetlists(
     name: primary.name,
     order: primary.order,
     collapsed: local.collapsed ?? false,
+    updatedAt: Math.max(localUpdatedAt, remoteUpdatedAt),
     entries: mergedEntries,
   };
 }
@@ -295,8 +355,11 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     Object.values(remoteManifest.songs).some((e) => !e.deletedAt) ||
     Object.values(remoteManifest.setlists).some((e) => !e.deletedAt);
 
-  // First login on a brand-new device with untouched factory demos: adopt Drive library cleanly
-  const discardPristineDemo = Boolean(syncState.isPristineDemo && remoteHasActiveData);
+  // First login on a brand-new or unedited legacy device with factory demos: adopt Drive library cleanly
+  const isDefaultDemo = isUnmodifiedFactoryDemoLibrary(input.localSongs, input.localSetlists);
+  const discardPristineDemo = Boolean(
+    remoteHasActiveData && (syncState.isPristineDemo || isDefaultDemo),
+  );
 
   const localSongsMap = new Map<string, SongDocument>();
   if (!discardPristineDemo) {
@@ -667,10 +730,11 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
       fileName,
       json,
     );
+    const entryUpdatedAt = setlist.updatedAt || now;
     const entry: DriveManifestEntry = {
       driveFileId: up.fileId,
       fileName: up.fileName,
-      updatedAt: now,
+      updatedAt: entryUpdatedAt,
       contentHash: computeSetlistSyncHash(setlist),
       deletedAt: null,
     };
@@ -706,11 +770,17 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     if (action.kind === 'download') {
       const raw = await storage.downloadJsonFile(action.remote.driveFileId);
       const remoteSetlist = parseSetlistFromDrive(raw);
-      finalSetlistsMap.set(remoteSetlist.id, remoteSetlist);
-      deletedSetlistIds.delete(remoteSetlist.id);
-      nextSyncedSetlists[remoteSetlist.id] = {
-        contentHash: computeSetlistSyncHash(remoteSetlist),
-        updatedAt: action.remote.updatedAt,
+      const existingLocal = localSetlistsMap.get(action.id);
+      const adoptedSetlist: Setlist = {
+        ...remoteSetlist,
+        collapsed: existingLocal?.collapsed ?? false,
+        updatedAt: remoteSetlist.updatedAt ?? action.remote.updatedAt,
+      };
+      finalSetlistsMap.set(adoptedSetlist.id, adoptedSetlist);
+      deletedSetlistIds.delete(adoptedSetlist.id);
+      nextSyncedSetlists[adoptedSetlist.id] = {
+        contentHash: computeSetlistSyncHash(adoptedSetlist),
+        updatedAt: adoptedSetlist.updatedAt ?? action.remote.updatedAt,
         driveFileId: action.remote.driveFileId,
         fileName: action.remote.fileName,
       };
@@ -723,18 +793,31 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     if (action.kind === 'conflict') {
       const raw = await storage.downloadJsonFile(action.remote.driveFileId);
       const remoteSetlist = parseSetlistFromDrive(raw);
-      const localUpdated = baseSetlists[action.id]?.updatedAt ?? now;
+      // Compare real edit timestamps instead of synthetic `now` so a fresh/unedited device
+      // never overwrites an existing renamed playlist on Drive!
+      const localUpdated = action.local.updatedAt ?? baseSetlists[action.id]?.updatedAt ?? 0;
+      const remoteUpdated = remoteSetlist.updatedAt ?? action.remote.updatedAt ?? 0;
       const merged = mergeConcurrentSetlists(
         action.local,
         remoteSetlist,
-        Math.max(localUpdated, now),
-        action.remote.updatedAt,
+        localUpdated,
+        remoteUpdated,
         deletedSongIds,
       );
       finalSetlistsMap.set(merged.id, merged);
       deletedSetlistIds.delete(merged.id);
       changedLocal = true;
-      await uploadSetlist(merged, action.remote.driveFileId);
+      if (computeSetlistSyncHash(merged) === action.remote.contentHash) {
+        nextSyncedSetlists[merged.id] = {
+          contentHash: action.remote.contentHash,
+          updatedAt: remoteUpdated || now,
+          driveFileId: action.remote.driveFileId,
+          fileName: action.remote.fileName,
+        };
+        downloadedCount += 1;
+      } else {
+        await uploadSetlist(merged, action.remote.driveFileId);
+      }
       tickProgress();
       return;
     }

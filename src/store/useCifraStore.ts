@@ -702,7 +702,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         nextSetlists = state.setlists.map((sl) => {
           if (sl.id !== targetSetlistId) return sl;
           const entries = [...(sl.entries ?? []), { songId: song.id }];
-          updatedSl = { ...sl, entries };
+          updatedSl = { ...sl, entries, updatedAt: Date.now() };
           return updatedSl;
         });
       }
@@ -766,6 +766,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         updatedSl = {
           ...sl,
           entries: [...(sl.entries ?? []), { songId: normalized.id }],
+          updatedAt: Date.now(),
         };
         return updatedSl;
       });
@@ -849,6 +850,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         const updatedTargetSetlist: Setlist = {
           ...existingTargetSetlist,
           collapsed: false,
+          updatedAt: Date.now(),
           entries: [
             ...existingEntries,
             ...songsToAdd.map((s) => ({ songId: s.id })),
@@ -1116,9 +1118,10 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         nextSetlists = nextSetlists.map((sl) => {
           if (sl.id !== targetSlId) return sl;
           if (sl.entries?.some((e) => e.songId === resolvedId)) return sl;
-          const updated = {
+          const updated: Setlist = {
             ...sl,
             collapsed: false,
+            updatedAt: Date.now(),
             entries: [...(sl.entries ?? []), { songId: resolvedId }],
           };
           setlistsToPersist.push(updated);
@@ -1189,6 +1192,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         if (!sl.entries?.some((e) => e.songId === songId)) return sl;
         const updated = {
           ...sl,
+          updatedAt: Date.now(),
           entries: sl.entries.filter((e) => e.songId !== songId),
         };
         changedSetlists.push(updated);
@@ -1227,6 +1231,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const updatedSl: Setlist = {
         ...targetSl,
         collapsed: false,
+        updatedAt: Date.now(),
         entries: [...(targetSl.entries ?? []), { songId }],
       };
       set({
@@ -1253,7 +1258,11 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const nextEntries = [...resolvedEntries];
       const [moved] = nextEntries.splice(fromIndex, 1);
       nextEntries.splice(toIndex, 0, moved);
-      const updatedSl: Setlist = { ...targetSl, entries: nextEntries };
+      const updatedSl: Setlist = {
+        ...targetSl,
+        updatedAt: Date.now(),
+        entries: nextEntries,
+      };
       set({
         setlists: state.setlists.map((sl) => (sl.id === setlistId ? updatedSl : sl)),
       });
@@ -1271,7 +1280,11 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const nextEntries = resolvedEntries.map((entry) =>
         entry.songId === currentSongId ? { ...entry, songId: targetSongId } : entry,
       );
-      const updatedSl: Setlist = { ...targetSl, entries: nextEntries };
+      const updatedSl: Setlist = {
+        ...targetSl,
+        updatedAt: Date.now(),
+        entries: nextEntries,
+      };
       const nextSetlists = state.setlists.map((sl) => (sl.id === setlistId ? updatedSl : sl));
 
       const wasActiveInThisSetlist =
@@ -1313,6 +1326,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       if (!targetSl) return;
       const updatedSl: Setlist = {
         ...targetSl,
+        updatedAt: Date.now(),
         entries: (targetSl.entries ?? []).filter((e) => e.songId !== songId),
       };
       const nextSetlists = state.setlists.map((sl) => (sl.id === setlistId ? updatedSl : sl));
@@ -1335,6 +1349,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         name: name?.trim() || `Setlist ${state.setlists.length + 1}`,
         order: state.setlists.length,
         collapsed: false,
+        updatedAt: Date.now(),
         entries: [],
       };
       set({ setlists: [...state.setlists, sl] });
@@ -1345,7 +1360,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const trimmed = name.trim();
       if (!trimmed) return;
       const next = get().setlists.map((sl) =>
-        sl.id === setlistId ? { ...sl, name: trimmed } : sl,
+        sl.id === setlistId ? { ...sl, name: trimmed, updatedAt: Date.now() } : sl,
       );
       set({ setlists: next });
       const target = next.find((sl) => sl.id === setlistId);
@@ -1358,7 +1373,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       );
       set({ setlists: next });
       const target = next.find((s) => s.id === setlistId);
-      if (target) void saveSetlistToDb(target);
+      if (target) void saveSetlistToDb(target, { uiOnly: true });
     },
 
     deleteSetlist: (setlistId) => {
@@ -1382,6 +1397,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const normalizedTarget = targetKey?.trim() ? parseKeyLabel(targetKey).label : undefined;
       const updatedSl: Setlist = {
         ...sl,
+        updatedAt: Date.now(),
         entries: (sl.entries ?? []).map((e) =>
           e.songId === songId ? { ...e, targetKey: normalizedTarget } : e,
         ),
@@ -3102,7 +3118,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     undo: () => {
       const state = get();
       if (state.undoStack.length === 0) return;
-      const previous = state.undoStack[state.undoStack.length - 1];
+      const previous = { ...state.undoStack[state.undoStack.length - 1], updatedAt: Date.now() };
       const current = state.getActiveSong();
       const nextSongs = state.songs.map((s) => (s.id === previous.id ? previous : s));
       set({
@@ -3118,7 +3134,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     redo: () => {
       const state = get();
       if (state.redoStack.length === 0) return;
-      const nextSnap = state.redoStack[0];
+      const nextSnap = { ...state.redoStack[0], updatedAt: Date.now() };
       const current = state.getActiveSong();
       const nextSongs = state.songs.map((s) => (s.id === nextSnap.id ? nextSnap : s));
       set({

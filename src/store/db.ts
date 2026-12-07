@@ -78,6 +78,21 @@ class CifraDatabase extends Dexie {
 
 export const cifraDb = new CifraDatabase();
 
+let pendingDbChain: Promise<void> = Promise.resolve();
+
+function enqueueDbOp<T>(fn: () => Promise<T>): Promise<T> {
+  const run = pendingDbChain.then(fn, fn);
+  pendingDbChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+export async function flushPendingDbWrites(): Promise<void> {
+  await pendingDbChain;
+}
+
 function hasIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined';
 }
@@ -202,46 +217,59 @@ async function recordSyncTombstone(id: string, type: 'song' | 'setlist'): Promis
 
 export async function saveSongToDb(song: SongDocument): Promise<void> {
   if (!hasIndexedDb()) return;
-  try {
-    await cifraDb.songs.put(song);
-    await markLibraryModifiedAndClearTombstone(song.id);
-  } catch {
-    // Graceful no-op when IndexedDB is unavailable
-  }
+  return enqueueDbOp(async () => {
+    try {
+      await cifraDb.songs.put(song);
+      await markLibraryModifiedAndClearTombstone(song.id);
+    } catch {
+      // Graceful no-op when IndexedDB is unavailable
+    }
+  });
 }
 
 export async function deleteSongFromDb(songId: string): Promise<void> {
   if (!hasIndexedDb()) return;
-  try {
-    await cifraDb.transaction('rw', cifraDb.songs, cifraDb.audioFiles, async () => {
-      await cifraDb.songs.delete(songId);
-      await cifraDb.audioFiles.delete(songId);
-    });
-    await recordSyncTombstone(songId, 'song');
-  } catch {
-    // Graceful no-op
-  }
+  return enqueueDbOp(async () => {
+    try {
+      await cifraDb.transaction('rw', cifraDb.songs, cifraDb.audioFiles, async () => {
+        await cifraDb.songs.delete(songId);
+        await cifraDb.audioFiles.delete(songId);
+      });
+      await recordSyncTombstone(songId, 'song');
+    } catch {
+      // Graceful no-op
+    }
+  });
 }
 
-export async function saveSetlistToDb(setlist: Setlist): Promise<void> {
+export async function saveSetlistToDb(
+  setlist: Setlist,
+  options: { uiOnly?: boolean } = {},
+): Promise<void> {
   if (!hasIndexedDb()) return;
-  try {
-    await cifraDb.setlists.put(setlist);
-    await markLibraryModifiedAndClearTombstone(setlist.id);
-  } catch {
-    // Graceful no-op
-  }
+  return enqueueDbOp(async () => {
+    try {
+      await cifraDb.setlists.put(setlist);
+      if (!options.uiOnly) {
+        await markLibraryModifiedAndClearTombstone(setlist.id);
+      }
+    } catch {
+      // Graceful no-op
+    }
+  });
 }
 
 export async function deleteSetlistFromDb(setlistId: string): Promise<void> {
   if (!hasIndexedDb()) return;
-  try {
-    // Deleting a playlist keeps all songs intact in "Todas as músicas" and other setlists
-    await cifraDb.setlists.delete(setlistId);
-    await recordSyncTombstone(setlistId, 'setlist');
-  } catch {
-    // Graceful no-op
-  }
+  return enqueueDbOp(async () => {
+    try {
+      // Deleting a playlist keeps all songs intact in "Todas as músicas" and other setlists
+      await cifraDb.setlists.delete(setlistId);
+      await recordSyncTombstone(setlistId, 'setlist');
+    } catch {
+      // Graceful no-op
+    }
+  });
 }
 
 export async function replaceSyncedLibraryInDb(
@@ -251,25 +279,27 @@ export async function replaceSyncedLibraryInDb(
   deletedSetlistIds: string[],
 ): Promise<void> {
   if (!hasIndexedDb()) return;
-  try {
-    await cifraDb.transaction('rw', cifraDb.setlists, cifraDb.songs, cifraDb.audioFiles, async () => {
-      if (deletedSongIds.length > 0) {
-        await cifraDb.songs.bulkDelete(deletedSongIds);
-        await cifraDb.audioFiles.bulkDelete(deletedSongIds);
-      }
-      if (deletedSetlistIds.length > 0) {
-        await cifraDb.setlists.bulkDelete(deletedSetlistIds);
-      }
-      if (setlists.length > 0) {
-        await cifraDb.setlists.bulkPut(setlists);
-      }
-      if (songs.length > 0) {
-        await cifraDb.songs.bulkPut(songs);
-      }
-    });
-  } catch {
-    // Graceful no-op
-  }
+  return enqueueDbOp(async () => {
+    try {
+      await cifraDb.transaction('rw', cifraDb.setlists, cifraDb.songs, cifraDb.audioFiles, async () => {
+        if (deletedSongIds.length > 0) {
+          await cifraDb.songs.bulkDelete(deletedSongIds);
+          await cifraDb.audioFiles.bulkDelete(deletedSongIds);
+        }
+        if (deletedSetlistIds.length > 0) {
+          await cifraDb.setlists.bulkDelete(deletedSetlistIds);
+        }
+        if (setlists.length > 0) {
+          await cifraDb.setlists.bulkPut(setlists);
+        }
+        if (songs.length > 0) {
+          await cifraDb.songs.bulkPut(songs);
+        }
+      });
+    } catch {
+      // Graceful no-op
+    }
+  });
 }
 
 export async function saveAudioFileToDb(
