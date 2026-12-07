@@ -573,7 +573,14 @@ function groupIntoSystems(song: SongDocument, gridWidth: number): {
       Math.max(26, nominalBarWidth * Math.max(0.4, Math.min(4.5, m.widthScale ?? 1.0))),
     );
 
-    if (meta.breakOnSection && i > 0 && m.section && currentIndices.length > 0) {
+    const prevMeasure = i > 0 ? measures[i - 1] : undefined;
+    if (
+      meta.breakOnSection &&
+      i > 0 &&
+      m.section &&
+      prevMeasure?.lineBreakAfter !== false &&
+      currentIndices.length > 0
+    ) {
       flushRow();
     }
 
@@ -585,7 +592,7 @@ function groupIntoSystems(song: SongDocument, gridWidth: number): {
     currentWidths.push(desiredW);
     currentTotalW += desiredW;
 
-    if (m.lineBreakAfter) {
+    if (m.lineBreakAfter === true) {
       flushRow();
     }
   }

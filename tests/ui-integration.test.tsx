@@ -4,6 +4,7 @@ import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import { App } from '../src/App';
 import { useCifraStore } from '../src/store/useCifraStore';
 import { createDemoLibrary } from '../src/core/model/defaults';
+import { layoutSongScene } from '../src/core/render/layoutEngine';
 
 describe('Cifra App UI & KeyEngine integration', () => {
   beforeEach(() => {
@@ -891,5 +892,52 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(bpmInput.value).toBe('128');
     expect(useCifraStore.getState().getActiveSong().meta.bpm).toBe(128);
     expect(screen.queryByTestId('bpm-sync-badge')).toBeNull();
+  });
+
+  it('shows automatic section line breaks as active ("Auto") in Inspector and lets the user toggle them off/on', () => {
+    render(<App />);
+
+    // Move cursor to measure 2 (3rd bar of row 0 in O Mar Serenou, which has 8 bars/system)
+    act(() => {
+      useCifraStore.getState().setCursor({ measureIndex: 2, slotIndex: 0 });
+    });
+
+    const lineBreakBtn = screen.getByRole('button', { name: 'Quebra de linha' });
+    expect(lineBreakBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(lineBreakBtn.textContent).toContain('Off');
+
+    // Insert section marker [B] on measure 2 -> automatically breaks onto row 1 & lights up "Quebra de linha" as Auto!
+    fireEvent.click(screen.getByLabelText('Seção B'));
+    expect(lineBreakBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(lineBreakBtn.textContent).toContain('Auto');
+
+    let scene = layoutSongScene(useCifraStore.getState().getActiveSong());
+    const m1Before = scene.pages[0].measureBoxes.find((mb) => mb.measureIndex === 1)!;
+    const m2Before = scene.pages[0].measureBoxes.find((mb) => mb.measureIndex === 2)!;
+    expect(m2Before.systemIndex).toBeGreaterThan(m1Before.systemIndex);
+
+    // Click "Quebra de linha" to disable the automatic section break -> [B] stays on the SAME row as measure 1!
+    fireEvent.click(lineBreakBtn);
+    expect(lineBreakBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(lineBreakBtn.textContent).toContain('Off');
+
+    scene = layoutSongScene(useCifraStore.getState().getActiveSong());
+    const m1After = scene.pages[0].measureBoxes.find((mb) => mb.measureIndex === 1)!;
+    const m2After = scene.pages[0].measureBoxes.find((mb) => mb.measureIndex === 2)!;
+    expect(m2After.systemIndex).toBe(m1After.systemIndex);
+
+    // Moving cursor to preceding measure 1 shows the same suppressed state, and clicking re-enables the auto break!
+    act(() => {
+      useCifraStore.getState().setCursor({ measureIndex: 1, slotIndex: 0 });
+    });
+    expect(lineBreakBtn.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(lineBreakBtn);
+    expect(lineBreakBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(lineBreakBtn.textContent).toContain('Auto');
+
+    scene = layoutSongScene(useCifraStore.getState().getActiveSong());
+    const m1Restored = scene.pages[0].measureBoxes.find((mb) => mb.measureIndex === 1)!;
+    const m2Restored = scene.pages[0].measureBoxes.find((mb) => mb.measureIndex === 2)!;
+    expect(m2Restored.systemIndex).toBeGreaterThan(m1Restored.systemIndex);
   });
 });

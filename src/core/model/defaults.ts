@@ -138,6 +138,72 @@ export function getEffectiveTimeSignature(
   return defaultTs;
 }
 
+export interface MeasureLineBreakState {
+  /** Whether a line break is currently active for the control shown on measureIndex */
+  active: boolean;
+  /** True when the active break comes automatically from a section marker (rather than explicit manual break) */
+  isAutoSectionBreak: boolean;
+  /** Index of the measure whose `lineBreakAfter` flag controls this boundary */
+  targetMeasureIndex: number;
+  /** Section marker label responsible for the automatic break (e.g. 'A', 'B', 'In') */
+  sectionLabel?: string;
+  /** True when toggling controls the break BEFORE measureIndex (because measureIndex itself has a section marker) */
+  isBeforeCurrent: boolean;
+}
+
+/**
+ * Resolves the effective line-break state for a given measure so the Inspector's
+ * "Quebra de linha" button reflects automatic section breaks and lets the user toggle them off/on.
+ */
+export function getMeasureLineBreakState(
+  song: Pick<SongDocument, 'measures' | 'meta'>,
+  measureIndex: number,
+): MeasureLineBreakState {
+  const m = song.measures[measureIndex];
+  if (!m) {
+    return {
+      active: false,
+      isAutoSectionBreak: false,
+      targetMeasureIndex: measureIndex,
+      isBeforeCurrent: false,
+    };
+  }
+
+  // Case 1: Current measure itself starts a section (measureIndex > 0) with auto breakOnSection
+  if (measureIndex > 0 && song.meta.breakOnSection && m.section) {
+    const prev = song.measures[measureIndex - 1];
+    const suppressed = prev?.lineBreakAfter === false;
+    return {
+      active: !suppressed,
+      isAutoSectionBreak: !suppressed && prev?.lineBreakAfter !== true,
+      targetMeasureIndex: measureIndex - 1,
+      sectionLabel: m.section,
+      isBeforeCurrent: true,
+    };
+  }
+
+  // Case 2: Next measure starts a section with auto breakOnSection (auto break sits right after current measure)
+  const next = song.measures[measureIndex + 1];
+  if (song.meta.breakOnSection && next?.section) {
+    const suppressed = m.lineBreakAfter === false;
+    return {
+      active: !suppressed,
+      isAutoSectionBreak: !suppressed && m.lineBreakAfter !== true,
+      targetMeasureIndex: measureIndex,
+      sectionLabel: next.section,
+      isBeforeCurrent: false,
+    };
+  }
+
+  // Case 3: Standard manual line break after this measure
+  return {
+    active: m.lineBreakAfter === true,
+    isAutoSectionBreak: false,
+    targetMeasureIndex: measureIndex,
+    isBeforeCurrent: false,
+  };
+}
+
 export function createEmptyMeasure(
   ts: TimeSignature,
   overrides: Partial<Measure> = {},

@@ -24,6 +24,7 @@ import {
   getAllowedSlotCountForMeasure,
   getEffectiveTimeSignature,
   getGenreTemplate,
+  getMeasureLineBreakState,
   getSetlistEntries,
   normalizeLibrarySetlists,
   reconcileSlotsForSubdivision,
@@ -1805,6 +1806,9 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           if (measureIndex > 0 && m.leftBarline === 'double') {
             m.leftBarline = 'single';
           }
+          if (measureIndex > 0 && draft.measures[measureIndex - 1]?.lineBreakAfter === false) {
+            draft.measures[measureIndex - 1].lineBreakAfter = undefined;
+          }
         });
         set({ ghostSectionPaste: null });
         return;
@@ -1819,6 +1823,10 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           m.section = label;
           if (!m.leftBarline || m.leftBarline === 'single') {
             m.leftBarline = 'double';
+          }
+          // Inserting a fresh section marker restores its default automatic line break
+          if (measureIndex > 0 && draft.measures[measureIndex - 1]?.lineBreakAfter === false) {
+            draft.measures[measureIndex - 1].lineBreakAfter = undefined;
           }
         },
         { clearGhost: false },
@@ -2062,9 +2070,17 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     toggleLineBreakAfter: (measureIndex) => {
       commitSongChange((draft) => {
-        const m = draft.measures[measureIndex];
-        if (!m) return;
-        m.lineBreakAfter = !m.lineBreakAfter;
+        const info = getMeasureLineBreakState(draft, measureIndex);
+        const target = draft.measures[info.targetMeasureIndex];
+        if (!target) return;
+
+        if (info.sectionLabel) {
+          // Section boundary: toggle between automatic break (undefined) and explicitly suppressed (false)
+          target.lineBreakAfter = info.active ? false : undefined;
+        } else {
+          // Regular measure: toggle explicit manual line break after this measure
+          target.lineBreakAfter = target.lineBreakAfter === true ? undefined : true;
+        }
       });
     },
 

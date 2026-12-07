@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CornerDownLeft } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
-import { GENRE_TEMPLATES, getSetlistEntries } from '../../core/model/defaults';
+import {
+  GENRE_TEMPLATES,
+  getMeasureLineBreakState,
+  getSetlistEntries,
+} from '../../core/model/defaults';
 import {
   detectSongKey,
   getSongWrittenKey,
@@ -83,6 +87,7 @@ export const Inspector: React.FC = () => {
 
   const mIdx = cursor.measureIndex;
   const currentMeasure = song.measures[mIdx];
+  const lineBreakState = useMemo(() => getMeasureLineBreakState(song, mIdx), [song, mIdx]);
   const meterStartIdx = selection ? Math.min(selection.startMeasure, selection.endMeasure) : mIdx;
   const meterEndIdx = selection ? Math.max(selection.startMeasure, selection.endMeasure) : undefined;
   const meterStartMeasure = song.measures[meterStartIdx];
@@ -689,11 +694,19 @@ export const Inspector: React.FC = () => {
           <button
             type="button"
             aria-label="Quebra de linha"
-            aria-pressed={Boolean(currentMeasure?.lineBreakAfter)}
-            title="Forçar quebra de linha após este compasso"
+            aria-pressed={lineBreakState.active}
+            title={
+              lineBreakState.sectionLabel
+                ? lineBreakState.active
+                  ? `Quebra de linha automática ${
+                      lineBreakState.isBeforeCurrent ? 'antes' : 'para'
+                    } a seção [${lineBreakState.sectionLabel}] — clique para desativar`
+                  : `Quebra automática da seção [${lineBreakState.sectionLabel}] desativada — clique para reativar`
+                : 'Forçar quebra de linha após este compasso'
+            }
             onClick={() => toggleLineBreakAfter(mIdx)}
             className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold transition cursor-pointer select-none ${
-              currentMeasure?.lineBreakAfter
+              lineBreakState.active
                 ? 'bg-amber-400 text-neutral-950 ring-1 ring-amber-300/80 hover:bg-amber-300'
                 : 'bg-[#262626] text-neutral-200 ring-1 ring-white/10 hover:bg-[#303030] hover:text-white'
             }`}
@@ -704,12 +717,16 @@ export const Inspector: React.FC = () => {
             </span>
             <span
               className={`rounded px-1.5 py-[1px] text-[9.5px] font-bold ${
-                currentMeasure?.lineBreakAfter
+                lineBreakState.active
                   ? 'bg-neutral-950/20 text-neutral-950'
                   : 'bg-white/8 text-neutral-400'
               }`}
             >
-              {currentMeasure?.lineBreakAfter ? 'Ativa' : 'Off'}
+              {lineBreakState.active
+                ? lineBreakState.isAutoSectionBreak
+                  ? 'Auto'
+                  : 'Ativa'
+                : 'Off'}
             </span>
           </button>
         </div>
