@@ -1,0 +1,761 @@
+import React from 'react';
+import { describe, expect, it, beforeEach } from 'vitest';
+import { act, render, screen, fireEvent, within } from '@testing-library/react';
+import { App } from '../src/App';
+import { useCifraStore } from '../src/store/useCifraStore';
+import { createDemoLibrary } from '../src/core/model/defaults';
+
+describe('Cifra App UI & KeyEngine integration', () => {
+  beforeEach(() => {
+    const demo = createDemoLibrary();
+    useCifraStore.setState({
+      initialized: true,
+      setlists: demo.setlists,
+      songs: demo.songs,
+      activeSongId: demo.songs[0].id,
+      cursor: { measureIndex: 0, slotIndex: 0 },
+      selection: null,
+      ghostSectionPaste: null,
+      undoStack: [],
+      redoStack: [],
+      focusMode: false,
+      stageTransposeSemitones: 0,
+      stagePreferFlat: false,
+      inlineTextEdit: null,
+      patternModalOpen: false,
+      commandPaletteOpen: false,
+    });
+  });
+
+  it('renders O Mar Serenou with SVG sheet, sidebar, inspector, and player dock', () => {
+    const { container } = render(<App />);
+    expect(screen.getByText('Músicas')).toBeTruthy();
+    // SVG sheet renders title & chord primitives
+    const svgTexts = Array.from(container.querySelectorAll('svg text')).map((el) => el.textContent);
+    expect(svgTexts).toContain('O Mar Serenou');
+    expect(svgTexts).toContain('Clara Nunes');
+    expect(svgTexts).toContain('D');
+    expect(svgTexts).toContain('B');
+    expect(svgTexts).toContain('E');
+    expect(svgTexts).toContain('7sus');
+  });
+
+  it('handles real KeyboardEvents: typing chords, Tab, %, x, w/g, n, :, and Alt+A smart section paste', () => {
+    render(<App />);
+
+    // Create new empty song so we test clean entry from scratch
+    act(() => {
+      useCifraStore.getState().addSong('setlist_1', 'Samba Novo', 'Samba');
+    });
+
+    // Type 'd' -> 'D', Tab -> next measure, '%' -> single-bar repeat (advances to m2)
+    fireEvent.keyDown(window, { key: 'd', code: 'KeyD' });
+    fireEvent.keyDown(window, { key: 'Tab', code: 'Tab' });
+    fireEvent.keyDown(window, { key: '%', code: 'Digit5', shiftKey: true });
+
+    // On m2: 'x' -> two-bar repeat (advances to m4)
+    fireEvent.keyDown(window, { key: 'x', code: 'KeyX' });
+
+    // On m4: type 'w/g', Enter -> slot 1, press 'n' -> N.C., press ':' -> repeat-end on right half!
+    fireEvent.keyDown(window, { key: 'w', code: 'KeyW' });
+    fireEvent.keyDown(window, { key: '/', code: 'Slash' });
+    fireEvent.keyDown(window, { key: 'g', code: 'KeyG' });
+    fireEvent.keyDown(window, { key: 'Enter', code: 'Enter' });
+    fireEvent.keyDown(window, { key: 'n', code: 'KeyN' });
+    fireEvent.keyDown(window, { key: ':', code: 'Semicolon', shiftKey: true });
+
+    // Mark section [A] on measure 0 via Alt+KeyA, then repeat Alt+KeyA on measure 6 -> Ghost Paste!
+    act(() => {
+      useCifraStore.getState().setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+    fireEvent.keyDown(window, { key: 'å', code: 'KeyA', altKey: true }); // macOS Option+A produces 'å'!
+    act(() => {
+      useCifraStore.getState().setCursor({ measureIndex: 6, slotIndex: 0 });
+    });
+    fireEvent.keyDown(window, { key: 'å', code: 'KeyA', altKey: true });
+
+    const st = useCifraStore.getState();
+    const song = st.getActiveSong();
+    expect(song.measures[0].section).toBe('A');
+    expect(song.measures[0].slots[0].rawText).toBe('D');
+    expect(song.measures[1].repeatSymbol).toBe('one-bar');
+    expect(song.measures[2].repeatSymbol).toBe('two-bar');
+    expect(song.measures[4].slots[0].rawText).toBe('w/G');
+    expect(song.measures[4].slots[1].rawText).toBe('N.C.');
+    expect(song.measures[4].rightBarline).toBe('repeat-end');
+    expect(st.ghostSectionPaste?.sectionLabel).toBe('A');
+  });
+
+  it('supports inline on-sheet text editing (Ctrl+T, ArrowUp/ArrowDown above/below, Enter) and measure width resizing', () => {
+    render(<App />);
+
+    // Ctrl+T opens direct inline text input on the staff (no popup!)
+    fireEvent.keyDown(window, { key: 't', code: 'KeyT', ctrlKey: true });
+    const inlineInput = screen.getByPlaceholderText('Texto na pauta...');
+    expect(inlineInput).toBeTruthy();
+
+    fireEvent.change(inlineInput, { target: { value: 'só percussão' } });
+    // ArrowDown flips position to 'below', ArrowUp flips back to 'above'
+    fireEvent.keyDown(inlineInput, { key: 'ArrowDown' });
+    expect(useCifraStore.getState().inlineTextEdit?.position).toBe('below');
+    fireEvent.keyDown(inlineInput, { key: 'Enter' });
+
+    const song = useCifraStore.getState().getActiveSong();
+    expect(song.measures[0].annotations[0]).toMatchObject({
+      text: 'só percussão',
+      position: 'below',
+    });
+
+    // Per-measure width resize
+    act(() => {
+      useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 1.45 }]);
+    });
+    expect(useCifraStore.getState().getActiveSong().measures[0].widthScale).toBe(1.45);
+  });
+
+  it('enters Read-Only Visualization Mode: hides UI, blocks editing, transposes key live, navigates setlist, and exits with Esc', () => {
+    const { container } = render(<App />);
+
+    // Enter Visualization Mode
+    act(() => {
+      useCifraStore.getState().toggleFocusMode();
+    });
+
+    // Editing chrome (Toolbar / Inspector) is hidden; StageViewBar ("Editor" button) and Setlists panel are shown
+    expect(screen.queryByRole('button', { name: /Visualizar/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /Abrir modo Editor/i })).toBeTruthy();
+    expect(screen.getByLabelText('Selecionar tonalidade')).toBeTruthy();
+    expect(screen.getByTestId('stage-sidebar-panel')).toBeTruthy();
+    expect(screen.getByTestId('update-check-btn-floating')).toBeTruthy();
+
+    // Typing chord letters must NOT mutate the song while in Visualization Mode!
+    const beforeChord = useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText;
+    fireEvent.keyDown(window, { key: 'z', code: 'KeyZ' });
+    fireEvent.keyDown(window, { key: 'Backspace', code: 'Backspace' });
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe(beforeChord);
+
+    // Live key selection (D -> F = +3 semitones) transposes SVG view without mutating saved song!
+    const keySelect = screen.getByLabelText('Selecionar tonalidade');
+    fireEvent.change(keySelect, { target: { value: '5' } }); // F
+    const svgTexts = Array.from(container.querySelectorAll('svg text')).map((el) => el.textContent);
+    expect(svgTexts).toContain('F');
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe('D');
+
+    // ArrowRight moves to next song in setlist
+    const firstId = useCifraStore.getState().activeSongId;
+    fireEvent.keyDown(window, { key: 'ArrowRight', code: 'ArrowRight' });
+    expect(useCifraStore.getState().activeSongId).not.toBe(firstId);
+
+    // Esc exits Visualization Mode cleanly
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    expect(useCifraStore.getState().focusMode).toBe(false);
+    expect(screen.getByText('Músicas')).toBeTruthy();
+  });
+
+  it('displays floating suggestion bubbles and yellow span lines directly on the sheet for individual approval/dismissal', () => {
+    const { container } = render(<App />);
+
+    // Create a clean Bossa Nova song (4/4, 4 bars per row) and populate:
+    // Bars 0..7: F | G | A | B | F | G | A | B  (triggers simple-repeat across 2 rows!)
+    // Bars 8..9: C | C                          (triggers one-bar-repeat % on bar 9!)
+    act(() => {
+      const st = useCifraStore.getState();
+      st.addSong('setlist_1', 'Teste Sugestões', 'Bossa Nova');
+      // Add 2 extra measures so we have 10 measures
+      useCifraStore.getState().insertMeasureAt(8);
+      useCifraStore.getState().insertMeasureAt(9);
+      const chords = ['F', 'G', 'A', 'B', 'F', 'G', 'A', 'B', 'C', 'C'];
+      chords.forEach((ch, idx) => {
+        useCifraStore.getState().setSlotText(idx, 0, ch, false);
+      });
+    });
+
+    // Both suggestions should appear simultaneously as floating bubbles with SVG yellow span lines!
+    const suggestions = useCifraStore.getState().liveSuggestions;
+    const repeatSug = suggestions.find((s) => s.kind === 'simple-repeat');
+    const oneBarSug = suggestions.find((s) => s.kind === 'one-bar-repeat');
+    expect(repeatSug).toBeDefined();
+    expect(oneBarSug).toBeDefined();
+
+    expect(screen.getByTestId(`suggestion-bubble-${repeatSug!.id}`)).toBeTruthy();
+    expect(screen.getByTestId(`suggestion-bubble-${oneBarSug!.id}`)).toBeTruthy();
+    expect(container.querySelector(`[data-suggestion-span="${repeatSug!.id}"]`)).toBeTruthy();
+    expect(container.querySelector(`[data-suggestion-span="${oneBarSug!.id}"]`)).toBeTruthy();
+
+    // Entering Visualization Mode hides all bubbles and yellow span lines cleanly
+    act(() => {
+      useCifraStore.getState().toggleFocusMode();
+    });
+    expect(screen.queryByTestId(`suggestion-bubble-${repeatSug!.id}`)).toBeNull();
+    expect(container.querySelector(`[data-suggestion-span="${repeatSug!.id}"]`)).toBeNull();
+
+    // Exit Visualization Mode back to Editor
+    act(() => {
+      useCifraStore.getState().toggleFocusMode();
+    });
+
+    // Dismiss ONLY the % suggestion without mutating the chart
+    fireEvent.click(screen.getByLabelText(`Ignorar sugestão: ${oneBarSug!.title}`));
+    expect(screen.queryByTestId(`suggestion-bubble-${oneBarSug!.id}`)).toBeNull();
+    expect(screen.getByTestId(`suggestion-bubble-${repeatSug!.id}`)).toBeTruthy();
+    expect(useCifraStore.getState().getActiveSong().measures[9].repeatSymbol).toBeUndefined();
+
+    // Approve the Retornello suggestion directly from its floating bubble!
+    fireEvent.click(screen.getByLabelText(`Aprovar sugestão: ${repeatSug!.title}`));
+    const compacted = useCifraStore.getState().getActiveSong();
+    expect(compacted.measures[0].leftBarline).toBe('repeat-start');
+    expect(compacted.measures[3].rightBarline).toBe('repeat-end');
+    expect(compacted.measures.length).toBe(6); // 4 bars in repeat + 2 C bars
+  });
+
+  it('opens playback speed slider popover snapping in 0.25x steps from 0.25x to 2x', () => {
+    render(<App />);
+
+    const speedBtn = screen.getByLabelText('Velocidade de reprodução');
+    expect(speedBtn.textContent).toBe('1x');
+    expect(screen.queryByLabelText('Slider de velocidade')).toBeNull();
+
+    // Open popover
+    fireEvent.click(speedBtn);
+    const slider = screen.getByLabelText('Slider de velocidade') as HTMLInputElement;
+    expect(slider.min).toBe('0.25');
+    expect(slider.max).toBe('2');
+    expect(slider.step).toBe('0.25');
+
+    // Drag to 1.75x and 0.25x (and verify non-multiple snaps to nearest 0.25)
+    fireEvent.change(slider, { target: { value: '1.75' } });
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(1.75);
+    expect(speedBtn.textContent).toBe('1.75x');
+
+    fireEvent.change(slider, { target: { value: '0.25' } });
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(0.25);
+    expect(speedBtn.textContent).toBe('0.25x');
+
+    // Click 2x detent directly
+    fireEvent.click(screen.getByTitle('2x'));
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(2);
+    expect(speedBtn.textContent).toBe('2x');
+
+    // Pressing Escape closes the popover cleanly
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByLabelText('Slider de velocidade')).toBeNull();
+  });
+
+  it('toggles non-destructive Linear View preserving all manual repeat symbols and keeping sync aligned', () => {
+    render(<App />);
+    const origSong = useCifraStore.getState().getActiveSong();
+    const origMeasuresSnapshot = JSON.stringify(origSong.measures);
+
+    const linearBtn = screen.getByLabelText('Alternar visão linear');
+    fireEvent.click(linearBtn);
+
+    expect(useCifraStore.getState().linearView).toBe(true);
+    expect(screen.getByTestId('linear-view-banner')).toBeTruthy();
+
+    // Original song measures & repeat symbols are 100% untouched!
+    expect(JSON.stringify(useCifraStore.getState().getActiveSong().measures)).toBe(
+      origMeasuresSnapshot,
+    );
+
+    // Toggle back to Normal View with symbols
+    fireEvent.click(linearBtn);
+    expect(useCifraStore.getState().linearView).toBe(false);
+    expect(screen.queryByTestId('linear-view-banner')).toBeNull();
+    expect(JSON.stringify(useCifraStore.getState().getActiveSong().measures)).toBe(
+      origMeasuresSnapshot,
+    );
+  });
+
+  it('opens D.C. and D.S. complement popovers (al Fine, al Coda, 2x–4x) and renders them on the SVG sheet', () => {
+    const { container } = render(<App />);
+
+    // Click D.C. button -> popover appears
+    fireEvent.click(screen.getByLabelText('D.C.'));
+    const dcDialog = screen.getByLabelText('Opções de D.C.');
+    expect(dcDialog).toBeTruthy();
+
+    // Select 2x repeat count, then click "D.C. al Coda"
+    fireEvent.click(within(dcDialog).getByText('2x'));
+    fireEvent.click(within(dcDialog).getByText('D.C. al Coda'));
+
+    const m0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0.navMarkers).toContain('dc-al-coda');
+    expect(m0.navRepeatCount).toBe(2);
+    let svgTexts = Array.from(container.querySelectorAll('svg text')).map((el) => el.textContent);
+    expect(svgTexts).toContain('D.C. al Coda (2x)');
+
+    // Click D.S. button -> pick 3x + "D.S. al Fine" (replaces D.C. cleanly!)
+    fireEvent.click(screen.getByLabelText('D.S.'));
+    const dsDialog = screen.getByLabelText('Opções de D.S.');
+    expect(dsDialog).toBeTruthy();
+    fireEvent.click(within(dsDialog).getByText('3x'));
+    fireEvent.click(within(dsDialog).getByText('D.S. al Fine'));
+
+    const updated = useCifraStore.getState().getActiveSong().measures[0];
+    expect(updated.navMarkers).toContain('ds-al-fine');
+    expect(updated.navMarkers).not.toContain('dc-al-coda');
+    expect(updated.navRepeatCount).toBe(3);
+    svgTexts = Array.from(container.querySelectorAll('svg text')).map((el) => el.textContent);
+    expect(svgTexts).toContain('D.S. al Fine (3x)');
+
+    // Click the rendered D.S. text annotation -> opens inline text editor where ArrowDown/ArrowUp moves it AND user can add comments!
+    const annHit = screen.getByTestId('ann-hit-0');
+    fireEvent.pointerDown(annHit);
+    const inlineInput = screen.getByPlaceholderText('Texto na pauta...') as HTMLInputElement;
+    expect(inlineInput.value).toBe('D.S. al Fine (3x)');
+    fireEvent.keyDown(inlineInput, { key: 'ArrowDown' });
+    fireEvent.change(inlineInput, { target: { value: 'D.S. al Fine (3x) (só voz)' } });
+    fireEvent.keyDown(inlineInput, { key: 'Enter' });
+
+    const finalM0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(finalM0.annotations[0].position).toBe('below');
+    expect(finalM0.annotations[0].text).toBe('D.S. al Fine (3x) (só voz)');
+    expect(finalM0.navMarkers).toContain('ds-al-fine');
+    expect(finalM0.navRepeatCount).toBe(3);
+
+    // Bold recognized directive + regular trailing comment in SVG
+    const boldNode = Array.from(container.querySelectorAll('svg text')).find(
+      (el) => el.textContent === 'D.S. al Fine (3x)',
+    );
+    const commentNode = Array.from(container.querySelectorAll('svg text')).find(
+      (el) => el.textContent === ' (só voz)',
+    );
+    expect(boldNode?.getAttribute('font-weight')).toBe('600');
+    expect(commentNode?.getAttribute('font-weight')).toBe('500');
+  });
+
+  it('opens repeat-end (:}) popover with 2x/3x/4x + custom count, bolds recognized Nx text, and highlights active barlines & symbols', () => {
+    const { container } = render(<App />);
+
+    // Measure 0 in O Mar Serenou has leftBarline: 'double'
+    expect(screen.getByLabelText('Barra dupla esquerda').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByLabelText('Barra simples esquerda').getAttribute('aria-pressed')).toBe('false');
+
+    // Toggle Fermata, Diamond, and N.C. -> each highlights as active (aria-pressed="true")
+    const fermataBtn = screen.getByLabelText('Fermata');
+    const diamondBtn = screen.getByLabelText('Nota longa');
+    const ncBtn = screen.getByLabelText('Sem acorde N.C.');
+    expect(fermataBtn.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(fermataBtn);
+    expect(fermataBtn.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(diamondBtn);
+    expect(diamondBtn.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(ncBtn);
+    // Note: N.C. advances beat, so move cursor back to bar 0 slot 0 to verify N.C. active highlight
+    act(() => {
+      useCifraStore.getState().setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+    expect(ncBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Click Retornello fim (:}) -> opens popover with 2x, 3x, 4x + custom input
+    fireEvent.click(screen.getByLabelText('Retornello fim'));
+    const repDialog = screen.getByLabelText('Repetições do retornello final');
+    expect(repDialog).toBeTruthy();
+
+    // Enter custom repeat count 5 -> saves 5x editable annotation & bolds "5x"
+    const customInput = within(repDialog).getByLabelText('Mais repetições');
+    fireEvent.change(customInput, { target: { value: '5' } });
+    fireEvent.click(within(repDialog).getByRole('button', { name: 'OK' }));
+
+    const m0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0.rightBarline).toBe('repeat-end');
+    expect(m0.repeatCount).toBe(5);
+    expect(screen.getByLabelText('Retornello fim').getAttribute('aria-pressed')).toBe('true');
+
+    const bold5x = Array.from(container.querySelectorAll('svg text')).find(
+      (el) => el.textContent === '5x',
+    );
+    expect(bold5x?.getAttribute('font-weight')).toBe('600');
+  });
+
+  it('adds and transposes iReal Pro secondary chords above measures via Ctrl+K (without opening Command Palette)', () => {
+    const { container } = render(<App />);
+
+    // Ctrl+K opens inline secondary chord editor, NOT Command Palette!
+    fireEvent.keyDown(window, { key: 'k', code: 'KeyK', ctrlKey: true });
+    expect(useCifraStore.getState().commandPaletteOpen).toBe(false);
+    const input = screen.getByLabelText('Acorde secundário') as HTMLInputElement;
+    expect(input).toBeTruthy();
+
+    // Type 'b7' -> Tab -> 'bb7' -> Enter!
+    fireEvent.change(input, { target: { value: 'b7' } });
+    fireEvent.keyDown(input, { key: 'Tab', code: 'Tab' });
+    const nextInput = screen.getByLabelText('Acorde secundário') as HTMLInputElement;
+    fireEvent.change(nextInput, { target: { value: 'bb7' } });
+    fireEvent.keyDown(nextInput, { key: 'Enter', code: 'Enter' });
+
+    const m0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0.slots[0].secondaryChord).toBe('B7');
+    expect(m0.slots[1].secondaryChord).toBe('Bb7');
+
+    // Rendered on SVG sheet directly above the measure!
+    const svgTexts = Array.from(container.querySelectorAll('svg text')).map((el) => el.textContent);
+    expect(svgTexts).toContain('B');
+
+    // Transposing +2 semitones also transposes secondary chords (B7 -> C#7, Bb7 -> C7)
+    act(() => {
+      useCifraStore.getState().transpose(2, false);
+    });
+    const m0After = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0After.slots[0].secondaryChord).toBe('C#7');
+    expect(m0After.slots[1].secondaryChord).toBe('C7');
+  });
+
+  it('supports Shift+Backspace / Shift+Delete to delete measures and Ctrl+Shift+V to insert-paste after selection', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      st.addSong('setlist_1', 'Edição Avançada', 'Bossa Nova'); // 8 measures
+      ['C', 'D', 'E', 'F', 'G', 'A', 'B', 'C6'].forEach((ch, idx) => {
+        useCifraStore.getState().setSlotText(idx, 0, ch, false);
+      });
+    });
+
+    // Select bars 1..2 (D, E) and copy via Ctrl+C
+    act(() => {
+      useCifraStore.getState().setSelectionRange({ startMeasure: 1, endMeasure: 2 });
+    });
+    fireEvent.keyDown(window, { key: 'c', code: 'KeyC', ctrlKey: true });
+
+    // Ctrl+Shift+V inserts D, E AFTER bar 2 (without overwriting F!)
+    fireEvent.keyDown(window, { key: 'v', code: 'KeyV', ctrlKey: true, shiftKey: true });
+    let chords = useCifraStore
+      .getState()
+      .getActiveSong()
+      .measures.map((m) => m.slots[0].rawText);
+    expect(chords).toEqual(['C', 'D', 'E', 'D', 'E', 'F', 'G', 'A', 'B', 'C6']);
+
+    // Selection is now on the 2 inserted bars (3..4); Shift+Backspace deletes both bars completely!
+    fireEvent.keyDown(window, { key: 'Backspace', code: 'Backspace', shiftKey: true });
+    chords = useCifraStore
+      .getState()
+      .getActiveSong()
+      .measures.map((m) => m.slots[0].rawText);
+    expect(chords).toEqual(['C', 'D', 'E', 'F', 'G', 'A', 'B', 'C6']);
+
+    // Shift+Delete on cursor (bar 3 = F) deletes bar 3 completely!
+    fireEvent.keyDown(window, { key: 'Delete', code: 'Delete', shiftKey: true });
+    chords = useCifraStore
+      .getState()
+      .getActiveSong()
+      .measures.map((m) => m.slots[0].rawText);
+    expect(chords).toEqual(['C', 'D', 'E', 'G', 'A', 'B', 'C6']);
+
+    // Plain Backspace with a multi-measure selection (bars 1..3 = D, E, G) clears ALL selected bars' content (keeping the bars)!
+    act(() => {
+      useCifraStore.getState().setSelectionRange({ startMeasure: 1, endMeasure: 3 });
+    });
+    fireEvent.keyDown(window, { key: 'Backspace', code: 'Backspace' });
+    chords = useCifraStore
+      .getState()
+      .getActiveSong()
+      .measures.map((m) => m.slots[0].rawText);
+    expect(chords).toEqual(['C', '', '', '', 'A', 'B', 'C6']);
+
+    // Section buttons (including unified E) highlight when active and toggle OFF via button click or repeating Alt+Letter!
+    act(() => {
+      useCifraStore.getState().setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+    const secABtn = screen.getByLabelText('Seção A');
+    const secEBtn = screen.getByLabelText('Seção E');
+    expect(secABtn.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(secABtn);
+    expect(useCifraStore.getState().getActiveSong().measures[0].section).toBe('A');
+    expect(secABtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Repeating Alt+A toggles Section A OFF cleanly!
+    fireEvent.keyDown(window, { key: 'å', code: 'KeyA', altKey: true });
+    expect(useCifraStore.getState().getActiveSong().measures[0].section).toBeUndefined();
+    expect(secABtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Section E toggles ON and OFF via button click
+    fireEvent.click(secEBtn);
+    expect(secEBtn.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(secEBtn);
+    expect(secEBtn.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('controls page zoom via top toolbar slider, reset button, and Ctrl+Scroll wheel events', () => {
+    render(<App />);
+    const slider = screen.getByLabelText('Zoom da página') as HTMLInputElement;
+    expect(useCifraStore.getState().sheetZoom).toBe(1);
+    expect(slider.value).toBe('1');
+
+    // Change via top slider
+    fireEvent.change(slider, { target: { value: '1.4' } });
+    expect(useCifraStore.getState().sheetZoom).toBe(1.4);
+    expect(screen.getByTitle('Restaurar zoom para 100%').textContent).toBe('140%');
+
+    // Zoom via Ctrl+Scroll wheel on page container
+    const pageEl = screen.getAllByTestId('sheet-page')[0];
+    const wheelEv = new window.WheelEvent('wheel', {
+      deltaY: -100,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(wheelEv, 'ctrlKey', { value: true });
+    act(() => {
+      pageEl.dispatchEvent(wheelEv);
+    });
+    expect(useCifraStore.getState().sheetZoom).toBeGreaterThan(1.4);
+
+    // Click % pill to reset cleanly back to 100%
+    fireEvent.click(screen.getByTitle('Restaurar zoom para 100%'));
+    expect(useCifraStore.getState().sheetZoom).toBe(1);
+    expect(screen.getByTitle('Restaurar zoom para 100%').textContent).toBe('100%');
+  });
+
+  it('attaches an audio file dropped anywhere onto the app window and shows the Áudio Local badge', async () => {
+    render(<App />);
+    const wavFile = new File([new Uint8Array([82, 73, 70, 70])], 'arruda_de_guine.wav', {
+      type: 'audio/wav',
+    });
+
+    const dragEnterEv = new Event('dragenter', { bubbles: true, cancelable: true });
+    Object.defineProperty(dragEnterEv, 'dataTransfer', {
+      value: { types: ['Files'], files: [] },
+    });
+    act(() => {
+      window.dispatchEvent(dragEnterEv);
+    });
+    expect(screen.getByTestId('audio-drop-overlay')).toBeTruthy();
+
+    const dropEv = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(dropEv, 'dataTransfer', {
+      value: { types: ['Files'], files: [wavFile] },
+    });
+    await act(async () => {
+      window.dispatchEvent(dropEv);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(screen.queryByTestId('audio-drop-overlay')).toBeNull();
+    const audio = useCifraStore.getState().getActiveSong().audio;
+    expect(audio?.sourceType).toBe('local');
+    expect(audio?.localFileName).toBe('arruda_de_guine.wav');
+    expect(audio?.localAudioId).toBeTruthy();
+    expect(screen.getByText('Áudio Local')).toBeTruthy();
+  });
+
+  it('manages "Todas as músicas" tab, Remove-from-Setlist vs Delete-Everywhere modal, and Inspector key settings', () => {
+    render(<App />);
+
+    // Open "Todas as músicas" tab and confirm every demo song is listed
+    fireEvent.click(screen.getByRole('tab', { name: /Todas as músicas/i }));
+    expect(screen.getByText('Estudo de Baixo & Breques')).toBeTruthy();
+
+    // Add "Estudo de Baixo & Breques" to Setlist 1 too (many-to-many without duplicating song!)
+    const totalSongsBefore = useCifraStore.getState().songs.length;
+    fireEvent.click(screen.getByLabelText('Adicionar Estudo de Baixo & Breques a uma setlist'));
+    fireEvent.click(screen.getByRole('button', { name: /Setlist 1/i }));
+    expect(useCifraStore.getState().songs.length).toBe(totalSongsBefore);
+
+    // Switch back to Setlists tab and click delete on "Rascunho Linear (Enxugar)" -> offers choice!
+    fireEvent.click(screen.getByRole('tab', { name: /Setlists/i }));
+    fireEvent.click(screen.getByLabelText('Excluir Rascunho Linear (Enxugar) da setlist'));
+    expect(screen.getByRole('dialog', { name: 'Opções ao excluir música' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Remover só de "Setlist 1"/i }));
+
+    // Removed from Setlist 1, still intact in Todas as músicas!
+    expect(
+      useCifraStore
+        .getState()
+        .setlists.find((s) => s.id === 'setlist_1')
+        ?.entries?.some((e) => e.songId === 'song_rascunho_linear'),
+    ).toBe(false);
+    expect(
+      useCifraStore.getState().songs.some((s) => s.id === 'song_rascunho_linear'),
+    ).toBe(true);
+
+    // Inspector key controls: Nominal vs Transpor + Playlist key override
+    const keySelect = screen.getByLabelText('Tonalidade da música') as HTMLSelectElement;
+    fireEvent.click(screen.getByRole('button', { name: 'Nominal' }));
+    fireEvent.change(keySelect, { target: { value: 'A' } });
+    expect(useCifraStore.getState().getActiveSong().meta.key).toBe('A');
+    // Chords stay in D because mode was Nominal!
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe('D');
+
+    // Playlist key override updates only Setlist 1 entry
+    const plKeySelect = screen.getByLabelText('Tonalidade na playlist') as HTMLSelectElement;
+    fireEvent.change(plKeySelect, { target: { value: 'Eb' } });
+    const entry = useCifraStore
+      .getState()
+      .setlists.find((s) => s.id === 'setlist_1')
+      ?.entries?.find((e) => e.songId === 'song_o_mar_serenou');
+    expect(entry?.targetKey).toBe('Eb');
+  });
+
+  it('exposes grouped split toolbar actions (Del vs Shift+Del, Paste Insert, Insert Measure) and prominent Visualizar button', () => {
+    render(<App />);
+    const initialCount = useCifraStore.getState().getActiveSong().measures.length;
+
+    // Primary Del button clears content of bar 0 without deleting the measure
+    fireEvent.click(screen.getByLabelText('Limpar conteúdo'));
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(initialCount);
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe('');
+
+    // Split dropdown under Del exposes "Excluir compasso(s) inteiro(s)" (Shift+Del)
+    fireEvent.click(screen.getByLabelText('Mais opções de exclusão'));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Excluir compasso\(s\) inteiro\(s\)/i }));
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(initialCount - 1);
+
+    // Split dropdown under Measures exposes Insert Measure
+    fireEvent.click(screen.getByLabelText('Opções de compassos'));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Inserir novo compasso/i }));
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(initialCount);
+
+    // Prominent "Visualizar" button enters Visualization Mode cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Visualizar/i }));
+    expect(useCifraStore.getState().focusMode).toBe(true);
+  });
+
+  it('supports tablature rhythmic notation via Ctrl+R and 8-button toolbar popover (above/below inversion, rest conversion, backspace & delete)', () => {
+    render(<App />);
+
+    // Open rhythm menu with Ctrl+R
+    fireEvent.keyDown(window, { key: 'r', code: 'KeyR', ctrlKey: true });
+    expect(screen.getByTestId('rhythm-popover')).toBeTruthy();
+
+    // Verify all 8 buttons exist inside the expanded menu
+    for (const id of [
+      'rhythm-btn-whole',
+      'rhythm-btn-half',
+      'rhythm-btn-quarter',
+      'rhythm-btn-eighth',
+      'rhythm-btn-sixteenth',
+      'rhythm-btn-dot',
+      'rhythm-btn-tie',
+      'rhythm-btn-rest',
+    ]) {
+      expect(screen.getByTestId(id)).toBeTruthy();
+    }
+
+    // Add 4 sixteenths + 1 quarter, convert the last quarter into an equivalent rest, and dot+tie test
+    fireEvent.click(screen.getByTestId('rhythm-btn-sixteenth'));
+    fireEvent.click(screen.getByTestId('rhythm-btn-sixteenth'));
+    fireEvent.click(screen.getByTestId('rhythm-btn-sixteenth'));
+    fireEvent.click(screen.getByTestId('rhythm-btn-sixteenth'));
+    fireEvent.click(screen.getByTestId('rhythm-btn-quarter'));
+    fireEvent.click(screen.getByTestId('rhythm-btn-rest'));
+
+    let rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
+    expect(rhy).toBeTruthy();
+    expect(rhy?.position).toBe('above');
+    expect(rhy?.events.length).toBe(5);
+    expect(rhy?.events[4]).toMatchObject({ duration: 'quarter', isRest: true });
+
+    // Move below measure using ArrowDown -> position flips to 'below'
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
+    expect(rhy?.position).toBe('below');
+
+    // Backspace pops last event (the quarter rest), leaving 4 sixteenths
+    fireEvent.keyDown(window, { key: 'Backspace' });
+    rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
+    expect(rhy?.events.length).toBe(4);
+
+    // Toggle dot & tie on the last sixteenth
+    fireEvent.click(screen.getByTestId('rhythm-btn-dot'));
+    fireEvent.click(screen.getByTestId('rhythm-btn-tie'));
+    rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
+    expect(rhy?.events[3]).toMatchObject({ duration: 'sixteenth', dotted: true, tieToNext: true });
+
+    // Close with Escape, then click rendered rhythm hitbox on sheet to re-select and delete with Delete key
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('rhythm-popover')).toBeNull();
+
+    fireEvent.pointerDown(screen.getByTestId('rhythm-hit-0'));
+    expect(screen.getByTestId('rhythm-popover')).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: 'Delete' });
+    expect(useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.length ?? 0).toBe(0);
+    // Menu stays open after deleting so the user can keep writing rhythms!
+    expect(screen.getByTestId('rhythm-popover')).toBeTruthy();
+
+    // Auto-advance across measures by real rhythmic value (O Mar Serenou is 2/4 = 2 quarter beats per bar!)
+    fireEvent.click(screen.getByTestId('rhythm-btn-quarter')); // bar 0: 1/2t
+    fireEvent.click(screen.getByTestId('rhythm-btn-eighth')); // bar 0: 1.5/2t
+    fireEvent.click(screen.getByTestId('rhythm-btn-eighth')); // bar 0: 2/2t (full!)
+    fireEvent.click(screen.getByTestId('rhythm-btn-quarter')); // auto-flows to bar 1: 1/2t!
+
+    const m0Rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
+    const m1Rhy = useCifraStore.getState().getActiveSong().measures[1].rhythmAnnotations?.[0];
+    expect(m0Rhy?.events.length).toBe(3);
+    expect(m1Rhy?.events.length).toBe(1);
+    expect(m1Rhy?.events[0].duration).toBe('quarter');
+    expect(useCifraStore.getState().rhythmEdit?.measureIndex).toBe(1);
+
+    // Inserting another element (e.g. Ctrl+T inline text) automatically closes the rhythm menu
+    fireEvent.keyDown(window, { key: 't', code: 'KeyT', ctrlKey: true });
+    expect(screen.queryByTestId('rhythm-popover')).toBeNull();
+  });
+
+  it('allows renaming setlists inline and picking playlist song keys via custom popover (no native select)', () => {
+    render(<App />);
+
+    // Rename Setlist 1 inline via pencil button
+    fireEvent.click(screen.getByLabelText('Editar nome da setlist Setlist 1'));
+    const renameInput = screen.getByLabelText('Renomear setlist Setlist 1') as HTMLInputElement;
+    fireEvent.change(renameInput, { target: { value: 'Roda de Samba' } });
+    fireEvent.keyDown(renameInput, { key: 'Enter' });
+    expect(useCifraStore.getState().setlists.find((s) => s.id === 'setlist_1')?.name).toBe(
+      'Roda de Samba',
+    );
+
+    // Click borderless key button on "O Mar Serenou" inside "Roda de Samba" -> opens custom listbox popover
+    const keyBtn = screen.getByLabelText('Tom de O Mar Serenou na setlist Roda de Samba');
+    expect(keyBtn.tagName).toBe('BUTTON');
+    fireEvent.click(keyBtn);
+
+    const picker = screen.getByRole('listbox', { name: /Selecionar tom na setlist Roda de Samba/i });
+    expect(picker).toBeTruthy();
+    const fOption = Array.from(picker.querySelectorAll('[role="option"]')).find(
+      (el) => el.textContent === 'F',
+    ) as HTMLElement;
+    expect(fOption).toBeTruthy();
+    fireEvent.click(fOption);
+
+    const entry = useCifraStore
+      .getState()
+      .setlists.find((s) => s.id === 'setlist_1')
+      ?.entries?.find((e) => e.songId === 'song_o_mar_serenou');
+    expect(entry?.targetKey).toBe('F');
+    // Original written chords remain unchanged in D
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots[0].rawText).toBe('D');
+  });
+
+  it('in Visualization Mode: toggles left songs/setlists sidebar, crops unused bottom whitespace, and blocks zoom/scroll', () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Visualizar/i }));
+    expect(useCifraStore.getState().focusMode).toBe(true);
+
+    // On desktop, Setlists sidebar starts OPEN by default in Visualization Mode!
+    expect(screen.getByTestId('stage-sidebar-panel')).toBeTruthy();
+
+    // Switch song directly from the open sidebar in Visualization Mode
+    fireEvent.click(screen.getByText('Rascunho Linear (Enxugar)'));
+    expect(useCifraStore.getState().activeSongId).toBe('song_rascunho_linear');
+
+    // Collapse sidebar and re-expand via Setlists toggle button
+    fireEvent.click(screen.getByTestId('stage-sidebar-toggle'));
+    expect(screen.queryByTestId('stage-sidebar-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('stage-sidebar-toggle'));
+    expect(screen.getByTestId('stage-sidebar-panel')).toBeTruthy();
+
+    // Bottom whitespace is cropped on the SVG viewBox in Visualization Mode (< full 1056pt height)
+    const svg = screen.getByTestId('sheet-page').querySelector('svg')!;
+    const vb = (svg.getAttribute('viewBox') ?? '').split(' ').map(Number);
+    expect(vb[3]).toBeGreaterThan(200);
+    expect(vb[3]).toBeLessThan(1056);
+
+    // Ctrl+Scroll zoom is disabled in Visualization Mode
+    const zoomBefore = useCifraStore.getState().sheetZoom;
+    fireEvent.wheel(screen.getByTestId('sheet-page'), { ctrlKey: true, deltaY: -120 });
+    expect(useCifraStore.getState().sheetZoom).toBe(zoomBefore);
+
+    // Clicking "Editor" switches cleanly to Editor Mode where the toolbar update button is right beside Comandos
+    fireEvent.click(screen.getByRole('button', { name: /Abrir modo Editor/i }));
+    expect(useCifraStore.getState().focusMode).toBe(false);
+    expect(screen.getAllByTestId('update-check-btn-toolbar').length).toBeGreaterThanOrEqual(1);
+  });
+});

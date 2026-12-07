@@ -1,0 +1,1390 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Sparkles, X } from 'lucide-react';
+import { useCifraStore } from '../../store/useCifraStore';
+import { layoutSongScene } from '../../core/render/layoutEngine';
+import { transposeSongForView } from '../../core/chord/chordEngine';
+import type { PatternSuggestion } from '../../core/patterns/patternEngine';
+import { buildLinearViewSong } from '../../core/patterns/formUnroller';
+import {
+  PAGE_WIDTH,
+  type FontKey,
+  type MeasureHitBox,
+  type RenderPage,
+  type RenderPrimitive,
+} from '../../core/render/sceneTypes';
+import {
+  getAudioTimeForPosition,
+  getAudioTimeForUnrolledPosition,
+} from '../../core/sync/beatSyncEngine';
+import type { CifraAudioController } from '../../audio/audioController';
+
+interface SheetCanvasProps {
+  audioController: CifraAudioController | null;
+  readOnly?: boolean;
+  transposeSemitones?: number;
+  preferFlat?: boolean;
+}
+
+interface BarlineDragState {
+  measureIndex: number;
+  startClientX: number;
+  startWidthScale: number;
+  nominalBarWidth: number;
+  svgWidthPx: number;
+  pushedUndo: boolean;
+}
+
+interface SuggestionSpanSegment {
+  systemIndex: number;
+  x1: number;
+  x2: number;
+  barTopY: number;
+  lineY: number;
+  hasTrueStart: boolean;
+  hasTrueEnd: boolean;
+}
+
+interface SuggestionBubblePlacement {
+  anchorX: number;
+  anchorY: number;
+  stemX: number;
+  stemBottomY: number;
+  label: string;
+}
+
+interface LaidOutPageSuggestion {
+  suggestion: PatternSuggestion;
+  segments: SuggestionSpanSegment[];
+  coveredBoxes: MeasureHitBox[];
+  bubble: SuggestionBubblePlacement | null;
+}
+
+function getCompactSuggestionLabel(s: PatternSuggestion): string {
+  switch (s.payload.kind) {
+    case 'one-bar-repeat':
+      return '%';
+    case 'two-bar-repeat':
+      return '//';
+    case 'simple-repeat':
+      return s.payload.repeatCount > 2
+        ? `{: :} ${s.payload.repeatCount}x`
+        : '{: :} Retornello';
+    case 'volta-repeat':
+      return `Casas ${s.payload.endings.map((_, idx) => idx + 1).join(', ')}`;
+    case 'segno-coda': {
+      const isDc = s.payload.useDaCapo;
+      const rep =
+        s.payload.navRepeatCount && s.payload.navRepeatCount > 1
+          ? ` (${s.payload.navRepeatCount}x)`
+          : '';
+      if (s.payload.isPlainJump) {
+        return `${isDc ? 'D.C.' : 'D.S.'}${rep}`;
+      }
+      if (s.title.includes('Fine')) {
+        return `${isDc ? 'D.C.' : 'D.S.'} al Fine${rep}`;
+      }
+      return isDc ? `D.C. al Coda${rep}` : `Segno + Coda${rep}`;
+    }
+    default:
+      return s.title;
+  }
+}
+
+function layoutPageSuggestions(
+  page: RenderPage,
+  suggestions: PatternSuggestion[],
+): LaidOutPageSuggestion[] {
+  if (suggestions.length === 0 || page.measureBoxes.length === 0) return [];
+
+  // Process narrower/local suggestions first so they sit closest to the barline (lane 0),
+  // while wider macro suggestions (Retornello, Casas, Segno+Coda) float cleanly right above them!
+  const sorted = [...suggestions].sort((a, b) => {
+    const spanA = a.endIndex - a.startIndex;
+    const spanB = b.endIndex - b.startIndex;
+    if (spanA !== spanB) return spanA - spanB;
+    return a.startIndex - b.startIndex;
+  });
+
+  // Track occupied horizontal ranges per visual row for both yellow lines and floating bubbles
+  const lineLanesByRow = new Map<number, Array<Array<[number, number]>>>();
+  const bubbleLanesByRow = new Map<number, Array<Array<[number, number]>>>();
+
+  const allocLane = (
+    map: Map<number, Array<Array<[number, number]>>>,
+    rowIdx: number,
+    left: number,
+    right: number,
+    pad: number,
+  ): number => {
+    const lanes = map.get(rowIdx) ?? [];
+    for (let lane = 0; lane < lanes.length; lane++) {
+      const collides = lanes[lane].some(([a, b]) => left - pad < b && right + pad > a);
+      if (!collides) {
+        lanes[lane].push([left, right]);
+        map.set(rowIdx, lanes);
+        return lane;
+      }
+    }
+    lanes.push([[left, right]]);
+    map.set(rowIdx, lanes);
+    return lanes.length - 1;
+  };
+
+  const laidOut: LaidOutPageSuggestion[] = [];
+
+  for (const s of sorted) {
+    const coveredBoxes = page.measureBoxes.filter(
+      (mb) => mb.measureIndex >= s.startIndex && mb.measureIndex <= s.endIndex,
+    );
+    if (coveredBoxes.length === 0) continue;
+
+    // Group covered boxes by visual row (systemIndex)
+    const byRow = new Map<number, MeasureHitBox[]>();
+    for (const mb of coveredBoxes) {
+      const list = byRow.get(mb.systemIndex) ?? [];
+      list.push(mb);
+      byRow.set(mb.systemIndex, list);
+    }
+
+    const rowEntries = Array.from(byRow.entries()).sort((a, b) => a[0] - b[0]);
+    const segments: SuggestionSpanSegment[] = rowEntries.map(([systemIndex, rowBoxes]) => {
+      rowBoxes.sort((a, b) => a.measureIndex - b.measureIndex);
+      const first = rowBoxes[0];
+      const last = rowBoxes[rowBoxes.length - 1];
+      const x1 = first.x + 1.5;
+      const x2 = last.x + last.width - 1.5;
+      const lineLane = allocLane(lineLanesByRow, systemIndex, x1, x2, 2);
+      const lineY = first.y - 2.5 - lineLane * 3.8;
+      return {
+        systemIndex,
+        x1,
+        x2,
+        barTopY: first.y,
+        lineY,
+        hasTrueStart: first.measureIndex === s.startIndex,
+        hasTrueEnd: last.measureIndex === s.endIndex,
+      };
+    });
+
+    // Anchor the floating bubble on the page where this suggestion starts
+    let bubble: SuggestionBubblePlacement | null = null;
+    const firstSeg = segments[0];
+    if (firstSeg && firstSeg.hasTrueStart) {
+      const label = getCompactSuggestionLabel(s);
+      const estPillWidthPt = Math.max(46, label.length * 4.7 + (s.barsSaved > 0 ? 24 : 0) + 36);
+      const rawCenterX = (firstSeg.x1 + firstSeg.x2) / 2;
+      const minX = Math.min(page.width / 2, estPillWidthPt / 2 + 12);
+      const maxX = Math.max(page.width / 2, page.width - estPillWidthPt / 2 - 12);
+      const anchorX = Math.max(minX, Math.min(maxX, rawCenterX));
+      const bubbleLane = allocLane(
+        bubbleLanesByRow,
+        firstSeg.systemIndex,
+        anchorX - estPillWidthPt / 2,
+        anchorX + estPillWidthPt / 2,
+        5,
+      );
+      const anchorY = firstSeg.lineY - 3 - bubbleLane * 16.5;
+      const stemX = Math.max(firstSeg.x1 + 4, Math.min(firstSeg.x2 - 4, anchorX));
+      bubble = {
+        anchorX,
+        anchorY,
+        stemX,
+        stemBottomY: firstSeg.lineY,
+        label,
+      };
+    }
+
+    laidOut.push({ suggestion: s, segments, coveredBoxes, bubble });
+  }
+
+  return laidOut;
+}
+
+function fontProps(font: FontKey): { fontFamily: string; fontWeight: number } {
+  switch (font) {
+    case 'chordBold':
+      return { fontFamily: 'CifraChord, sans-serif', fontWeight: 700 };
+    case 'chordSemiBold':
+      return { fontFamily: 'CifraChord, sans-serif', fontWeight: 600 };
+    case 'chordMedium':
+      return { fontFamily: 'CifraChord, sans-serif', fontWeight: 500 };
+    case 'uiSemiBold':
+      return { fontFamily: 'CifraUI, sans-serif', fontWeight: 600 };
+    case 'uiMedium':
+      return { fontFamily: 'CifraUI, sans-serif', fontWeight: 500 };
+    case 'uiRegular':
+    default:
+      return { fontFamily: 'CifraUI, sans-serif', fontWeight: 400 };
+  }
+}
+
+function alignToAnchor(align: 'left' | 'center' | 'right'): 'start' | 'middle' | 'end' {
+  if (align === 'center') return 'middle';
+  if (align === 'right') return 'end';
+  return 'start';
+}
+
+function renderSvgPrimitive(prim: RenderPrimitive, idx: number): React.ReactNode {
+  if (prim.type === 'rect') {
+    return (
+      <rect
+        key={idx}
+        x={prim.x}
+        y={prim.y}
+        width={prim.width}
+        height={prim.height}
+        rx={prim.rx}
+        fill={prim.fill ?? 'none'}
+        stroke={prim.stroke}
+        strokeWidth={prim.strokeWidth}
+      />
+    );
+  }
+  if (prim.type === 'line') {
+    return (
+      <line
+        key={idx}
+        x1={prim.x1}
+        y1={prim.y1}
+        x2={prim.x2}
+        y2={prim.y2}
+        stroke={prim.color}
+        strokeWidth={prim.strokeWidth}
+        strokeDasharray={prim.dash?.join(' ')}
+      />
+    );
+  }
+  if (prim.type === 'circle') {
+    return (
+      <circle
+        key={idx}
+        cx={prim.cx}
+        cy={prim.cy}
+        r={prim.r}
+        fill={prim.fill ?? 'none'}
+        stroke={prim.stroke}
+        strokeWidth={prim.strokeWidth}
+      />
+    );
+  }
+  if (prim.type === 'path') {
+    return (
+      <path
+        key={idx}
+        d={prim.d}
+        fill={prim.fill ?? 'none'}
+        stroke={prim.stroke}
+        strokeWidth={prim.strokeWidth}
+        strokeLinecap={prim.lineCap}
+        strokeLinejoin={prim.lineJoin}
+      />
+    );
+  }
+  if (prim.type === 'scaleX') {
+    return (
+      <g
+        key={idx}
+        transform={`translate(${prim.originX} 0) scale(${prim.scaleX} 1) translate(${-prim.originX} 0)`}
+      >
+        {prim.children.map((child, cIdx) => renderSvgPrimitive(child, cIdx))}
+      </g>
+    );
+  }
+  if (prim.type === 'text') {
+    const fp = fontProps(prim.font);
+    return (
+      <text
+        key={idx}
+        x={prim.x}
+        y={prim.y}
+        fontFamily={fp.fontFamily}
+        fontWeight={fp.fontWeight}
+        fontSize={prim.fontSize}
+        fill={prim.color}
+        textAnchor={alignToAnchor(prim.align)}
+        style={{ userSelect: 'none' }}
+      >
+        {prim.text}
+      </text>
+    );
+  }
+  return null;
+}
+
+export const SheetCanvas: React.FC<SheetCanvasProps> = ({
+  audioController,
+  readOnly = false,
+  transposeSemitones = 0,
+  preferFlat = false,
+}) => {
+  const songs = useCifraStore((s) => s.songs);
+  const activeSongId = useCifraStore((s) => s.activeSongId);
+  const cursor = useCifraStore((s) => s.cursor);
+  const selection = useCifraStore((s) => s.selection);
+  const ghostSectionPaste = useCifraStore((s) => s.ghostSectionPaste);
+  const inlineTextEdit = useCifraStore((s) => s.inlineTextEdit);
+  const secondaryChordEdit = useCifraStore((s) => s.secondaryChordEdit);
+  const selectedNavJumpMeasure = useCifraStore((s) => s.selectedNavJumpMeasure);
+  const syncMode = useCifraStore((s) => s.syncMode);
+  const pickingAnchor = useCifraStore((s) => s.pickingAnchor);
+  const activeSyncPosition = useCifraStore((s) => s.activeSyncPosition);
+  const liveSuggestions = useCifraStore((s) => s.liveSuggestions);
+  const linearView = useCifraStore((s) => s.linearView);
+  const sheetZoom = useCifraStore((s) => s.sheetZoom);
+  const adjustSheetZoom = useCifraStore((s) => s.adjustSheetZoom);
+
+  const setCursor = useCifraStore((s) => s.setCursor);
+  const setSelectionRange = useCifraStore((s) => s.setSelectionRange);
+  const setMeasureWidthScales = useCifraStore((s) => s.setMeasureWidthScales);
+  const startInlineTextEdit = useCifraStore((s) => s.startInlineTextEdit);
+  const updateInlineTextEdit = useCifraStore((s) => s.updateInlineTextEdit);
+  const commitInlineTextEdit = useCifraStore((s) => s.commitInlineTextEdit);
+  const cancelInlineTextEdit = useCifraStore((s) => s.cancelInlineTextEdit);
+  const updateSecondaryChordEdit = useCifraStore((s) => s.updateSecondaryChordEdit);
+  const commitSecondaryChordEdit = useCifraStore((s) => s.commitSecondaryChordEdit);
+  const cancelSecondaryChordEdit = useCifraStore((s) => s.cancelSecondaryChordEdit);
+  const rhythmEdit = useCifraStore((s) => s.rhythmEdit);
+  const startRhythmEdit = useCifraStore((s) => s.startRhythmEdit);
+  const retargetRhythmEdit = useCifraStore((s) => s.retargetRhythmEdit);
+  const setSelectedNavJumpMeasure = useCifraStore((s) => s.setSelectedNavJumpMeasure);
+  const anchorSyncToMeasure = useCifraStore((s) => s.anchorSyncToMeasure);
+  const anchorSyncToUnrolledIndex = useCifraStore((s) => s.anchorSyncToUnrolledIndex);
+  const acceptGhostSectionPaste = useCifraStore((s) => s.acceptGhostSectionPaste);
+  const dismissGhostSectionPaste = useCifraStore((s) => s.dismissGhostSectionPaste);
+  const applySuggestion = useCifraStore((s) => s.applySuggestion);
+  const dismissSuggestion = useCifraStore((s) => s.dismissSuggestion);
+  const toggleLinearView = useCifraStore((s) => s.toggleLinearView);
+  const showToast = useCifraStore((s) => s.showToast);
+
+  const song = useMemo(
+    () => songs.find((s) => s.id === activeSongId) ?? songs[0],
+    [songs, activeSongId],
+  );
+
+  // Non-destructive Linear View unfolds repeats/voltas/segno/coda visually while keeping song.measures untouched!
+  const { viewSong, linearSteps } = useMemo(() => {
+    if (!linearView) return { viewSong: song, linearSteps: null };
+    const { linearSong, steps } = buildLinearViewSong(song);
+    return { viewSong: linearSong, linearSteps: steps };
+  }, [song, linearView]);
+
+  const displayedSong = useMemo(
+    () =>
+      transposeSemitones !== 0
+        ? transposeSongForView(viewSong, transposeSemitones, preferFlat)
+        : viewSong,
+    [viewSong, transposeSemitones, preferFlat],
+  );
+
+  // Single RenderScene consumed 1:1 by both this SVG viewer and pdfExporter.ts!
+  const scene = useMemo(() => layoutSongScene(displayedSong), [displayedSong]);
+
+  // Click + Drag selection anchor (tracks start coordinates so dragging >=6px inside 1 measure selects that whole measure!)
+  const dragSelectRef = useRef<{
+    measureIndex: number;
+    startX: number;
+    startY: number;
+    activated: boolean;
+  } | null>(null);
+  // Click + Drag barline resize state
+  const barlineDragRef = useRef<BarlineDragState | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [stageViewport, setStageViewport] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  // Measure available stage container size in Visualization Mode so the sheet ALWAYS fits 100% on screen
+  useEffect(() => {
+    if (!readOnly) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageViewport({ w: rect.width, h: rect.height });
+      }
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [readOnly]);
+
+  // Ctrl+Scroll / Cmd+Scroll (and trackpad pinch) page zoom (disabled in Visualization Mode!)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const target = el.parentElement ?? el;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      if (readOnly) return;
+      const rawStep = -e.deltaY * 0.002;
+      const step = Math.max(-0.15, Math.min(0.15, rawStep));
+      if (step !== 0) {
+        adjustSheetZoom(step);
+      }
+    };
+    target.addEventListener('wheel', onWheel, { passive: false });
+    return () => target.removeEventListener('wheel', onWheel);
+  }, [adjustSheetZoom, readOnly]);
+  const [hoveredBarlineIdx, setHoveredBarlineIdx] = useState<number | null>(null);
+  const [hoveredSuggestionId, setHoveredSuggestionId] = useState<string | null>(null);
+  const inlineInputRef = useRef<HTMLInputElement | null>(null);
+  const secChordInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Auto-focus inline on-sheet text input whenever opened or repositioned (↑/↓)
+  useEffect(() => {
+    if (inlineTextEdit) {
+      setTimeout(() => {
+        inlineInputRef.current?.focus();
+      }, 10);
+    }
+  }, [inlineTextEdit?.measureIndex, inlineTextEdit?.annotationId, inlineTextEdit?.position]);
+
+  // Auto-focus inline secondary chord input whenever opened or advanced with Tab
+  useEffect(() => {
+    if (secondaryChordEdit) {
+      setTimeout(() => {
+        secChordInputRef.current?.focus();
+        secChordInputRef.current?.select();
+      }, 10);
+    }
+  }, [secondaryChordEdit?.measureIndex, secondaryChordEdit?.slotIndex]);
+
+  // Global window pointer listeners for smooth Click+Drag selection AND Barline resizing!
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const drag = dragSelectRef.current;
+      if (drag && !drag.activated) {
+        const dist = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
+        if (dist >= 6) {
+          drag.activated = true;
+          setSelectionRange({
+            startMeasure: drag.measureIndex,
+            endMeasure: drag.measureIndex,
+          });
+        }
+      }
+
+      const resize = barlineDragRef.current;
+      if (resize) {
+        const deltaPx = e.clientX - resize.startClientX;
+        const deltaPt = deltaPx * (PAGE_WIDTH / Math.max(100, resize.svgWidthPx));
+        const deltaScale = deltaPt / Math.max(24, resize.nominalBarWidth);
+
+        const pushUndo = !resize.pushedUndo;
+        resize.pushedUndo = true;
+
+        // Always resize ONLY the measure ending at this barline; all following measures
+        // shift together keeping their exact widths!
+        const nextScale = Math.max(0.4, Math.min(4.5, resize.startWidthScale + deltaScale));
+        setMeasureWidthScales(
+          [{ measureIndex: resize.measureIndex, widthScale: nextScale }],
+          pushUndo,
+        );
+      }
+    };
+
+    const onPointerUp = () => {
+      dragSelectRef.current = null;
+      barlineDragRef.current = null;
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [setMeasureWidthScales, setSelectionRange]);
+
+  const handleSlotPointerDown = (
+    e: React.PointerEvent,
+    measureIndex: number,
+    slotIndex: number,
+    beat: number,
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+
+    // Commit any active inline text or secondary chord edit first
+    if (inlineTextEdit) {
+      commitInlineTextEdit();
+    }
+    if (secondaryChordEdit) {
+      commitSecondaryChordEdit(false);
+    }
+    if (selectedNavJumpMeasure !== null) {
+      setSelectedNavJumpMeasure(null);
+    }
+
+    if (pickingAnchor) {
+      if (linearView) {
+        anchorSyncToUnrolledIndex(measureIndex, Math.floor(beat));
+      } else {
+        anchorSyncToMeasure(measureIndex, Math.floor(beat));
+      }
+      return;
+    }
+
+    // In Linear View, map clicked real bar back to its source measure in song.measures
+    const sourceMeasureIndex =
+      linearView && linearSteps ? (linearSteps[measureIndex]?.measureIndex ?? measureIndex) : measureIndex;
+
+    // Begin click+drag measure selection (Normal View only)
+    if (!linearView) {
+      dragSelectRef.current = {
+        measureIndex,
+        startX: e.clientX,
+        startY: e.clientY,
+        activated: false,
+      };
+    }
+    if (rhythmEdit) {
+      retargetRhythmEdit(sourceMeasureIndex);
+    } else {
+      setCursor({ measureIndex: sourceMeasureIndex, slotIndex }, !linearView && e.shiftKey);
+    }
+
+    if (syncMode === 'active' && audioController && song.audio?.syncMap) {
+      const targetMs = linearView
+        ? getAudioTimeForUnrolledPosition(
+            song.measures,
+            song.meta.timeSignature,
+            song.audio.syncMap,
+            measureIndex,
+            beat,
+          )
+        : getAudioTimeForPosition(
+            song.measures,
+            song.meta.timeSignature,
+            song.audio.syncMap,
+            measureIndex,
+            beat,
+          );
+      if (targetMs !== null) {
+        // Add +12ms interior nudge so audio hardware frame rounding never lands 0.2ms before the beat boundary
+        audioController.seekToMs(targetMs + 12);
+      }
+    }
+  };
+
+  const handleMeasurePointerEnter = (measureIndex: number) => {
+    const drag = dragSelectRef.current;
+    if (!drag) return;
+    drag.activated = true;
+    setSelectionRange({
+      startMeasure: Math.min(drag.measureIndex, measureIndex),
+      endMeasure: Math.max(drag.measureIndex, measureIndex),
+    });
+  };
+
+  const handleBarlinePointerDown = (e: React.PointerEvent, mbox: MeasureHitBox) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    const svgEl = (e.currentTarget as SVGElement).ownerSVGElement;
+    const svgWidthPx = svgEl ? svgEl.getBoundingClientRect().width : 780;
+    const m = song.measures[mbox.measureIndex];
+
+    barlineDragRef.current = {
+      measureIndex: mbox.measureIndex,
+      startClientX: e.clientX,
+      startWidthScale: m?.widthScale ?? 1.0,
+      nominalBarWidth: mbox.nominalBarWidth,
+      svgWidthPx,
+      pushedUndo: false,
+    };
+  };
+
+  const handleBarlineDoubleClick = (e: React.MouseEvent, mbox: MeasureHitBox) => {
+    e.stopPropagation();
+    setMeasureWidthScales([{ measureIndex: mbox.measureIndex, widthScale: 1.0 }], true);
+    showToast(`Largura do compasso ${mbox.measureIndex + 1} restaurada`);
+  };
+
+  const renderPage = (page: RenderPage) => {
+    // Compute floating smart pattern suggestions & yellow span lines for this page (Normal editor mode only)
+    const pageSuggestions =
+      !readOnly && !linearView && !pickingAnchor && !ghostSectionPaste
+        ? layoutPageSuggestions(page, liveSuggestions)
+        : [];
+
+    // Locate MeasureHitBox for active inline text edit if it belongs on this page
+    const activeInlineBox =
+      inlineTextEdit !== null
+        ? page.measureBoxes.find((mb) => mb.measureIndex === inlineTextEdit.measureIndex) ?? null
+        : null;
+
+    let inlineLeftPct = 0;
+    let inlineTopPct = 0;
+    if (activeInlineBox && inlineTextEdit) {
+      const m = song.measures[inlineTextEdit.measureIndex];
+      const slotCount = Math.max(1, activeInlineBox.slots.length);
+      const slotTarget =
+        activeInlineBox.slots[
+          Math.min(slotCount - 1, Math.max(0, Math.floor(inlineTextEdit.beat - 1)))
+        ] ?? activeInlineBox.slots[0];
+      const rawAnnX = slotTarget ? slotTarget.x : activeInlineBox.x + 4;
+      let clearX = activeInlineBox.x;
+      if (m?.volta !== undefined) {
+        clearX = Math.max(clearX, activeInlineBox.x + 18.5);
+      }
+      if (m?.section) {
+        const badgeW = m.section.length > 1 ? 18 : 14.5;
+        clearX = Math.max(clearX, activeInlineBox.x - 1 + badgeW + 4);
+      }
+      if (m?.navMarkers?.includes('segno') || m?.navMarkers?.includes('coda')) {
+        const leftMarkerX = m.section ? activeInlineBox.x + 24 : activeInlineBox.x + 7;
+        clearX = Math.max(clearX, leftMarkerX + 11);
+      }
+      const annX =
+        inlineTextEdit.position === 'below' ? rawAnnX : Math.max(rawAnnX, clearX);
+      const annY =
+        inlineTextEdit.position === 'below'
+          ? activeInlineBox.y + activeInlineBox.height + 2
+          : activeInlineBox.y - 14;
+      inlineLeftPct = Math.min(78, (annX / page.width) * 100);
+      inlineTopPct = (annY / page.height) * 100;
+    }
+
+    // Locate MeasureHitBox for active inline secondary chord edit (Ctrl+K)
+    const activeSecBox =
+      secondaryChordEdit !== null
+        ? page.measureBoxes.find((mb) => mb.measureIndex === secondaryChordEdit.measureIndex) ?? null
+        : null;
+    let secLeftPct = 0;
+    let secTopPct = 0;
+    if (activeSecBox && secondaryChordEdit) {
+      const m = song.measures[secondaryChordEdit.measureIndex];
+      const slotTarget =
+        activeSecBox.slots[
+          Math.min(activeSecBox.slots.length - 1, Math.max(0, secondaryChordEdit.slotIndex))
+        ] ?? activeSecBox.slots[0];
+      const rawSecX = slotTarget ? slotTarget.x : activeSecBox.x + 4;
+      let clearX = activeSecBox.x;
+      if (m?.volta !== undefined) clearX = Math.max(clearX, activeSecBox.x + 18.5);
+      if (m?.section) clearX = Math.max(clearX, activeSecBox.x - 1 + (m.section.length > 1 ? 18 : 14.5) + 4);
+      const secX = Math.max(rawSecX, clearX);
+      secLeftPct = (secX / page.width) * 100;
+      secTopPct = ((activeSecBox.y - 2) / page.height) * 100;
+    }
+
+    // In Visualization Mode (readOnly), trim unused bottom whitespace below the lowest musical content
+    // so short charts fill the screen instead of wasting space on empty paper!
+    const computeEffectiveHeight = (p: RenderPage): number => {
+      if (!readOnly || p.measureBoxes.length === 0) return p.height;
+      let maxBottomY = 0;
+      for (const mb of p.measureBoxes) {
+        maxBottomY = Math.max(maxBottomY, mb.y + mb.height);
+        for (const ab of mb.annotations) {
+          maxBottomY = Math.max(maxBottomY, ab.y + ab.height);
+        }
+        for (const rb of mb.rhythmBoxes ?? []) {
+          maxBottomY = Math.max(maxBottomY, rb.y + rb.height);
+        }
+        if (mb.navJumpBox) {
+          maxBottomY = Math.max(maxBottomY, mb.navJumpBox.y + mb.navJumpBox.height);
+        }
+      }
+      if (maxBottomY <= 0) return p.height;
+      return Math.min(p.height, Math.max(220, Math.ceil(maxBottomY + 24)));
+    };
+
+    const effectivePageHeight = computeEffectiveHeight(page);
+    const basePageWidthPx = 840;
+    const scaledPageWidthPx = Math.round(basePageWidthPx * sheetZoom);
+
+    let pageStyle: React.CSSProperties;
+    if (readOnly) {
+      const pageCount = Math.max(1, scene.pages.length);
+      const gapTotal = (pageCount - 1) * 12;
+      const availW = Math.max(0, stageViewport.w - 16 - gapTotal) / pageCount;
+      const availH = Math.max(0, stageViewport.h - 16);
+      if (availW > 40 && availH > 40) {
+        const scale = Math.min(availW / page.width, availH / effectivePageHeight);
+        pageStyle = {
+          width: `${Math.floor(page.width * scale)}px`,
+          height: `${Math.floor(effectivePageHeight * scale)}px`,
+        };
+      } else {
+        pageStyle = {
+          aspectRatio: `${page.width} / ${effectivePageHeight}`,
+          maxWidth: '100%',
+          maxHeight: '100%',
+          height: '100%',
+          width: 'auto',
+        };
+      }
+    } else {
+      pageStyle = {
+        width:
+          sheetZoom > 1 ? `${scaledPageWidthPx}px` : `min(100%, ${scaledPageWidthPx}px)`,
+        aspectRatio: `${page.width} / ${page.height}`,
+      };
+    }
+
+    return (
+      <div
+        key={page.pageIndex}
+        data-testid="sheet-page"
+        className="relative mx-auto shrink-0 rounded-[4px] bg-white shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden"
+        style={pageStyle}
+      >
+        <svg
+          viewBox={`0 0 ${page.width} ${effectivePageHeight}`}
+          className="h-full w-full block select-none"
+          xmlns="http://www.w3.org/2000/svg"
+        >
+          {/* 1. Pure Vector Sheet Layer (100% identical to PDF Export!) */}
+          <g>{page.primitives.map((prim, idx) => renderSvgPrimitive(prim, idx))}</g>
+
+          {/* 2. Interactive Editor Overlay Layer (Hidden completely in Read-Only Visualization Mode!) */}
+          {!readOnly && (
+          <g>
+            {page.measureBoxes.map((mbox) => {
+              const sourceMeasureIdx =
+                linearView && linearSteps
+                  ? (linearSteps[mbox.measureIndex]?.measureIndex ?? mbox.measureIndex)
+                  : mbox.measureIndex;
+              const isSelected =
+                !linearView &&
+                selection !== null &&
+                mbox.measureIndex >= selection.startMeasure &&
+                mbox.measureIndex <= selection.endMeasure;
+              const isCurrentMeasure = linearView
+                ? syncMode === 'active' && activeSyncPosition !== null
+                  ? activeSyncPosition.unrolledIndex === mbox.measureIndex
+                  : cursor.measureIndex === sourceMeasureIdx
+                : cursor.measureIndex === mbox.measureIndex;
+              const isGhostTarget =
+                !linearView &&
+                ghostSectionPaste !== null &&
+                mbox.measureIndex >= ghostSectionPaste.targetMeasureIndex &&
+                mbox.measureIndex <
+                  ghostSectionPaste.targetMeasureIndex + ghostSectionPaste.sourceMeasures.length;
+              const isHoveredBarline = !linearView && hoveredBarlineIdx === mbox.measureIndex;
+
+              return (
+                <g
+                  key={mbox.measureIndex}
+                  onPointerEnter={() => handleMeasurePointerEnter(mbox.measureIndex)}
+                >
+                  {/* Range selection highlight (Shift+Arrows OR Click+Drag!) */}
+                  {isSelected && (
+                    <rect
+                      x={mbox.x + 1}
+                      y={mbox.y - 2}
+                      width={mbox.width - 2}
+                      height={mbox.height + 4}
+                      rx={3}
+                      fill="rgba(59, 130, 246, 0.16)"
+                      stroke="rgba(59, 130, 246, 0.6)"
+                      strokeWidth={0.95}
+                      pointerEvents="none"
+                    />
+                  )}
+
+                  {/* Anchor picking hover highlight */}
+                  {pickingAnchor && (
+                    <rect
+                      x={mbox.x + 1}
+                      y={mbox.y - 2}
+                      width={mbox.width - 2}
+                      height={mbox.height + 4}
+                      rx={3}
+                      fill="rgba(16, 185, 129, 0.10)"
+                      stroke="rgba(16, 185, 129, 0.65)"
+                      strokeWidth={1}
+                      strokeDasharray="3 2"
+                      className="cursor-pointer hover:fill-emerald-400/25"
+                      onPointerDown={(e) => handleSlotPointerDown(e, mbox.measureIndex, 0, 1)}
+                    />
+                  )}
+
+                  {/* Ghost Section Paste Preview overlay */}
+                  {isGhostTarget && ghostSectionPaste && (
+                    <g pointerEvents="none">
+                      <rect
+                        x={mbox.x + 1}
+                        y={mbox.y - 1}
+                        width={mbox.width - 2}
+                        height={mbox.height + 2}
+                        rx={3}
+                        fill="rgba(245, 158, 11, 0.14)"
+                        stroke="rgba(217, 119, 6, 0.6)"
+                        strokeWidth={1}
+                        strokeDasharray="3 2"
+                      />
+                      <text
+                        x={mbox.x + 7}
+                        y={mbox.y + mbox.height * 0.72}
+                        fontFamily="CifraChord, sans-serif"
+                        fontWeight={500}
+                        fontSize={16}
+                        fill="rgba(180, 83, 9, 0.55)"
+                      >
+                        {ghostSectionPaste.sourceMeasures[
+                          mbox.measureIndex - ghostSectionPaste.targetMeasureIndex
+                        ]?.repeatSymbol === 'one-bar'
+                          ? '%'
+                          : ghostSectionPaste.sourceMeasures[
+                              mbox.measureIndex - ghostSectionPaste.targetMeasureIndex
+                            ]?.slots
+                              .map((s) => s.rawText)
+                              .filter(Boolean)
+                              .join(' ')}
+                      </text>
+                    </g>
+                  )}
+
+                  {/* Beat slots interactive targets + cursor + live Audio Sync highlight */}
+                  {mbox.slots.map((sbox) => {
+                    const isActiveCursor =
+                      isCurrentMeasure && cursor.slotIndex === sbox.slotIndex;
+                    const isSyncPlayhead =
+                      syncMode === 'active' &&
+                      activeSyncPosition !== null &&
+                      (linearView
+                        ? activeSyncPosition.unrolledIndex === sbox.measureIndex
+                        : activeSyncPosition.measureIndex === sbox.measureIndex) &&
+                      activeSyncPosition.slotIndex === sbox.slotIndex;
+
+                    return (
+                      <g
+                        key={sbox.slotIndex}
+                        className="cursor-text"
+                        onPointerDown={(e) =>
+                          handleSlotPointerDown(e, sbox.measureIndex, sbox.slotIndex, sbox.beat)
+                        }
+                      >
+                        <rect
+                          x={sbox.x}
+                          y={sbox.y - 2}
+                          width={sbox.width}
+                          height={sbox.height + 4}
+                          fill="transparent"
+                        />
+
+                        {isCurrentMeasure && sbox.slotIndex > 0 && (
+                          <line
+                            x1={sbox.x}
+                            y1={sbox.y + 3}
+                            x2={sbox.x}
+                            y2={sbox.y + sbox.height - 3}
+                            stroke="rgba(245, 158, 11, 0.35)"
+                            strokeWidth={0.75}
+                            strokeDasharray="2 2"
+                          />
+                        )}
+
+                        {isSyncPlayhead && (
+                          <rect
+                            x={sbox.x - 1}
+                            y={sbox.y - 2}
+                            width={sbox.width + 2}
+                            height={sbox.height + 4}
+                            rx={3}
+                            fill="rgba(16, 185, 129, 0.24)"
+                            stroke="#059669"
+                            strokeWidth={1.6}
+                          />
+                        )}
+
+                        {isActiveCursor && !pickingAnchor && (
+                          <>
+                            <rect
+                              x={sbox.x - 1}
+                              y={sbox.y - 2}
+                              width={sbox.width + 2}
+                              height={sbox.height + 4}
+                              rx={3}
+                              fill={
+                                isSyncPlayhead
+                                  ? 'rgba(16, 185, 129, 0.28)'
+                                  : 'rgba(245, 158, 11, 0.16)'
+                              }
+                              stroke={isSyncPlayhead ? '#059669' : '#d97706'}
+                              strokeWidth={1.3}
+                            />
+                            <rect
+                              x={sbox.x + 1}
+                              y={sbox.y + sbox.height + 1.5}
+                              width={Math.max(6, sbox.width - 2)}
+                              height={2.2}
+                              rx={1}
+                              fill={isSyncPlayhead ? '#059669' : '#d97706'}
+                              className="cifra-caret"
+                            />
+                          </>
+                        )}
+                      </g>
+                    );
+                  })}
+
+                  {/* Clickable existing text annotations (click to edit inline on staff!) */}
+                  {mbox.annotations.map((abox) => {
+                    const isEditingThis =
+                      inlineTextEdit?.annotationId === abox.annotationId &&
+                      inlineTextEdit.measureIndex === abox.measureIndex;
+                    if (isEditingThis) {
+                      return (
+                        <rect
+                          key={abox.annotationId}
+                          x={abox.x}
+                          y={abox.y}
+                          width={abox.width + 8}
+                          height={abox.height}
+                          fill="#ffffff"
+                        />
+                      );
+                    }
+                    return (
+                      <rect
+                        key={abox.annotationId}
+                        data-testid={`ann-hit-${abox.measureIndex}`}
+                        x={abox.x}
+                        y={abox.y}
+                        width={abox.width}
+                        height={abox.height}
+                        rx={2}
+                        fill="transparent"
+                        className="cursor-text hover:fill-amber-400/20"
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          startInlineTextEdit(abox.measureIndex, abox.annotationId);
+                        }}
+                      />
+                    );
+                  })}
+
+                  {/* Clickable tablature rhythmic annotations (click to select/edit · ↑/↓ move above/below · Backspace/Del) */}
+                  {!linearView &&
+                    (mbox.rhythmBoxes ?? []).map((rbox) => {
+                      const isSelectedRhythm =
+                        rhythmEdit?.rhythmId === rbox.rhythmId &&
+                        rhythmEdit.measureIndex === rbox.measureIndex;
+                      return (
+                        <g
+                          key={rbox.rhythmId}
+                          data-testid={`rhythm-hit-${rbox.measureIndex}`}
+                          className="cursor-pointer"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            startRhythmEdit(rbox.measureIndex, rbox.rhythmId);
+                          }}
+                        >
+                          <title>
+                            Escrita rítmica · Clique para editar · ↑/↓ mover acima/abaixo · Backspace/Del apagar
+                          </title>
+                          <rect
+                            x={rbox.x}
+                            y={rbox.y}
+                            width={rbox.width}
+                            height={rbox.height}
+                            rx={2.5}
+                            fill={isSelectedRhythm ? 'rgba(245, 158, 11, 0.20)' : 'transparent'}
+                            stroke={isSelectedRhythm ? '#d97706' : 'transparent'}
+                            strokeWidth={1.1}
+                            className="hover:fill-amber-400/20"
+                          />
+                        </g>
+                      );
+                    })}
+
+                  {/* Clickable D.S. / D.C. jump label (click then ↑/↓ to move above or below staff!) */}
+                  {!linearView && mbox.navJumpBox && (() => {
+                    const njb = mbox.navJumpBox;
+                    const isSelectedJump = selectedNavJumpMeasure === njb.measureIndex;
+                    return (
+                      <g
+                        data-testid={`nav-jump-hit-${njb.measureIndex}`}
+                        className="cursor-pointer"
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          setSelectedNavJumpMeasure(isSelectedJump ? null : njb.measureIndex);
+                        }}
+                      >
+                        <title>
+                          Clique e use ↑ ou ↓ para mover "{njb.label}" acima ou abaixo da pauta
+                        </title>
+                        <rect
+                          x={njb.x}
+                          y={njb.y}
+                          width={njb.width}
+                          height={njb.height}
+                          rx={2.5}
+                          fill={isSelectedJump ? 'rgba(245, 158, 11, 0.22)' : 'transparent'}
+                          stroke={isSelectedJump ? '#d97706' : 'transparent'}
+                          strokeWidth={1.1}
+                          className="hover:fill-amber-400/20"
+                        />
+                      </g>
+                    );
+                  })()}
+
+                  {/* Interactive Click+Drag Barline Resize Handle (Normal View) */}
+                  {!linearView && (
+                  <g
+                    className="cursor-col-resize"
+                    onPointerEnter={() => setHoveredBarlineIdx(mbox.measureIndex)}
+                    onPointerLeave={() =>
+                      setHoveredBarlineIdx((prev) => (prev === mbox.measureIndex ? null : prev))
+                    }
+                    onPointerDown={(e) => handleBarlinePointerDown(e, mbox)}
+                    onDoubleClick={(e) => handleBarlineDoubleClick(e, mbox)}
+                  >
+                    <title>
+                      Arraste para alterar a largura deste compasso (os seguintes se movem junto · Duplo-clique: restaurar)
+                    </title>
+                    <rect
+                      x={mbox.x + mbox.width - 4.5}
+                      y={mbox.y - 3}
+                      width={9}
+                      height={mbox.height + 6}
+                      fill="transparent"
+                    />
+                    {isHoveredBarline && (
+                      <line
+                        x1={mbox.x + mbox.width}
+                        y1={mbox.y - 4}
+                        x2={mbox.x + mbox.width}
+                        y2={mbox.y + mbox.height + 4}
+                        stroke="#f59e0b"
+                        strokeWidth={2.4}
+                        pointerEvents="none"
+                      />
+                    )}
+                  </g>
+                  )}
+                </g>
+              );
+            })}
+
+            {/* Smart Pattern Suggestion Yellow Span Lines (begin -> end) */}
+            {pageSuggestions.map((item) => {
+              const isHovered = hoveredSuggestionId === item.suggestion.id;
+              const strokeColor = isHovered ? '#d97706' : '#eab308';
+              const strokeW = isHovered ? 2.6 : 1.9;
+              return (
+                <g
+                  key={item.suggestion.id}
+                  data-suggestion-span={item.suggestion.id}
+                  pointerEvents="none"
+                >
+                  {/* Soft warm yellow wash over all covered measures when hovering the bubble */}
+                  {isHovered &&
+                    item.coveredBoxes.map((cb) => (
+                      <rect
+                        key={cb.measureIndex}
+                        x={cb.x + 1}
+                        y={cb.y - 1}
+                        width={Math.max(1, cb.width - 2)}
+                        height={cb.height + 2}
+                        rx={2.5}
+                        fill="rgba(250, 204, 21, 0.16)"
+                      />
+                    ))}
+
+                  {/* Yellow horizontal span line per visual row + start/end boundary ticks */}
+                  {item.segments.map((seg) => (
+                    <g key={seg.systemIndex}>
+                      <line
+                        x1={seg.x1}
+                        y1={seg.lineY}
+                        x2={seg.x2}
+                        y2={seg.lineY}
+                        stroke={strokeColor}
+                        strokeWidth={strokeW}
+                        strokeLinecap="round"
+                      />
+                      {seg.hasTrueStart && (
+                        <>
+                          <line
+                            x1={seg.x1}
+                            y1={seg.lineY}
+                            x2={seg.x1}
+                            y2={seg.lineY + 5}
+                            stroke={strokeColor}
+                            strokeWidth={strokeW}
+                            strokeLinecap="round"
+                          />
+                          <circle cx={seg.x1} cy={seg.lineY} r={isHovered ? 2.2 : 1.7} fill={strokeColor} />
+                        </>
+                      )}
+                      {seg.hasTrueEnd && (
+                        <>
+                          <line
+                            x1={seg.x2}
+                            y1={seg.lineY}
+                            x2={seg.x2}
+                            y2={seg.lineY + 5}
+                            stroke={strokeColor}
+                            strokeWidth={strokeW}
+                            strokeLinecap="round"
+                          />
+                          <circle cx={seg.x2} cy={seg.lineY} r={isHovered ? 2.2 : 1.7} fill={strokeColor} />
+                        </>
+                      )}
+                    </g>
+                  ))}
+
+                  {/* Delicate vertical connector stem from yellow line up to the floating bubble */}
+                  {item.bubble && (
+                    <line
+                      x1={item.bubble.stemX}
+                      y1={item.bubble.stemBottomY}
+                      x2={item.bubble.stemX}
+                      y2={item.bubble.anchorY}
+                      stroke={strokeColor}
+                      strokeWidth={isHovered ? 1.8 : 1.3}
+                      strokeLinecap="round"
+                    />
+                  )}
+                </g>
+              );
+            })}
+          </g>
+          )}
+        </svg>
+
+        {/* Floating Mini-Bubbles for Smart Pattern Suggestions directly above their measures */}
+        {!readOnly &&
+          pageSuggestions.map((item) => {
+            if (!item.bubble) return null;
+            const s = item.suggestion;
+            const isHovered = hoveredSuggestionId === s.id;
+            const leftPct = (item.bubble.anchorX / page.width) * 100;
+            const topPct = (item.bubble.anchorY / page.height) * 100;
+
+            return (
+              <div
+                key={s.id}
+                data-testid={`suggestion-bubble-${s.id}`}
+                className={`absolute flex items-center gap-0.5 whitespace-nowrap rounded-full border pl-1.5 pr-0.5 py-[2px] text-[10px] font-semibold leading-none transition-all ${
+                  isHovered
+                    ? 'z-30 border-amber-500 bg-amber-200 text-amber-950 shadow-md scale-[1.03]'
+                    : 'z-20 border-amber-400/90 bg-amber-50/95 text-amber-950 shadow-sm hover:border-amber-500 hover:bg-amber-100'
+                }`}
+                style={{
+                  left: `${leftPct}%`,
+                  top: `${topPct}%`,
+                  transform: 'translate(-50%, -100%)',
+                }}
+                onMouseEnter={() => setHoveredSuggestionId(s.id)}
+                onMouseLeave={() =>
+                  setHoveredSuggestionId((prev) => (prev === s.id ? null : prev))
+                }
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  title={`${s.title}: ${s.description} — Clique para aprovar`}
+                  aria-label={`Aprovar sugestão: ${s.title}`}
+                  onClick={() => {
+                    setHoveredSuggestionId(null);
+                    applySuggestion(s);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full pr-0.5 text-amber-950 cursor-pointer"
+                >
+                  <Sparkles className="h-2.5 w-2.5 shrink-0 text-amber-600" />
+                  <span>{item.bubble.label}</span>
+                  {s.barsSaved > 0 && (
+                    <span className="rounded bg-amber-400/35 px-1 py-[1px] text-[8.5px] font-bold text-amber-900">
+                      -{s.barsSaved}c
+                    </span>
+                  )}
+                  <span className="ml-0.5 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-amber-500 text-white hover:bg-emerald-600 transition-colors">
+                    <Check className="h-2.5 w-2.5 stroke-[2.8]" />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  title="Ignorar esta sugestão"
+                  aria-label={`Ignorar sugestão: ${s.title}`}
+                  onClick={() => {
+                    setHoveredSuggestionId(null);
+                    dismissSuggestion(s.id);
+                  }}
+                  className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full text-amber-700/80 hover:bg-amber-950/10 hover:text-amber-950 transition-colors cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
+            );
+          })}
+
+        {/* Direct On-Sheet Inline Secondary Chord Editor (Ctrl+K · Tab next beat · Enter commit) */}
+        {!readOnly && activeSecBox && secondaryChordEdit && (
+          <div
+            className="absolute z-30 flex items-center gap-1"
+            style={{
+              left: `${secLeftPct}%`,
+              top: `${secTopPct}%`,
+              transform: 'translateY(-100%)',
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <input
+              ref={secChordInputRef}
+              type="text"
+              value={secondaryChordEdit.text}
+              onChange={(e) => updateSecondaryChordEdit(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Tab') {
+                  e.preventDefault();
+                  commitSecondaryChordEdit(true);
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitSecondaryChordEdit(false);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelSecondaryChordEdit();
+                }
+              }}
+              onBlur={() => commitSecondaryChordEdit(false)}
+              placeholder="Acorde sec."
+              aria-label="Acorde secundário"
+              className="min-w-[64px] rounded bg-amber-50/95 px-1.5 py-0.5 text-[12px] font-bold text-neutral-900 placeholder-neutral-400 outline-none ring-1 ring-amber-500 shadow-sm"
+              style={{ width: `${Math.max(68, secondaryChordEdit.text.length * 8 + 20)}px` }}
+            />
+            <span className="pointer-events-none whitespace-nowrap rounded bg-neutral-900/85 px-1.5 py-0.5 text-[9px] font-medium text-amber-200 shadow">
+              Tab próx · ↵
+            </span>
+          </div>
+        )}
+
+        {/* Direct On-Sheet Inline Text Editor (NO Popup! ↑ moves above, ↓ moves below!) */}
+        {!readOnly && activeInlineBox && inlineTextEdit && (
+          <div
+            className="absolute z-30 flex items-center gap-1"
+            style={{
+              left: `${inlineLeftPct}%`,
+              top: `${inlineTopPct}%`,
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <input
+              ref={inlineInputRef}
+              type="text"
+              value={inlineTextEdit.text}
+              onChange={(e) => updateInlineTextEdit({ text: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  updateInlineTextEdit({ position: 'above' });
+                } else if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  updateInlineTextEdit({ position: 'below' });
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitInlineTextEdit();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelInlineTextEdit();
+                }
+              }}
+              onBlur={() => commitInlineTextEdit()}
+              placeholder="Texto na pauta..."
+              className="min-w-[115px] rounded bg-amber-50/95 px-1.5 py-0.5 text-[13.5px] font-medium text-neutral-900 placeholder-neutral-400 outline-none ring-1 ring-amber-500 shadow-sm"
+              style={{ width: `${Math.max(120, inlineTextEdit.text.length * 8.2 + 26)}px` }}
+            />
+            <span className="pointer-events-none whitespace-nowrap rounded bg-neutral-900/85 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-200 shadow">
+              {inlineTextEdit.position === 'above' ? '↑ acima' : '↓ abaixo'} · ↑↓ mover · ↵
+            </span>
+          </div>
+        )}
+
+        {/* Ghost Section Paste Action Banner */}
+        {!readOnly && page.pageIndex === 0 && ghostSectionPaste && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-full bg-amber-950/95 border border-amber-500/60 px-3.5 py-1.5 text-xs text-amber-100 shadow-lg backdrop-blur">
+            <span>
+              Colar seção <strong>[{ghostSectionPaste.sectionLabel}]</strong> (
+              {ghostSectionPaste.sourceMeasures.length} compassos)?
+            </span>
+            <button
+              type="button"
+              onClick={acceptGhostSectionPaste}
+              className="rounded-full bg-amber-500 px-2.5 py-0.5 font-semibold text-neutral-950 hover:bg-amber-400 transition"
+            >
+              Tab · Colar
+            </button>
+            <button
+              type="button"
+              onClick={dismissGhostSectionPaste}
+              className="rounded-full bg-white/10 px-2 py-0.5 text-amber-200 hover:bg-white/20 transition"
+            >
+              Esc
+            </button>
+          </div>
+        )}
+
+        {/* Selected D.S. / D.C. Vertical Placement Hint */}
+        {!readOnly && !linearView && selectedNavJumpMeasure !== null && (() => {
+          const hit = page.measureBoxes.find((mb) => mb.measureIndex === selectedNavJumpMeasure)?.navJumpBox;
+          if (!hit) return null;
+          const leftPct = Math.min(82, ((hit.x + hit.width / 2) / page.width) * 100);
+          const topPct = ((hit.position === 'below' ? hit.y + hit.height + 3 : hit.y - 3) / page.height) * 100;
+          return (
+            <div
+              className="pointer-events-none absolute z-30 whitespace-nowrap rounded bg-neutral-900/90 px-2 py-0.5 text-[9.5px] font-medium text-amber-200 shadow"
+              style={{
+                left: `${leftPct}%`,
+                top: `${topPct}%`,
+                transform: hit.position === 'below' ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+              }}
+            >
+              {hit.position === 'below' ? '↓ abaixo' : '↑ acima'} · ↑↓ mover · Esc
+            </div>
+          );
+        })()}
+
+        {/* Non-Destructive Linear View Indicator Banner */}
+        {!readOnly && page.pageIndex === 0 && linearView && linearSteps && !pickingAnchor && (
+          <div
+            data-testid="linear-view-banner"
+            className="absolute top-2.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-full bg-amber-950/92 border border-amber-400/60 px-3 py-1 text-[11px] text-amber-100 shadow-md backdrop-blur"
+          >
+            <span>
+              <strong>Visão Linear</strong> · {linearSteps.length} compassos reais ({song.measures.length} escritos)
+            </span>
+            <button
+              type="button"
+              onClick={toggleLinearView}
+              className="rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-neutral-950 hover:bg-amber-300 transition"
+            >
+              Voltar p/ símbolos
+            </button>
+          </div>
+        )}
+
+        {/* Anchor Picking Banner */}
+        {!readOnly && page.pageIndex === 0 && pickingAnchor && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 rounded-full bg-emerald-950/95 border border-emerald-400/70 px-4 py-1.5 text-xs text-emerald-100 shadow-lg">
+            <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
+            <span>
+              <strong>Ancorar Sincronia:</strong> clique no compasso que corresponde ao 1º ponto gravado
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className={
+        readOnly
+          ? 'flex h-full w-full flex-row items-center justify-center gap-3 overflow-hidden p-2'
+          : 'flex flex-col gap-6 py-4 px-3 md:px-6 min-h-full w-fit min-w-full'
+      }
+    >
+      {scene.pages.map((p) => renderPage(p))}
+    </div>
+  );
+};

@@ -1,0 +1,459 @@
+import { useEffect } from 'react';
+import { useCifraStore } from '../../store/useCifraStore';
+import { parseChord } from '../../core/chord/chordEngine';
+import type { CifraAudioController } from '../../audio/audioController';
+
+const SECTION_CODE_MAP: Record<string, string> = {
+  KeyI: 'In',
+  KeyA: 'A',
+  KeyB: 'B',
+  KeyC: 'C',
+  KeyD: 'D',
+  KeyE: 'E',
+  KeyV: 'V',
+};
+
+const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+function isInputFocused(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+export function useKeyEngine(audioController: CifraAudioController | null): void {
+  useEffect(() => {
+    // Bridge for native macOS Edit menu (Cmd+C, Cmd+V, Cmd+A, Cmd+Z, Cmd+Shift+Z)
+    (window as unknown as Record<string, unknown>).__cifraAction = (action: string) => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) return; // Read-only visualization mode blocks all edits
+      if (action === 'copy') st.copySelection();
+      else if (action === 'paste') st.pasteAtCursor();
+      else if (action === 'pasteInsert') st.pasteInsertAfterSelection();
+      else if (action === 'selectAll') st.selectAllMeasures();
+      else if (action === 'undo') st.undo();
+      else if (action === 'redo') st.redo();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const store = useCifraStore.getState();
+      const mod = e.metaKey || e.ctrlKey;
+
+      // Read-Only Visualization / Stage Mode: block all edits, allow Esc + Prev/Next song!
+      if (store.focusMode) {
+        if (isInputFocused(e.target)) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          store.toggleFocusMode();
+        } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+          e.preventDefault();
+          store.stepActiveSongInSetlist(1);
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          e.preventDefault();
+          store.stepActiveSongInSetlist(-1);
+        }
+        return;
+      }
+
+      // Ctrl+K / Cmd+K: Add or edit iReal Pro Secondary / Alternate Chord directly above current beat!
+      if (mod && e.code === 'KeyK' && !store.commandPaletteOpen && !store.patternModalOpen) {
+        if (!isInputFocused(e.target) || store.secondaryChordEdit !== null) {
+          e.preventDefault();
+          if (store.secondaryChordEdit !== null) {
+            store.commitSecondaryChordEdit(false);
+          } else {
+            store.startSecondaryChordEdit();
+          }
+          return;
+        }
+      }
+
+      // If Command Palette or Pattern Modal is open, let them handle keys (Esc closes)
+      if (store.commandPaletteOpen || store.patternModalOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          store.setCommandPaletteOpen(false);
+          store.setPatternModalOpen(false);
+        }
+        return;
+      }
+
+      // Inline on-sheet text or secondary chord editing handles its own typing, Enter, Tab, and Esc!
+      if (store.inlineTextEdit !== null || store.secondaryChordEdit !== null) {
+        return;
+      }
+
+      // When a D.S. / D.C. label is clicked on the sheet, ArrowDown moves it below staff & ArrowUp moves it above!
+      if (store.selectedNavJumpMeasure !== null) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          store.setMeasureNavJumpPosition(store.selectedNavJumpMeasure, 'below');
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          store.setMeasureNavJumpPosition(store.selectedNavJumpMeasure, 'above');
+          return;
+        }
+        if (e.key === 'Escape' || e.key === 'Enter') {
+          e.preventDefault();
+          store.setSelectedNavJumpMeasure(null);
+          return;
+        }
+      }
+
+      // If focus is inside a text input / metadata field, Esc returns immediately to chord sheet!
+      if (isInputFocused(e.target)) {
+        if (e.key === 'Escape') {
+          (e.target as HTMLElement).blur();
+          store.setEditorMode('chord');
+        }
+        return;
+      }
+
+      // F9 toggles Sync Recording Mode ("Sincroniza")
+      if (e.key === 'F9') {
+        e.preventDefault();
+        if (store.syncMode === 'recording') {
+          store.setSyncMode('off');
+          audioController?.pause();
+          const taps = store.getActiveSong().audio?.syncMap?.timestampsMs.length ?? 0;
+          if (taps > 0) {
+            store.setPickingAnchor(true);
+            store.showToast(`${taps} batidas gravadas! Clique no compasso inicial para ancorar.`);
+          }
+        } else {
+          store.setSyncMode('recording');
+          audioController?.play();
+          store.showToast('Gravando sincronia: aperte "." a cada tempo! (Esc para parar)');
+        }
+        return;
+      }
+
+      // Spacebar: Global Play/Pause (Shift+Space: Rewind 2s and play!)
+      if (e.code === 'Space' && !mod && !e.altKey) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          audioController?.rewindMs(2000);
+          audioController?.play();
+        } else {
+          audioController?.togglePlayPause();
+        }
+        return;
+      }
+
+      // SYNC RECORDING MODE: dedicated ultra-responsive '.' tap listener
+      if (store.syncMode === 'recording') {
+        if (e.key === '.') {
+          e.preventDefault();
+          const nowMs = audioController ? audioController.getCurrentTimeMs() : store.audioRuntime.currentTimeMs;
+          store.recordSyncTapNow(nowMs);
+          return;
+        }
+        if (e.key === 'Backspace') {
+          e.preventDefault();
+          store.undoSyncTap();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          store.setSyncMode('off');
+          audioController?.pause();
+          const taps = store.getActiveSong().audio?.syncMap?.timestampsMs.length ?? 0;
+          if (taps > 0) {
+            store.setPickingAnchor(true);
+            store.showToast(`${taps} batidas gravadas! Clique no compasso âncora na folha.`);
+          }
+          return;
+        }
+        return;
+      }
+
+      // Escape cancels rhythm edit, anchor picking, ghost preview, or selection
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (store.rhythmEdit) {
+          store.closeRhythmEdit();
+        } else if (store.pickingAnchor) {
+          store.setPickingAnchor(false);
+        } else if (store.ghostSectionPaste) {
+          store.dismissGhostSectionPaste();
+        } else if (store.selection) {
+          store.clearSelection();
+        }
+        return;
+      }
+
+      // Alt/Option + Letter (I, A, B, C, D, E): Section Markers + Smart Section Paste!
+      // Uses e.code to prevent macOS Option dead-keys (å, ∫, ç, ∂, ´)
+      if (e.altKey && !mod && !e.shiftKey) {
+        const secLabel = SECTION_CODE_MAP[e.code];
+        if (secLabel) {
+          e.preventDefault();
+          store.triggerSectionMarker(secLabel);
+          return;
+        }
+      }
+
+      // When editing tablature rhythmic notation, ↑/↓ moves above/below, ←/→ switches measure while keeping menu open,
+      // Backspace pops last figure, Delete removes it
+      if (store.rhythmEdit && !mod && !e.altKey) {
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          store.setRhythmPosition('above');
+          return;
+        }
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          store.setRhythmPosition('below');
+          return;
+        }
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          store.retargetRhythmEdit(store.rhythmEdit.measureIndex - 1);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          store.retargetRhythmEdit(store.rhythmEdit.measureIndex + 1);
+          return;
+        }
+        if (e.key === 'Backspace') {
+          e.preventDefault();
+          store.backspaceRhythmEvent();
+          return;
+        }
+        if (e.key === 'Delete') {
+          e.preventDefault();
+          store.deleteRhythmAnnotation();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          store.closeRhythmEdit();
+          return;
+        }
+      }
+
+      // Standard OS & Editor shortcuts with Ctrl/Cmd
+      if (mod) {
+        if (e.code === 'KeyZ') {
+          e.preventDefault();
+          if (e.shiftKey) store.redo();
+          else store.undo();
+          return;
+        }
+        if (e.code === 'KeyY') {
+          e.preventDefault();
+          store.redo();
+          return;
+        }
+        if (e.code === 'KeyT') {
+          e.preventDefault();
+          store.startInlineTextEdit();
+          return;
+        }
+        if (e.code === 'KeyR') {
+          e.preventDefault();
+          if (store.rhythmEdit) store.closeRhythmEdit();
+          else store.startRhythmEdit();
+          return;
+        }
+        if (e.code === 'KeyC') {
+          e.preventDefault();
+          store.copySelection();
+          return;
+        }
+        if (e.code === 'KeyV') {
+          e.preventDefault();
+          if (e.shiftKey) store.pasteInsertAfterSelection();
+          else store.pasteAtCursor();
+          return;
+        }
+        if (e.code === 'KeyA') {
+          e.preventDefault();
+          store.selectAllMeasures();
+          return;
+        }
+        if (e.code === 'KeyD') {
+          e.preventDefault();
+          store.duplicateSelection();
+          return;
+        }
+        if (e.code === 'Backslash') {
+          e.preventDefault();
+          store.toggleSidebar();
+          return;
+        }
+        if (e.shiftKey && (e.key === '+' || e.key === '=')) {
+          e.preventDefault();
+          store.insertMeasureAt(store.cursor.measureIndex);
+          return;
+        }
+        if (e.shiftKey && (e.key === '-' || e.key === '_')) {
+          e.preventDefault();
+          store.deleteMeasureAt(store.cursor.measureIndex);
+          return;
+        }
+        if (e.key === '[') {
+          e.preventDefault();
+          const idx = PLAYBACK_RATES.indexOf(store.audioRuntime.playbackRate);
+          const nextRate = PLAYBACK_RATES[Math.max(0, (idx === -1 ? 3 : idx) - 1)];
+          audioController?.setPlaybackRate(nextRate);
+          store.updateAudioRuntime({ playbackRate: nextRate });
+          store.showToast(`Velocidade: ${nextRate}x`);
+          return;
+        }
+        if (e.key === ']') {
+          e.preventDefault();
+          const idx = PLAYBACK_RATES.indexOf(store.audioRuntime.playbackRate);
+          const nextRate = PLAYBACK_RATES[Math.min(PLAYBACK_RATES.length - 1, (idx === -1 ? 3 : idx) + 1)];
+          audioController?.setPlaybackRate(nextRate);
+          store.updateAudioRuntime({ playbackRate: nextRate });
+          store.showToast(`Velocidade: ${nextRate}x`);
+          return;
+        }
+        return;
+      }
+
+      // Navigation & Beat Flow
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        if (store.ghostSectionPaste && !e.shiftKey) {
+          store.acceptGhostSectionPaste();
+        } else {
+          store.advanceMeasure(e.shiftKey);
+        }
+        return;
+      }
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          store.subdivideCurrentSlot();
+        } else {
+          store.advanceBeat();
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        store.moveCursor('right', e.shiftKey);
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        store.moveCursor('left', e.shiftKey);
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        store.moveCursor('down', e.shiftKey);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        store.moveCursor('up', e.shiftKey);
+        return;
+      }
+
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        if (e.shiftKey) store.deleteSelectedMeasures();
+        else store.backspaceCurrentSlot();
+        return;
+      }
+      if (e.key === 'Delete') {
+        e.preventDefault();
+        if (e.shiftKey) store.deleteSelectedMeasures();
+        else store.clearCurrentSlot();
+        return;
+      }
+
+      // A-B Loop Shortcuts: [ set A, ] set B, \ clear loop
+      const song = store.getActiveSong();
+      const currentSlotText =
+        song.measures[store.cursor.measureIndex]?.slots[store.cursor.slotIndex]?.rawText ?? '';
+
+      if (e.key === '[' && currentSlotText === '') {
+        e.preventDefault();
+        const t = audioController ? audioController.getCurrentTimeMs() : store.audioRuntime.currentTimeMs;
+        store.updateAudioRuntime({ loopA: t });
+        audioController?.setLoop(t, store.audioRuntime.loopB);
+        store.showToast(`Loop A marcado (${(t / 1000).toFixed(1)}s)`);
+        return;
+      }
+      if (e.key === ']' && currentSlotText === '') {
+        e.preventDefault();
+        const t = audioController ? audioController.getCurrentTimeMs() : store.audioRuntime.currentTimeMs;
+        store.updateAudioRuntime({ loopB: t });
+        audioController?.setLoop(store.audioRuntime.loopA, t);
+        store.showToast(`Loop B marcado (${(t / 1000).toFixed(1)}s)`);
+        return;
+      }
+      if (e.key === '\\' && currentSlotText === '') {
+        e.preventDefault();
+        store.updateAudioRuntime({ loopA: null, loopB: null });
+        audioController?.setLoop(null, null);
+        store.showToast('Loop A–B limpo');
+        return;
+      }
+
+      // === iREAL PRO & CUSTOM ULTRA-FAST SHORTHANDS ===
+      // ':' -> Contextual repeat barline on nearest barline ({: if left half, :} if right half)
+      if (e.key === ':') {
+        e.preventDefault();
+        store.toggleContextualRepeatBarline();
+        return;
+      }
+
+      // '%' (on empty slot) -> Single-bar repeat (%) and advance measure!
+      if (e.key === '%' && currentSlotText === '') {
+        e.preventDefault();
+        store.applyQuickOneBarRepeat();
+        return;
+      }
+
+      // 'x' (on empty slot) -> Two-bar repeat (//) and advance 2 measures!
+      if ((e.key === 'x' || e.key === 'X') && currentSlotText === '') {
+        e.preventDefault();
+        store.applyQuickTwoBarRepeat();
+        return;
+      }
+
+      // 'n' (on empty slot) -> N.C. (No Chord — seamlessly reverts if user keeps typing a prose word!)
+      if (e.key === 'n' && currentSlotText === '') {
+        e.preventDefault();
+        store.applyQuickNoChord();
+        return;
+      }
+
+      // ',' -> Subdivide beat slot when empty or after a parsed chord (otherwise allow literal comma in free text)
+      if (e.key === ',') {
+        const parsed = parseChord(currentSlotText);
+        if (currentSlotText === '' || parsed.isChord || parsed.isNoChord) {
+          e.preventDefault();
+          store.subdivideCurrentSlot();
+          return;
+        }
+      }
+
+      // Half-diminished 'ø' direct input (macOS Option+O / Shift+Option+O or literal ø key)
+      if (e.key === 'ø' || e.key === 'Ø' || (e.altKey && !mod && e.code === 'KeyO')) {
+        e.preventDefault();
+        store.appendCharToCurrentSlot('ø');
+        return;
+      }
+
+      // Any printable single character -> direct free-form typing (accepts literally ANY character!)
+      if (e.key.length === 1 && !e.altKey) {
+        e.preventDefault();
+        store.appendCharToCurrentSlot(e.key);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [audioController]);
+}

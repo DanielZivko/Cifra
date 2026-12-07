@@ -1,0 +1,17 @@
+{
+  "appId": "com.danielzivko.cifra",
+  "appName": "Cifra",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "iosScheme": "capacitor"
+  },
+  "android": {
+    "backgroundColor": "#262626",
+    "allowMixedContent": true
+  },
+  "ios": {
+    "backgroundColor": "#262626",
+    "contentInset": "automatic"
+  }
+}

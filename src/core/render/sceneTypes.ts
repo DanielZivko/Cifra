@@ -1,0 +1,151 @@
+export type FontKey =
+  | 'chordBold'
+  | 'chordSemiBold'
+  | 'chordMedium'
+  | 'uiRegular'
+  | 'uiMedium'
+  | 'uiSemiBold';
+
+export interface LinePrimitive {
+  type: 'line';
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  strokeWidth: number;
+  color: string;
+  dash?: number[];
+}
+
+export interface RectPrimitive {
+  type: 'rect';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: number;
+  rx?: number;
+}
+
+export interface CirclePrimitive {
+  type: 'circle';
+  cx: number;
+  cy: number;
+  r: number;
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: number;
+}
+
+export interface PathPrimitive {
+  type: 'path';
+  d: string;
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: number;
+  lineCap?: 'butt' | 'round' | 'square';
+  lineJoin?: 'miter' | 'round' | 'bevel';
+}
+
+export interface TextPrimitive {
+  type: 'text';
+  x: number;
+  y: number; // alphabetic baseline in top-down page coordinates
+  text: string;
+  font: FontKey;
+  fontSize: number;
+  color: string;
+  align: 'left' | 'center' | 'right';
+}
+
+export interface ScaleXGroupPrimitive {
+  type: 'scaleX';
+  originX: number;
+  scaleX: number;
+  children: RenderPrimitive[];
+}
+
+export type RenderPrimitive =
+  | LinePrimitive
+  | RectPrimitive
+  | CirclePrimitive
+  | PathPrimitive
+  | TextPrimitive
+  | ScaleXGroupPrimitive;
+
+export interface SlotHitBox {
+  measureIndex: number;
+  slotIndex: number;
+  beat: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface AnnotationHitBox {
+  annotationId: string;
+  measureIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  position: 'above' | 'below';
+  text: string;
+}
+
+export interface RhythmHitBox {
+  rhythmId: string;
+  measureIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  position: 'above' | 'below';
+}
+
+export interface NavJumpHitBox {
+  measureIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  position: 'above' | 'below';
+  label: string;
+}
+
+export interface MeasureHitBox {
+  measureIndex: number;
+  systemIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  nominalBarWidth: number;
+  /** Measure index immediately to the right on the same visual row (null if last on row) */
+  rightNeighborMeasureIndex: number | null;
+  slots: SlotHitBox[];
+  annotations: AnnotationHitBox[];
+  rhythmBoxes?: RhythmHitBox[];
+  navJumpBox?: NavJumpHitBox;
+}
+
+export interface RenderPage {
+  pageIndex: number;
+  width: number;
+  height: number;
+  primitives: RenderPrimitive[];
+  measureBoxes: MeasureHitBox[];
+}
+
+export interface RenderScene {
+  width: number;
+  height: number;
+  pages: RenderPage[];
+}
+
+/** 9:16 Portrait page in PostScript points (1 pt = 1/72 inch; 594 / 1056 = 9 / 16 exact) */
+export const PAGE_WIDTH = 594;
+export const PAGE_HEIGHT = 1056;

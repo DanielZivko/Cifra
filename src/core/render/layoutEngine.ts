@@ -1,0 +1,1561 @@
+import type { Measure, SongDocument } from '../model/types';
+import { getEffectiveTimeSignature } from '../model/defaults';
+import { formatChordForRender, type FormattedChordParts } from '../chord/chordEngine';
+import { parseNavJumpText, parseRepeatCountText } from '../patterns/navTextParser';
+import {
+  drawBreakHitArrows,
+  drawCodaGlyph,
+  drawDeltaGlyph,
+  drawDiamondGlyph,
+  drawDimGlyph,
+  drawFermataGlyph,
+  drawFlatGlyph,
+  drawHalfDimGlyph,
+  drawOneBarRepeat,
+  drawRepeatEndBarline,
+  drawRepeatStartBarline,
+  drawSegnoGlyph,
+  drawSharpGlyph,
+  drawTwoBarRepeat,
+} from './glyphs';
+import {
+  PAGE_HEIGHT,
+  PAGE_WIDTH,
+  type AnnotationHitBox,
+  type FontKey,
+  type MeasureHitBox,
+  type NavJumpHitBox,
+  type RenderPage,
+  type RenderPrimitive,
+  type RenderScene,
+  type RhythmHitBox,
+  type SlotHitBox,
+} from './sceneTypes';
+import { renderRhythmAnnotationPrimitives } from './rhythmRenderer';
+
+const BLACK = '#111111';
+const MUTED = '#3a3a3a';
+
+interface SystemRow {
+  measureIndices: number[];
+  widths: number[];
+}
+
+/**
+ * Estimates character advance width in Barlow Condensed / Barlow for accurate
+ * deterministic layout identical across SVG and PDF.
+ */
+function estimateCharWidth(ch: string, fontSize: number, font: FontKey): number {
+  const isCondensed = font.startsWith('chord');
+  if (isCondensed) {
+    if ('Il1i|!.,:;\''.includes(ch)) return fontSize * 0.22;
+    if ('MW@#%'.includes(ch)) return fontSize * 0.62;
+    if ('EF'.includes(ch)) return fontSize * 0.39;
+    if ('ABCGD'.includes(ch)) return fontSize * 0.43;
+    if ('HKNOPQRSTUVXYZ'.includes(ch)) return fontSize * 0.45;
+    if ('0123456789'.includes(ch)) return fontSize * 0.40;
+    if (ch === '-') return fontSize * 0.28;
+    if ('()+/#'.includes(ch)) return fontSize * 0.30;
+    if (ch === ' ') return fontSize * 0.22;
+    return fontSize * 0.41;
+  }
+  if ('Il1i|!.,:;\''.includes(ch)) return fontSize * 0.28;
+  if ('MW@#%'.includes(ch)) return fontSize * 0.74;
+  if ('mw'.includes(ch)) return fontSize * 0.70;
+  if ('ABCDEFGHKNOPQRSTUVXYZ'.includes(ch)) return fontSize * 0.58;
+  if ('0123456789'.includes(ch)) return fontSize * 0.52;
+  if ('()-+/#'.includes(ch)) return fontSize * 0.36;
+  if (ch === ' ') return fontSize * 0.24;
+  return fontSize * 0.49;
+}
+
+function estimateTextWidth(text: string, fontSize: number, font: FontKey): number {
+  let w = 0;
+  for (const ch of text) {
+    w += estimateCharWidth(ch, fontSize, font);
+  }
+  return w;
+}
+
+/**
+ * Renders a chord token string (type or extension) that may contain musical vector symbols
+ * (♯, ♭, Δ, ø, °) cleanly without relying on OS font fallback.
+ */
+function renderMusicalTokens(
+  text: string,
+  startX: number,
+  baselineY: number,
+  fontSize: number,
+  color: string,
+  font: FontKey = 'chordSemiBold',
+): { primitives: RenderPrimitive[]; width: number } {
+  const primitives: RenderPrimitive[] = [];
+  let cx = startX;
+  let buffer = '';
+
+  const flushBuffer = () => {
+    if (!buffer) return;
+    primitives.push({
+      type: 'text',
+      x: cx,
+      y: baselineY,
+      text: buffer,
+      font,
+      fontSize,
+      color,
+      align: 'left',
+    });
+    cx += estimateTextWidth(buffer, fontSize, font);
+    buffer = '';
+  };
+
+  for (const ch of text) {
+    if (ch === '♯') {
+      flushBuffer();
+      const g = drawSharpGlyph(cx, baselineY - fontSize * 0.08, fontSize * 0.78, color);
+      primitives.push(...g.primitives);
+      cx += g.width;
+    } else if (ch === '♭') {
+      flushBuffer();
+      const g = drawFlatGlyph(cx, baselineY - fontSize * 0.04, fontSize * 0.84, color);
+      primitives.push(...g.primitives);
+      cx += g.width;
+    } else if (ch === 'Δ') {
+      flushBuffer();
+      const g = drawDeltaGlyph(cx, baselineY - fontSize * 0.04, fontSize * 0.74, color);
+      primitives.push(...g.primitives);
+      cx += g.width;
+    } else if (ch === 'ø') {
+      flushBuffer();
+      const g = drawHalfDimGlyph(cx, baselineY - fontSize * 0.02, fontSize * 0.82, color);
+      primitives.push(...g.primitives);
+      cx += g.width;
+    } else if (ch === '°') {
+      flushBuffer();
+      const g = drawDimGlyph(cx, baselineY - fontSize * 0.04, fontSize * 0.82, color);
+      primitives.push(...g.primitives);
+      cx += g.width;
+    } else {
+      buffer += ch;
+    }
+  }
+  flushBuffer();
+
+  return { primitives, width: cx - startX };
+}
+
+function drawSlashBassAt(
+  bassRoot: string,
+  bassAccidental: '♯' | '♭' | '' | undefined,
+  startX: number,
+  baselineY: number,
+  bassFs: number,
+  color: string,
+  slashHeightRatio = 0.88,
+): { primitives: RenderPrimitive[]; width: number } {
+  const primitives: RenderPrimitive[] = [];
+  let cx = startX;
+  const slashH = bassFs * slashHeightRatio;
+  const slashW = bassFs * 0.28;
+
+  primitives.push({
+    type: 'line',
+    x1: cx,
+    y1: baselineY + bassFs * 0.06,
+    x2: cx + slashW,
+    y2: baselineY - slashH,
+    strokeWidth: Math.max(1.05, bassFs * 0.075),
+    color,
+  });
+  cx += slashW + bassFs * 0.04;
+
+  primitives.push({
+    type: 'text',
+    x: cx,
+    y: baselineY,
+    text: bassRoot,
+    font: 'chordMedium',
+    fontSize: bassFs,
+    color,
+    align: 'left',
+  });
+  cx += estimateTextWidth(bassRoot, bassFs, 'chordMedium');
+
+  if (bassAccidental === '♯') {
+    const g = drawSharpGlyph(cx, baselineY - bassFs * 0.18, bassFs * 0.56, color);
+    primitives.push(...g.primitives);
+    cx += g.width;
+  } else if (bassAccidental === '♭') {
+    const g = drawFlatGlyph(cx, baselineY - bassFs * 0.14, bassFs * 0.62, color);
+    primitives.push(...g.primitives);
+    cx += g.width;
+  }
+
+  return { primitives, width: cx - startX };
+}
+
+const MIN_CHORD_SQUEEZE_X = 0.40;
+
+/**
+ * Fits a chord horizontally into `maxWidth` using authentic iReal Pro horizontal compression
+ * (`scaleX < 1, scaleY = 1`) so vertical chord height stays uniform even in narrow 2-chord bars.
+ * Only drops vertical `fontScale` slightly if horizontal compression hits the readability floor (0.40x).
+ */
+function fitPrimitivesHorizontally(
+  originX: number,
+  maxWidth: number,
+  builder: (fontScale: number) => { primitives: RenderPrimitive[]; width: number },
+): RenderPrimitive[] {
+  const full = builder(1);
+  if (full.width <= maxWidth || full.width <= 0 || maxWidth <= 0) {
+    return full.primitives;
+  }
+  const squeeze = (maxWidth / full.width) * 0.96;
+  if (squeeze >= MIN_CHORD_SQUEEZE_X) {
+    return [
+      {
+        type: 'scaleX',
+        originX,
+        scaleX: squeeze,
+        children: full.primitives,
+      },
+    ];
+  }
+  const fontScale = Math.max(0.55, squeeze / MIN_CHORD_SQUEEZE_X);
+  return [
+    {
+      type: 'scaleX',
+      originX,
+      scaleX: MIN_CHORD_SQUEEZE_X,
+      children: builder(fontScale).primitives,
+    },
+  ];
+}
+
+/**
+ * Draws a formatted chord using authentic iReal Pro proportions.
+ * Automatically switches to economical multi-line STACKED ENGRAVING
+ * (root on left; chordType / extensions / slash bass stacked cleanly on the right,
+ * e.g. Dbsus7(#11)/Ab -> Db + sus7 / (#11) / /Ab) whenever chords are complex or tight,
+ * and prioritizes horizontal compression (`scaleX`) over vertical height reduction!
+ */
+function renderChordAt(
+  parts: FormattedChordParts,
+  x: number,
+  baselineY: number,
+  baseFontSize: number,
+  maxWidth: number,
+  color = BLACK,
+): RenderPrimitive[] {
+  if (parts.kind === 'empty') return [];
+
+  if (parts.kind === 'no-chord') {
+    const baseFs = baseFontSize * 0.62;
+    return fitPrimitivesHorizontally(x, maxWidth, (scale) => {
+      const fs = Math.max(9, baseFs * scale);
+      return {
+        primitives: [
+          {
+            type: 'text',
+            x,
+            y: baselineY - baseFontSize * 0.08,
+            text: 'N.C.',
+            font: 'chordSemiBold',
+            fontSize: fs,
+            color,
+            align: 'left',
+          },
+        ],
+        width: estimateTextWidth('N.C.', fs, 'chordSemiBold'),
+      };
+    });
+  }
+
+  if (parts.kind === 'literal' && parts.literalText) {
+    const literal = parts.literalText;
+    const baseFs = baseFontSize * 0.68;
+    return fitPrimitivesHorizontally(x, maxWidth, (scale) => {
+      const fs = Math.max(8, baseFs * scale);
+      return {
+        primitives: [
+          {
+            type: 'text',
+            x,
+            y: baselineY - baseFontSize * 0.06,
+            text: literal,
+            font: 'chordMedium',
+            fontSize: fs,
+            color,
+            align: 'left',
+          },
+        ],
+        width: estimateTextWidth(literal, fs, 'chordMedium'),
+      };
+    });
+  }
+
+  // Pure slash-only bass (e.g. w/G -> /G)
+  if (parts.kind === 'slash-only' && parts.bassRoot) {
+    const bassRoot = parts.bassRoot;
+    const bassAcc = parts.bassAccidental;
+    const baseBassFs = baseFontSize * 0.78;
+    return fitPrimitivesHorizontally(x, maxWidth, (scale) =>
+      drawSlashBassAt(bassRoot, bassAcc, x, baselineY, baseBassFs * scale, color),
+    );
+  }
+
+  const chordType = parts.chordType ?? '';
+  const extensions = parts.extensions ?? '';
+  const hasBass = Boolean(parts.bassRoot);
+  const hasType = chordType.length > 0;
+  const hasExt = extensions.length > 0;
+
+  // Horizontal layout builder (for simple/short chords like D, B7, E-7, A7sus, C/G)
+  const buildHorizontal = (scale: number): { primitives: RenderPrimitive[]; width: number } => {
+    const rootFs = baseFontSize * scale;
+    const extFs = rootFs * 0.66;
+    const bassFs = rootFs * 0.74;
+    const primitives: RenderPrimitive[] = [];
+    let cx = x;
+
+    if (parts.root) {
+      primitives.push({
+        type: 'text',
+        x: cx,
+        y: baselineY,
+        text: parts.root,
+        font: 'chordMedium',
+        fontSize: rootFs,
+        color,
+        align: 'left',
+      });
+      cx += estimateTextWidth(parts.root, rootFs, 'chordMedium') + rootFs * 0.02;
+
+      if (parts.accidental === '♯') {
+        const g = drawSharpGlyph(cx, baselineY - rootFs * 0.24, rootFs * 0.52, color);
+        primitives.push(...g.primitives);
+        cx += g.width;
+      } else if (parts.accidental === '♭') {
+        const g = drawFlatGlyph(cx, baselineY - rootFs * 0.2, rootFs * 0.56, color);
+        primitives.push(...g.primitives);
+        cx += g.width;
+      }
+
+      if (parts.extension) {
+        const extDraw = renderMusicalTokens(
+          parts.extension,
+          cx + rootFs * 0.01,
+          baselineY - rootFs * 0.02,
+          extFs,
+          color,
+        );
+        primitives.push(...extDraw.primitives);
+        cx += extDraw.width + rootFs * 0.02;
+      }
+    }
+
+    if (parts.bassRoot) {
+      const bDraw = drawSlashBassAt(
+        parts.bassRoot,
+        parts.bassAccidental,
+        cx + rootFs * 0.02,
+        baselineY + rootFs * 0.03,
+        bassFs,
+        color,
+      );
+      primitives.push(...bDraw.primitives);
+      cx += bDraw.width + rootFs * 0.02;
+    }
+
+    return { primitives, width: cx - x };
+  };
+
+  // Multi-line STACKED ENGRAVING builder:
+  // Root+Acc on left; chordType (top), extensions (middle), and /bass (bottom) stacked economically!
+  const buildStacked = (scale: number): { primitives: RenderPrimitive[]; width: number } => {
+    const rootFs = baseFontSize * scale;
+    const primitives: RenderPrimitive[] = [];
+    let cx = x;
+
+    // Slight upward nudge when bass hangs beneath the stack so everything stays inside the measure
+    const rootBaseY = hasBass ? baselineY - rootFs * 0.04 : baselineY;
+
+    if (parts.root) {
+      primitives.push({
+        type: 'text',
+        x: cx,
+        y: rootBaseY,
+        text: parts.root,
+        font: 'chordMedium',
+        fontSize: rootFs,
+        color,
+        align: 'left',
+      });
+      cx += estimateTextWidth(parts.root, rootFs, 'chordMedium') + rootFs * 0.015;
+
+      if (parts.accidental === '♯') {
+        const g = drawSharpGlyph(cx, rootBaseY - rootFs * 0.22, rootFs * 0.52, color);
+        primitives.push(...g.primitives);
+        cx += g.width;
+      } else if (parts.accidental === '♭') {
+        const g = drawFlatGlyph(cx, rootBaseY - rootFs * 0.16, rootFs * 0.56, color);
+        primitives.push(...g.primitives);
+        cx += g.width;
+      }
+    }
+
+    const stackX = cx + rootFs * 0.03;
+    let maxRightX = cx;
+
+    if (hasType && hasExt && hasBass && parts.bassRoot) {
+      // 3-tier stack matching reference: Db + [sus7 / (#11) / /Ab] with crisp breathing room!
+      const typeFs = rootFs * 0.42;
+      const extFs = rootFs * 0.34;
+      const bassFs = rootFs * 0.52;
+
+      const tDraw = renderMusicalTokens(
+        chordType,
+        stackX,
+        rootBaseY - rootFs * 0.62,
+        typeFs,
+        color,
+        'chordSemiBold',
+      );
+      const eDraw = renderMusicalTokens(
+        extensions,
+        stackX,
+        rootBaseY - rootFs * 0.31,
+        extFs,
+        color,
+        'chordMedium',
+      );
+      const bX = Math.max(x + rootFs * 0.30, stackX - rootFs * 0.04);
+      const bDraw = drawSlashBassAt(
+        parts.bassRoot,
+        parts.bassAccidental,
+        bX,
+        rootBaseY + rootFs * 0.27,
+        bassFs,
+        color,
+        0.74,
+      );
+
+      primitives.push(...tDraw.primitives, ...eDraw.primitives, ...bDraw.primitives);
+      maxRightX = Math.max(maxRightX, stackX + tDraw.width, stackX + eDraw.width, bX + bDraw.width);
+    } else if (hasType && hasExt) {
+      // 2-tier stack: chordType on top, extensions below (e.g. Dbsus7(#11), G7(b9/13))
+      const typeFs = rootFs * 0.48;
+      const extFs = rootFs * 0.38;
+
+      const tDraw = renderMusicalTokens(
+        chordType,
+        stackX,
+        rootBaseY - rootFs * 0.44,
+        typeFs,
+        color,
+        'chordSemiBold',
+      );
+      const eDraw = renderMusicalTokens(
+        extensions,
+        stackX,
+        rootBaseY - rootFs * 0.02,
+        extFs,
+        color,
+        'chordMedium',
+      );
+      primitives.push(...tDraw.primitives, ...eDraw.primitives);
+      maxRightX = Math.max(maxRightX, stackX + tDraw.width, stackX + eDraw.width);
+    } else if ((hasType || hasExt) && hasBass && parts.bassRoot) {
+      // 2-tier stack: quality/ext on top, /bass below (e.g. A7sus/E, E-7/D, C(add9)/E)
+      const topStr = hasType ? chordType : extensions;
+      const topFs = rootFs * 0.46;
+      const bassFs = rootFs * 0.56;
+
+      const tDraw = renderMusicalTokens(
+        topStr,
+        stackX,
+        rootBaseY - rootFs * 0.46,
+        topFs,
+        color,
+        'chordSemiBold',
+      );
+      const bX = Math.max(x + rootFs * 0.30, stackX - rootFs * 0.04);
+      const bDraw = drawSlashBassAt(
+        parts.bassRoot,
+        parts.bassAccidental,
+        bX,
+        rootBaseY + rootFs * 0.18,
+        bassFs,
+        color,
+        0.76,
+      );
+      primitives.push(...tDraw.primitives, ...bDraw.primitives);
+      maxRightX = Math.max(maxRightX, stackX + tDraw.width, bX + bDraw.width);
+    } else {
+      return buildHorizontal(scale);
+    }
+
+    return { primitives, width: maxRightX - x };
+  };
+
+  // Decide between horizontal vs stacked layout
+  const horiz = buildHorizontal(1);
+  const canStack = (hasType && hasExt) || ((hasType || hasExt) && hasBass);
+  const preferStack =
+    canStack &&
+    ((hasType && hasExt && hasBass) ||
+      (hasType && hasExt) ||
+      horiz.width > maxWidth * 0.88);
+
+  if (preferStack) {
+    return fitPrimitivesHorizontally(x, maxWidth, buildStacked);
+  }
+
+  return fitPrimitivesHorizontally(x, maxWidth, buildHorizontal);
+}
+
+/**
+ * Splits a song's measures into visual system rows using each measure's actual
+ * horizontal width (`nominalBarWidth * (measure.widthScale ?? 1)`), wrapping cleanly
+ * whenever adding the next bar would exceed `gridWidth` or on section/manual breaks!
+ */
+function groupIntoSystems(song: SongDocument, gridWidth: number): {
+  rows: SystemRow[];
+  nominalBarWidth: number;
+} {
+  const { measures, meta } = song;
+  const maxCols = Math.max(2, Math.min(12, meta.barsPerSystem || 4));
+  const globalScale = Math.max(0.55, Math.min(1.8, meta.measureWidthScale ?? 1.0));
+  const nominalBarWidth = (gridWidth / maxCols) * globalScale;
+
+  const rows: SystemRow[] = [];
+  let currentIndices: number[] = [];
+  let currentWidths: number[] = [];
+  let currentTotalW = 0;
+
+  const flushRow = () => {
+    if (currentIndices.length === 0) return;
+    // If single huge bar or slight floating-point overflow exceeds gridWidth, clamp cleanly
+    let widths = currentWidths;
+    if (currentTotalW > gridWidth + 0.5) {
+      const factor = gridWidth / currentTotalW;
+      widths = currentWidths.map((w) => w * factor);
+    }
+    rows.push({ measureIndices: currentIndices, widths });
+    currentIndices = [];
+    currentWidths = [];
+    currentTotalW = 0;
+  };
+
+  for (let i = 0; i < measures.length; i++) {
+    const m = measures[i];
+    const desiredW = Math.min(
+      gridWidth,
+      Math.max(26, nominalBarWidth * Math.max(0.4, Math.min(4.5, m.widthScale ?? 1.0))),
+    );
+
+    if (meta.breakOnSection && i > 0 && m.section && currentIndices.length > 0) {
+      flushRow();
+    }
+
+    if (currentIndices.length > 0 && currentTotalW + desiredW > gridWidth + 1.5) {
+      flushRow();
+    }
+
+    currentIndices.push(i);
+    currentWidths.push(desiredW);
+    currentTotalW += desiredW;
+
+    if (m.lineBreakAfter) {
+      flushRow();
+    }
+  }
+
+  flushRow();
+  return { rows, nominalBarWidth };
+}
+
+function drawLeftBarline(
+  barline: Measure['leftBarline'],
+  x: number,
+  topY: number,
+  bottomY: number,
+  isFirstInRow: boolean,
+): RenderPrimitive[] {
+  if (barline === 'invisible') return [];
+  if (barline === 'repeat-start') {
+    return drawRepeatStartBarline(x, topY, bottomY, BLACK);
+  }
+  if (barline === 'double') {
+    return [
+      { type: 'line', x1: x, y1: topY, x2: x, y2: bottomY, strokeWidth: 1.35, color: BLACK },
+      { type: 'line', x1: x + 3.0, y1: topY, x2: x + 3.0, y2: bottomY, strokeWidth: 1.35, color: BLACK },
+    ];
+  }
+  if (isFirstInRow) {
+    return [{ type: 'line', x1: x, y1: topY, x2: x, y2: bottomY, strokeWidth: 1.35, color: BLACK }];
+  }
+  return [];
+}
+
+function drawRightBarline(
+  barline: Measure['rightBarline'],
+  nextLeftBarline: Measure['leftBarline'] | undefined,
+  x: number,
+  topY: number,
+  bottomY: number,
+): RenderPrimitive[] {
+  if (barline === 'invisible') return [];
+  if (barline === 'repeat-end') {
+    return drawRepeatEndBarline(x, topY, bottomY, BLACK);
+  }
+  if (barline === 'final') {
+    return [
+      { type: 'line', x1: x - 4.4, y1: topY, x2: x - 4.4, y2: bottomY, strokeWidth: 1.15, color: BLACK },
+      { type: 'line', x1: x - 1.1, y1: topY, x2: x - 1.1, y2: bottomY, strokeWidth: 3.1, color: BLACK },
+    ];
+  }
+  if (barline === 'double') {
+    return [
+      { type: 'line', x1: x - 3.0, y1: topY, x2: x - 3.0, y2: bottomY, strokeWidth: 1.35, color: BLACK },
+      { type: 'line', x1: x, y1: topY, x2: x, y2: bottomY, strokeWidth: 1.35, color: BLACK },
+    ];
+  }
+  if (nextLeftBarline === 'repeat-start' || nextLeftBarline === 'double') {
+    return [];
+  }
+  return [{ type: 'line', x1: x, y1: topY, x2: x, y2: bottomY, strokeWidth: 1.35, color: BLACK }];
+}
+
+function formatNavMarkerLabel(
+  marker: NonNullable<Measure['navMarkers']>[number],
+  navRepeatCount?: number,
+): string | null {
+  const rep = navRepeatCount ? ` (${navRepeatCount}x)` : '';
+  switch (marker) {
+    case 'to-coda':
+      return 'To Coda';
+    case 'ds':
+      return `D.S.${rep}`;
+    case 'dc':
+      return `D.C.${rep}`;
+    case 'ds-al-coda':
+      return `D.S. al Coda${rep}`;
+    case 'dc-al-coda':
+      return `D.C. al Coda${rep}`;
+    case 'ds-al-fine':
+      return `D.S. al Fine${rep}`;
+    case 'dc-al-fine':
+      return `D.C. al Fine${rep}`;
+    case 'fine':
+      return 'Fine';
+    case 'end':
+      return 'END';
+    default:
+      return null;
+  }
+}
+
+/**
+ * SINGLE UNIFIED LAYOUT ENGINE
+ * Generates an exact vector RenderScene in 9:16 portrait page points (594 x 1056 pt).
+ * Consumed identically by SheetCanvas (SVG on screen) and pdfExporter (Vector PDF)!
+ */
+export function layoutSongScene(song: SongDocument): RenderScene {
+  const { meta, measures } = song;
+
+  const marginLeft = 24;
+  const marginRight = 22;
+  const marginTop = 26;
+  const marginBottom = 24;
+  const contentWidth = PAGE_WIDTH - marginLeft - marginRight;
+  const gridLeft = marginLeft + 16;
+  const gridWidth = contentWidth - 16;
+
+  const { rows, nominalBarWidth } = groupIntoSystems(song, gridWidth);
+
+  const headerHeight = 64;
+  const usableFirstPageH = PAGE_HEIGHT - marginTop - marginBottom - headerHeight;
+  const usableNextPageH = PAGE_HEIGHT - marginTop - marginBottom - 26;
+
+  // Taller iReal Pro measures with clean mobile-legible inter-row breathing room!
+  // Users can add intentional vertical breathing space above any row via ↓ / ↓↓ / ↓↓↓.
+  const totalRows = Math.max(1, rows.length);
+  const barHeight = totalRows <= 8 ? 50 : totalRows <= 11 ? 45 : 40;
+  const baseTopPad = totalRows <= 10 ? 27 : 23; // clean room for larger mobile-legible symbols & text
+  const baseRowHeight = barHeight + baseTopPad;
+
+  const extraSpacePt = (level: number): number => {
+    if (level === 1) return 18;
+    if (level === 2) return 36;
+    if (level === 3) return 58;
+    return 0;
+  };
+
+  const rowExtraAbove = (row: SystemRow): number => {
+    let maxLvl = 0;
+    for (const mIdx of row.measureIndices) {
+      const lvl = measures[mIdx]?.spaceAbove ?? 0;
+      if (lvl > maxLvl) maxLvl = lvl;
+    }
+    return extraSpacePt(maxLvl);
+  };
+
+  const pagedRows: Array<Array<{ row: SystemRow; extraAbove: number }>> = [];
+  let currPageRows: Array<{ row: SystemRow; extraAbove: number }> = [];
+  let accH = 0;
+
+  for (const row of rows) {
+    const limit = pagedRows.length === 0 ? usableFirstPageH : usableNextPageH;
+    const extraAbove = currPageRows.length === 0 && pagedRows.length === 0 ? rowExtraAbove(row) : rowExtraAbove(row);
+    const neededH = baseRowHeight + extraAbove;
+    if (currPageRows.length > 0 && accH + neededH > limit) {
+      pagedRows.push(currPageRows);
+      currPageRows = [];
+      accH = 0;
+    }
+    currPageRows.push({ row, extraAbove });
+    accH += neededH;
+  }
+  if (currPageRows.length > 0 || pagedRows.length === 0) {
+    pagedRows.push(currPageRows);
+  }
+
+  const pages: RenderPage[] = [];
+
+  pagedRows.forEach((pageRows, pageIndex) => {
+    const primitives: RenderPrimitive[] = [];
+    const measureBoxes: MeasureHitBox[] = [];
+
+    primitives.push({
+      type: 'rect',
+      x: 0,
+      y: 0,
+      width: PAGE_WIDTH,
+      height: PAGE_HEIGHT,
+      fill: '#ffffff',
+    });
+
+    let cursorY = marginTop;
+
+    if (pageIndex === 0) {
+      const titleText = meta.title.trim() || 'Sem Título';
+      primitives.push({
+        type: 'text',
+        x: marginLeft,
+        y: cursorY + 25,
+        text: titleText,
+        font: 'chordSemiBold',
+        fontSize: 31,
+        color: BLACK,
+        align: 'left',
+      });
+
+      const subtitleParts: string[] = [];
+      if (meta.genre.trim()) subtitleParts.push(meta.genre.trim());
+      if (meta.bpm && meta.bpm > 0) subtitleParts.push(`${meta.bpm} bpm`);
+
+      if (subtitleParts.length > 0) {
+        primitives.push({
+          type: 'text',
+          x: marginLeft + 1,
+          y: cursorY + 44,
+          text: `(${subtitleParts.join(' · ')})`,
+          font: 'uiRegular',
+          fontSize: 14,
+          color: MUTED,
+          align: 'left',
+        });
+      }
+
+      const rightEdge = PAGE_WIDTH - marginRight;
+      if (meta.composer.trim()) {
+        primitives.push({
+          type: 'text',
+          x: rightEdge,
+          y: cursorY + 15,
+          text: meta.composer.trim(),
+          font: 'uiMedium',
+          fontSize: 15,
+          color: BLACK,
+          align: 'right',
+        });
+      }
+      if (meta.arranger.trim()) {
+        const arrLabel = meta.arranger.trim().toLowerCase().startsWith('arr')
+          ? meta.arranger.trim()
+          : `arr. ${meta.arranger.trim()}`;
+        primitives.push({
+          type: 'text',
+          x: rightEdge,
+          y: cursorY + 32,
+          text: arrLabel,
+          font: 'uiRegular',
+          fontSize: 13.5,
+          color: MUTED,
+          align: 'right',
+        });
+      }
+
+      cursorY += headerHeight;
+    } else {
+      primitives.push({
+        type: 'text',
+        x: marginLeft,
+        y: cursorY + 12,
+        text: `${meta.title || 'Sem Título'} — pág. ${pageIndex + 1}`,
+        font: 'uiRegular',
+        fontSize: 9.5,
+        color: MUTED,
+        align: 'left',
+      });
+      cursorY += 22;
+    }
+
+    pageRows.forEach(({ row, extraAbove }, localRowIdx) => {
+      cursorY += extraAbove;
+      const systemTopY = cursorY;
+      const barTopY = systemTopY + baseTopPad;
+      const barBottomY = barTopY + barHeight;
+      const chordBaselineY = barBottomY - barHeight * 0.16;
+
+      if (pageIndex === 0 && localRowIdx === 0) {
+        const tsX = gridLeft - 9.5;
+        const firstTs = measures[row.measureIndices[0]]?.timeSignature ?? meta.timeSignature;
+        const tsSize = barHeight * 0.54;
+        primitives.push(
+          {
+            type: 'text',
+            x: tsX,
+            y: barTopY + tsSize * 0.80,
+            text: String(firstTs.beats),
+            font: 'chordSemiBold',
+            fontSize: tsSize,
+            color: BLACK,
+            align: 'center',
+          },
+          {
+            type: 'text',
+            x: tsX,
+            y: barBottomY - 1,
+            text: String(firstTs.beatType),
+            font: 'chordSemiBold',
+            fontSize: tsSize,
+            color: BLACK,
+            align: 'center',
+          },
+        );
+      }
+
+      const rowPrimitivesStartIdx = primitives.length;
+      const rowVoltaSpans: Array<{ volta: number; x1: number; x2: number }> = [];
+      const rowVoltaObstacles: Array<{ x1: number; x2: number; y1: number; y2: number }> = [];
+      let activeVolta: number | undefined;
+      let voltaStartX = 0;
+
+      const flushVolta = (endX: number) => {
+        if (activeVolta === undefined) return;
+        rowVoltaSpans.push({ volta: activeVolta, x1: voltaStartX, x2: endX });
+        activeVolta = undefined;
+      };
+
+      let runningX = gridLeft;
+      const rowEndX = gridLeft + row.widths.reduce((sum, w) => sum + w, 0);
+
+      row.measureIndices.forEach((mIdx, colIdx) => {
+        const m = measures[mIdx];
+        const barWidth = row.widths[colIdx];
+        const nextMIdx =
+          colIdx + 1 < row.measureIndices.length ? row.measureIndices[colIdx + 1] : null;
+        const nextM = nextMIdx !== null ? measures[nextMIdx] : undefined;
+        const prevM = colIdx > 0 ? measures[row.measureIndices[colIdx - 1]] : undefined;
+
+        const barX = runningX;
+        const barRightX = barX + barWidth;
+        runningX = barRightX;
+
+        if (m.volta !== undefined) {
+          if (activeVolta !== m.volta) {
+            flushVolta(barX);
+            activeVolta = m.volta;
+            voltaStartX = barX;
+          }
+        } else if (activeVolta !== undefined) {
+          if (m.section || m.leftBarline === 'repeat-start') {
+            flushVolta(barX);
+          }
+        }
+
+        primitives.push(
+          ...drawLeftBarline(m.leftBarline, barX, barTopY, barBottomY, colIdx === 0),
+        );
+
+        primitives.push(
+          ...drawRightBarline(m.rightBarline, nextM?.leftBarline, barRightX, barTopY, barBottomY),
+        );
+
+        const hasRepeatTextAnn = Boolean(
+          m.rightBarline === 'repeat-end' &&
+            m.annotations?.some((a) => parseRepeatCountText(a.text) !== null),
+        );
+        const hasNavJumpTextAnn = Boolean(
+          m.annotations?.some((a) => parseNavJumpText(a.text) !== null),
+        );
+
+        if (m.rightBarline === 'repeat-end' && m.repeatCount && m.repeatCount > 2 && !hasRepeatTextAnn) {
+          const repLabel = `${m.repeatCount}x`;
+          const repFs = 16.5;
+          const repW = estimateTextWidth(repLabel, repFs, 'uiSemiBold');
+          rowVoltaObstacles.push({
+            x1: barRightX - 2 - repW,
+            x2: barRightX - 1,
+            y1: barTopY - 18.5,
+            y2: barTopY - 2,
+          });
+          primitives.push(
+            {
+              type: 'rect',
+              x: barRightX - 4 - repW,
+              y: barTopY - 19,
+              width: repW + 4,
+              height: 17,
+              fill: '#ffffff',
+            },
+            {
+              type: 'text',
+              x: barRightX - 2,
+              y: barTopY - 3,
+              text: repLabel,
+              font: 'uiSemiBold',
+              fontSize: repFs,
+              color: BLACK,
+              align: 'right',
+            },
+          );
+        }
+
+        // Track right edge of left-side above-staff symbols (section badge, volta label, Segno/Coda)
+        // so above-staff text stays on the exact same baseline and shifts cleanly to the right!
+        let aboveSymbolClearX = barX;
+        if (m.volta !== undefined) {
+          aboveSymbolClearX = Math.max(aboveSymbolClearX, barX + 21);
+        }
+
+        if (m.section) {
+          const badgeText = m.section;
+          const badgeW = badgeText.length > 1 ? 23 : 18;
+          const badgeH = 18;
+          const bx = barX - 1;
+          const by = barTopY - badgeH - (m.leftBarline === 'repeat-start' ? 5.5 : 3.5);
+          aboveSymbolClearX = Math.max(aboveSymbolClearX, bx + badgeW + 4.5);
+          rowVoltaObstacles.push({ x1: bx, x2: bx + badgeW, y1: by, y2: by + badgeH });
+          primitives.push(
+            { type: 'rect', x: bx, y: by, width: badgeW, height: badgeH, fill: BLACK, rx: 2 },
+            {
+              type: 'text',
+              x: bx + badgeW / 2,
+              y: by + badgeH - 3.6,
+              text: badgeText,
+              font: 'chordBold',
+              fontSize: 14.5,
+              color: '#ffffff',
+              align: 'center',
+            },
+          );
+        }
+
+        let navJumpBox: NavJumpHitBox | undefined;
+        if (m.navMarkers && m.navMarkers.length > 0) {
+          let labelRightX = barRightX - 2;
+          let belowRightX = barRightX - 2;
+          const hasVoltaAtStart = m.volta !== undefined;
+          let leftMarkerX = m.section ? barX + 29 : barX + 9;
+          if (hasVoltaAtStart) {
+            leftMarkerX = Math.max(leftMarkerX, m.section ? barX + 40 : barX + 27);
+          }
+          const jumpPos = m.navJumpPosition ?? 'above';
+          for (const marker of m.navMarkers) {
+            if (marker === 'segno') {
+              rowVoltaObstacles.push({
+                x1: leftMarkerX - 8,
+                x2: leftMarkerX + 8,
+                y1: barTopY - 23,
+                y2: barTopY - 4,
+              });
+              primitives.push({
+                type: 'rect',
+                x: leftMarkerX - 9.5,
+                y: barTopY - 23.5,
+                width: 19,
+                height: 19.5,
+                fill: '#ffffff',
+              });
+              primitives.push(...drawSegnoGlyph(leftMarkerX, barTopY - 13.5, 18.5, BLACK));
+              aboveSymbolClearX = Math.max(aboveSymbolClearX, leftMarkerX + 13.5);
+            } else if (marker === 'coda') {
+              rowVoltaObstacles.push({
+                x1: leftMarkerX - 9,
+                x2: leftMarkerX + 9,
+                y1: barTopY - 23,
+                y2: barTopY - 4,
+              });
+              primitives.push({
+                type: 'rect',
+                x: leftMarkerX - 10.5,
+                y: barTopY - 23.5,
+                width: 21,
+                height: 19.5,
+                fill: '#ffffff',
+              });
+              primitives.push(...drawCodaGlyph(leftMarkerX, barTopY - 13.5, 18.5, BLACK));
+              aboveSymbolClearX = Math.max(aboveSymbolClearX, leftMarkerX + 14.5);
+            } else {
+              const label = formatNavMarkerLabel(marker, m.navRepeatCount);
+              if (label) {
+                const isJumpMarker =
+                  marker === 'ds' ||
+                  marker === 'dc' ||
+                  marker === 'ds-al-coda' ||
+                  marker === 'dc-al-coda' ||
+                  marker === 'ds-al-fine' ||
+                  marker === 'dc-al-fine';
+                if (isJumpMarker && hasNavJumpTextAnn) {
+                  continue;
+                }
+                const placeBelow = isJumpMarker && jumpPos === 'below';
+                const markerFont: FontKey = isJumpMarker ? 'uiSemiBold' : 'chordSemiBold';
+                const markerFontSize = isJumpMarker ? 16.5 : 13.5;
+                const textW = estimateTextWidth(label, markerFontSize, markerFont);
+
+                if (placeBelow) {
+                  const textY = barBottomY + 17.5;
+                  primitives.push({
+                    type: 'text',
+                    x: belowRightX,
+                    y: textY,
+                    text: label,
+                    font: markerFont,
+                    fontSize: markerFontSize,
+                    color: BLACK,
+                    align: 'right',
+                  });
+                  navJumpBox = {
+                    measureIndex: mIdx,
+                    x: belowRightX - textW - 2,
+                    y: textY - 15,
+                    width: textW + 4,
+                    height: 18,
+                    position: 'below',
+                    label,
+                  };
+                  belowRightX -= textW + 6;
+                } else {
+                  const rightEdgeBox = labelRightX;
+                  const glyphW = marker === 'to-coda' ? 18 : 0;
+                  const leftEdgeBox = labelRightX - glyphW - textW;
+                  rowVoltaObstacles.push({
+                    x1: leftEdgeBox,
+                    x2: rightEdgeBox,
+                    y1: barTopY - 19.5,
+                    y2: barTopY - 2,
+                  });
+                  primitives.push({
+                    type: 'rect',
+                    x: leftEdgeBox - 2.5,
+                    y: barTopY - 20,
+                    width: rightEdgeBox - leftEdgeBox + 5,
+                    height: 17.5,
+                    fill: '#ffffff',
+                  });
+                  if (marker === 'to-coda') {
+                    primitives.push(...drawCodaGlyph(labelRightX - 8, barTopY - 11.5, 14, BLACK));
+                    labelRightX -= 18;
+                  }
+                  const textY = isJumpMarker ? barTopY - 3 : barTopY - 5.5;
+                  primitives.push({
+                    type: 'text',
+                    x: labelRightX,
+                    y: textY,
+                    text: label,
+                    font: markerFont,
+                    fontSize: markerFontSize,
+                    color: BLACK,
+                    align: 'right',
+                  });
+                  if (isJumpMarker) {
+                    navJumpBox = {
+                      measureIndex: mIdx,
+                      x: labelRightX - textW - 2,
+                      y: textY - 15,
+                      width: textW + 4,
+                      height: 18,
+                      position: 'above',
+                      label,
+                    };
+                  }
+                  labelRightX -= textW + 6;
+                }
+              }
+            }
+          }
+        }
+
+        const padLeftBase =
+          m.leftBarline === 'repeat-start' ? 11.5 : m.leftBarline === 'double' ? 6.5 : 4.5;
+        const padRight =
+          m.rightBarline === 'repeat-end' ? 11.5 : m.rightBarline === 'final' ? 7.5 : 4.0;
+
+        // Mid-song Time Signature change rendering (1:1 identical on Screen SVG & Vector PDF!)
+        let midRowTsExtraPad = 0;
+        const hasMidSongTs = m.timeSignature !== undefined && !(pageIndex === 0 && localRowIdx === 0 && colIdx === 0);
+        if (hasMidSongTs && m.timeSignature) {
+          const tsSize = barHeight * 0.50;
+          if (colIdx === 0) {
+            // Start of a new system row -> draw stacked time signature cleanly to the left of the barline!
+            const tsX = gridLeft - 9.5;
+            primitives.push(
+              {
+                type: 'text',
+                x: tsX,
+                y: barTopY + tsSize * 0.84,
+                text: String(m.timeSignature.beats),
+                font: 'chordSemiBold',
+                fontSize: tsSize,
+                color: BLACK,
+                align: 'center',
+              },
+              {
+                type: 'text',
+                x: tsX,
+                y: barBottomY - 1.5,
+                text: String(m.timeSignature.beatType),
+                font: 'chordSemiBold',
+                fontSize: tsSize,
+                color: BLACK,
+                align: 'center',
+              },
+            );
+          } else {
+            // Mid-row change -> draw stacked time signature right after the left barline, pushing chord right!
+            const tsX = barX + padLeftBase + 6.5;
+            midRowTsExtraPad = m.timeSignature.beats >= 10 || m.timeSignature.beatType >= 10 ? 20 : 16.5;
+            primitives.push(
+              {
+                type: 'text',
+                x: tsX,
+                y: barTopY + tsSize * 0.84,
+                text: String(m.timeSignature.beats),
+                font: 'chordSemiBold',
+                fontSize: tsSize,
+                color: BLACK,
+                align: 'center',
+              },
+              {
+                type: 'text',
+                x: tsX,
+                y: barBottomY - 1.5,
+                text: String(m.timeSignature.beatType),
+                font: 'chordSemiBold',
+                fontSize: tsSize,
+                color: BLACK,
+                align: 'center',
+              },
+            );
+          }
+        }
+
+        const padLeft = padLeftBase + midRowTsExtraPad;
+        const innerX = barX + padLeft;
+        const innerW = Math.max(12, barWidth - padLeft - padRight);
+
+        const slotCount = Math.max(1, m.slots.length);
+        const slotW = innerW / slotCount;
+        const slotBoxes: SlotHitBox[] = m.slots.map((slot, sIdx) => ({
+          measureIndex: mIdx,
+          slotIndex: sIdx,
+          beat: slot.beat,
+          x: innerX + sIdx * slotW,
+          y: barTopY,
+          width: slotW,
+          height: barHeight,
+        }));
+
+        const isSecondHalfOfTwoBar = prevM?.repeatSymbol === 'two-bar';
+
+        if (m.repeatSymbol === 'one-bar') {
+          primitives.push(
+            ...drawOneBarRepeat(barX + barWidth / 2, barTopY + barHeight / 2, barHeight * 0.72, BLACK),
+          );
+        } else if (m.repeatSymbol === 'two-bar') {
+          const symX = nextM !== undefined ? barRightX : barX + barWidth / 2;
+          primitives.push(
+            ...drawTwoBarRepeat(symX, barTopY + barHeight / 2, barHeight * 0.76, BLACK),
+          );
+        } else if (!isSecondHalfOfTwoBar) {
+          const filledSlots = m.slots
+            .map((slot, sIdx) => ({ slot, sIdx }))
+            .filter(({ slot }) => slot.rawText.trim().length > 0);
+
+          const isNarrowBar = barWidth < 74;
+          const baseChordSize = isNarrowBar
+            ? filledSlots.length <= 1
+              ? barHeight * 0.94
+              : filledSlots.length === 2
+                ? barHeight * 0.90
+                : barHeight * 0.78
+            : filledSlots.length <= 1
+              ? barHeight * 0.98
+              : filledSlots.length === 2
+                ? barHeight * 0.94
+                : filledSlots.length <= 4
+                  ? barHeight * 0.80
+                  : barHeight * 0.68;
+
+          for (let fIdx = 0; fIdx < filledSlots.length; fIdx++) {
+            const { slot, sIdx } = filledSlots[fIdx];
+            const nextFilledIdx =
+              fIdx + 1 < filledSlots.length ? filledSlots[fIdx + 1].sIdx : slotCount;
+            const availableSlots = Math.max(1, nextFilledIdx - sIdx);
+            const maxChordW = availableSlots * slotW - 2;
+            const chordX = innerX + sIdx * slotW + 0.5;
+            const chordFs = slot.small ? baseChordSize * 0.75 : baseChordSize;
+
+            const parts = formatChordForRender(slot.rawText, meta.chordStyle);
+            primitives.push(...renderChordAt(parts, chordX, chordBaselineY, chordFs, maxChordW, BLACK));
+
+            const cueCx = chordX + Math.min(maxChordW * 0.35, 14);
+            if (slot.fermata) {
+              primitives.push(...drawFermataGlyph(cueCx, barTopY - 4, 16, BLACK));
+            }
+            if (slot.diamond) {
+              primitives.push(...drawDiamondGlyph(cueCx, barTopY - 8.5, 12.5, BLACK));
+            }
+            if (slot.breakHit) {
+              primitives.push(...drawBreakHitArrows(cueCx, barTopY - 14, slot.breakHit, 13, BLACK));
+            }
+          }
+        }
+
+        // iReal Pro Alternate / Secondary Chords rendered in smaller chord typography right ABOVE the measure!
+        const filledSecondary = m.slots
+          .map((slot, sIdx) => ({ slot, sIdx }))
+          .filter(({ slot }) => Boolean(slot.secondaryChord?.trim()));
+        if (filledSecondary.length > 0) {
+          const secBaselineY = barTopY - 3.0;
+          const secFontSize = Math.min(20.5, barHeight * 0.46);
+          for (let fIdx = 0; fIdx < filledSecondary.length; fIdx++) {
+            const { slot, sIdx } = filledSecondary[fIdx];
+            const nextFilledIdx =
+              fIdx + 1 < filledSecondary.length ? filledSecondary[fIdx + 1].sIdx : slotCount;
+            const availableSlots = Math.max(1, nextFilledIdx - sIdx);
+            const rawSecX = innerX + sIdx * slotW + 0.5;
+            const secX = Math.max(rawSecX, aboveSymbolClearX);
+            const maxSecW = Math.max(14, availableSlots * slotW - (secX - rawSecX) - 2);
+            const secParts = formatChordForRender(slot.secondaryChord!, meta.chordStyle);
+            const secEstW = Math.min(
+              maxSecW,
+              Math.max(12, estimateTextWidth(slot.secondaryChord!, secFontSize * 0.85, 'chordSemiBold')),
+            );
+            rowVoltaObstacles.push({
+              x1: secX,
+              x2: secX + secEstW,
+              y1: secBaselineY - secFontSize * 0.85,
+              y2: secBaselineY + 1,
+            });
+            primitives.push(
+              ...renderChordAt(secParts, secX, secBaselineY, secFontSize, maxSecW, BLACK),
+            );
+          }
+        }
+
+        // Free-form text annotations (Ctrl+T inline on-sheet!)
+        const annBoxes: AnnotationHitBox[] = [];
+        let aboveAnnCount = 0;
+        let belowAnnCount = 0;
+        const hasSecChords = filledSecondary.length > 0;
+        if (m.annotations && m.annotations.length > 0) {
+          const annFontSize = 16.5;
+          m.annotations.forEach((ann) => {
+            const isBelow = ann.position === 'below';
+            const stackIdx = isBelow ? belowAnnCount++ : aboveAnnCount++;
+            // Positioned slightly closer to barTopY so it visually anchors unambiguously to its own measure
+            const annY = isBelow
+              ? barBottomY + 17.5 + stackIdx * 17.5
+              : barTopY - (hasSecChords ? 23.0 : 3.0) - stackIdx * 17.5;
+            const rawAnnX =
+              ann.beat && slotCount > 1
+                ? innerX + ((Math.min(slotCount, Math.max(1, ann.beat)) - 1) / slotCount) * innerW
+                : innerX;
+            const initialAnnX = isBelow ? rawAnnX : Math.max(rawAnnX, aboveSymbolClearX);
+            const navParsed = parseNavJumpText(ann.text);
+            const repParsed =
+              !navParsed && m.rightBarline === 'repeat-end'
+                ? parseRepeatCountText(ann.text)
+                : null;
+            const directive = navParsed ?? repParsed;
+
+            const boldPart = directive ? `${directive.leading}${directive.boldPrefix}` : '';
+            const trailPart = directive ? directive.trailing : '';
+            const textW = directive
+              ? estimateTextWidth(boldPart, annFontSize, 'uiSemiBold') +
+                estimateTextWidth(trailPart, annFontSize, 'uiMedium')
+              : estimateTextWidth(ann.text, annFontSize, 'uiMedium');
+
+            const clampedToRight = initialAnnX + textW > rowEndX;
+            const leftEdgeX = clampedToRight
+              ? Math.max(gridLeft, rowEndX - textW)
+              : initialAnnX;
+            const fitsWithinRow = textW <= rowEndX - gridLeft;
+            const textDrawX = clampedToRight && fitsWithinRow ? rowEndX : leftEdgeX;
+            const textAlign: 'left' | 'right' =
+              clampedToRight && fitsWithinRow ? 'right' : 'left';
+            const w = Math.max(28, textW + 5);
+            if (!isBelow) {
+              rowVoltaObstacles.push({
+                x1: leftEdgeX,
+                x2: Math.min(rowEndX, leftEdgeX + textW),
+                y1: annY - 15.0,
+                y2: annY + 1.5,
+              });
+              primitives.push({
+                type: 'rect',
+                x: leftEdgeX - 2.5,
+                y: annY - 15.5,
+                width: textW + 5,
+                height: 17.5,
+                fill: '#ffffff',
+              });
+            }
+
+            if (directive && trailPart.trim().length > 0) {
+              const boldW = estimateTextWidth(boldPart, annFontSize, 'uiSemiBold');
+              primitives.push(
+                {
+                  type: 'text',
+                  x: leftEdgeX,
+                  y: annY,
+                  text: boldPart,
+                  font: 'uiSemiBold',
+                  fontSize: annFontSize,
+                  color: BLACK,
+                  align: 'left',
+                },
+                {
+                  type: 'text',
+                  x: leftEdgeX + boldW,
+                  y: annY,
+                  text: trailPart,
+                  font: 'uiMedium',
+                  fontSize: annFontSize,
+                  color: MUTED,
+                  align: 'left',
+                },
+              );
+            } else if (directive) {
+              primitives.push({
+                type: 'text',
+                x: textDrawX,
+                y: annY,
+                text: ann.text,
+                font: 'uiSemiBold',
+                fontSize: annFontSize,
+                color: BLACK,
+                align: textAlign,
+              });
+            } else {
+              primitives.push({
+                type: 'text',
+                x: textDrawX,
+                y: annY,
+                text: ann.text,
+                font: 'uiMedium',
+                fontSize: annFontSize,
+                color: MUTED,
+                align: textAlign,
+              });
+            }
+
+            annBoxes.push({
+              annotationId: ann.id,
+              measureIndex: mIdx,
+              x: leftEdgeX - 2,
+              y: annY - 16,
+              width: w,
+              height: 19,
+              position: ann.position,
+              text: ann.text,
+            });
+          });
+        }
+
+        // Tablature-style rhythmic notation (Ctrl+R · stems + beams, no noteheads, inverted when below)
+        const rhythmBoxes: RhythmHitBox[] = [];
+        if (m.rhythmAnnotations && m.rhythmAnnotations.length > 0) {
+          let rhyAboveIdx = 0;
+          let rhyBelowIdx = 0;
+          m.rhythmAnnotations.forEach((rhy) => {
+            if (!rhy.events || rhy.events.length === 0) return;
+            const isBelow = rhy.position === 'below';
+            const rStack = isBelow ? rhyBelowIdx++ : rhyAboveIdx++;
+            // Positioned snugly next to its measure (above or below) for unambiguous visual anchoring
+            const yTop = isBelow
+              ? barBottomY + 0.5 + belowAnnCount * 14.5 + rStack * 17.0
+              : barTopY - (hasSecChords ? 33.0 : 16.5) - aboveAnnCount * 14.0 - rStack * 17.0;
+            const startX = isBelow ? innerX : Math.max(innerX, aboveSymbolClearX);
+            const maxW = Math.max(26, barRightX - startX - 2);
+
+            const rhyPrims: RenderPrimitive[] = [];
+            const box = renderRhythmAnnotationPrimitives(
+              rhy,
+              startX,
+              yTop,
+              maxW,
+              rhyPrims,
+              getEffectiveTimeSignature(measures, song.meta.timeSignature, mIdx),
+            );
+            if (!box) return;
+
+            if (!isBelow) {
+              rowVoltaObstacles.push({
+                x1: box.x,
+                x2: box.x + box.width,
+                y1: box.y - 1.5,
+                y2: box.y + box.height + 1.0,
+              });
+              primitives.push({
+                type: 'rect',
+                x: box.x - 1.5,
+                y: box.y - 1.5,
+                width: box.width + 3,
+                height: box.height + 2.5,
+                fill: '#ffffff',
+              });
+            }
+
+            primitives.push(...rhyPrims);
+            rhythmBoxes.push({
+              rhythmId: rhy.id,
+              measureIndex: mIdx,
+              x: box.x - 1.5,
+              y: box.y - 1.5,
+              width: box.width + 3,
+              height: box.height + 3,
+              position: rhy.position,
+            });
+          });
+        }
+
+        if (activeVolta !== undefined && m.rightBarline === 'repeat-end') {
+          flushVolta(barRightX);
+        }
+
+        measureBoxes.push({
+          measureIndex: mIdx,
+          systemIndex: localRowIdx,
+          x: barX,
+          y: barTopY,
+          width: barWidth,
+          height: barHeight,
+          nominalBarWidth,
+          rightNeighborMeasureIndex: nextMIdx,
+          slots: slotBoxes,
+          annotations: annBoxes,
+          rhythmBoxes,
+          navJumpBox,
+        });
+      });
+
+      if (activeVolta !== undefined) {
+        flushVolta(runningX);
+      }
+
+      // Emit Volta brackets BEFORE row symbols/text, with horizontal line interrupted around every colliding
+      // symbol/text bounding box (To Coda, Coda, Segno, D.S., Fine, annotations, section badges, etc.)!
+      if (rowVoltaSpans.length > 0) {
+        const vy = barTopY - 14.5;
+        const voltaPrimitives: RenderPrimitive[] = [];
+        const pad = 3.5;
+
+        for (const span of rowVoltaSpans) {
+          const vxStart = span.x1 + 1.5;
+          const vxEnd = span.x2 - 2;
+          voltaPrimitives.push(
+            { type: 'line', x1: vxStart, y1: vy + 9, x2: vxStart, y2: vy, strokeWidth: 1.35, color: BLACK },
+            {
+              type: 'text',
+              x: span.x1 + 5.0,
+              y: vy + 12.0,
+              text: `${span.volta}.`,
+              font: 'uiSemiBold',
+              fontSize: 13,
+              color: BLACK,
+              align: 'left',
+            },
+          );
+
+          // Subtract any obstacle intervals overlapping [vy - 2, vy + 2]
+          const cuts = rowVoltaObstacles
+            .filter((o) => o.y1 <= vy + 2 && o.y2 >= vy - 2)
+            .map((o) => [Math.max(vxStart, o.x1 - pad), Math.min(vxEnd, o.x2 + pad)] as [number, number])
+            .filter(([a, b]) => b > a)
+            .sort((a, b) => a[0] - b[0]);
+
+          const mergedCuts: Array<[number, number]> = [];
+          for (const c of cuts) {
+            const last = mergedCuts[mergedCuts.length - 1];
+            if (last && c[0] <= last[1]) {
+              last[1] = Math.max(last[1], c[1]);
+            } else {
+              mergedCuts.push([c[0], c[1]]);
+            }
+          }
+
+          let cursorX = vxStart;
+          for (const [cutA, cutB] of mergedCuts) {
+            if (cutA - cursorX >= 1.5) {
+              voltaPrimitives.push({
+                type: 'line',
+                x1: cursorX,
+                y1: vy,
+                x2: cutA,
+                y2: vy,
+                strokeWidth: 1.15,
+                color: BLACK,
+              });
+            }
+            cursorX = Math.max(cursorX, cutB);
+          }
+          if (vxEnd - cursorX >= 1.5) {
+            voltaPrimitives.push({
+              type: 'line',
+              x1: cursorX,
+              y1: vy,
+              x2: vxEnd,
+              y2: vy,
+              strokeWidth: 1.15,
+              color: BLACK,
+            });
+          }
+        }
+
+        primitives.splice(rowPrimitivesStartIdx, 0, ...voltaPrimitives);
+      }
+
+      cursorY += baseRowHeight;
+    });
+
+    pages.push({
+      pageIndex,
+      width: PAGE_WIDTH,
+      height: PAGE_HEIGHT,
+      primitives,
+      measureBoxes,
+    });
+  });
+
+  return {
+    width: PAGE_WIDTH,
+    height: PAGE_HEIGHT,
+    pages,
+  };
+}

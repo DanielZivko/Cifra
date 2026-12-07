@@ -1,0 +1,10 @@
+{
+  "name": "Cifra — Editor Ultra-Rápido de Cifras",
+  "short_name": "Cifra",
+  "description": "Editor multiplataforma de cifras estilo iReal Pro com áudio integrado, sincronia por batida, reconhecimento de padrões, PDF vetorial e MusicXML.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#2f2f2f",
+  "theme_color": "#2f2f2f",
+  "icons": []
+}

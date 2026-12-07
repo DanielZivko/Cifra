@@ -1,0 +1,168 @@
+export type ChordStyle = 'ireal' | 'mpb' | 'literal';
+
+export type LeftBarline = 'single' | 'double' | 'repeat-start' | 'invisible';
+export type RightBarline = 'single' | 'double' | 'final' | 'repeat-end' | 'invisible';
+
+export type NavMarker =
+  | 'segno'
+  | 'coda'
+  | 'to-coda'
+  | 'ds'
+  | 'dc'
+  | 'ds-al-coda'
+  | 'dc-al-coda'
+  | 'ds-al-fine'
+  | 'dc-al-fine'
+  | 'fine'
+  | 'end';
+
+export interface TimeSignature {
+  beats: number;
+  beatType: number;
+}
+
+export interface TextAnnotation {
+  id: string;
+  beat?: number;
+  text: string;
+  position: 'above' | 'below';
+}
+
+export type RhythmDuration = 'whole' | 'half' | 'quarter' | 'eighth' | 'sixteenth';
+
+export interface RhythmEvent {
+  id: string;
+  duration: RhythmDuration;
+  isRest?: boolean;
+  dotted?: boolean;
+  tieToNext?: boolean;
+}
+
+export interface RhythmAnnotation {
+  id: string;
+  position: 'above' | 'below';
+  events: RhythmEvent[];
+}
+
+export interface BeatSlot {
+  id: string;
+  /** 1-based beat position inside the measure (e.g. 1, 1.5, 2, 3, 4) */
+  beat: number;
+  /** Free-form user text — accepts literally any characters without blocking */
+  rawText: string;
+  /** Optional iReal Pro alternate / secondary chord rendered directly above this beat slot */
+  secondaryChord?: string;
+  fermata?: boolean;
+  /** Diamond / ring-out / sustained hit cue */
+  diamond?: boolean;
+  /** Rhythmic break / hit arrows from the 4x8 palette (1, 2, or 3 arrows) */
+  breakHit?: 1 | 2 | 3;
+  small?: boolean;
+}
+
+export interface Measure {
+  id: string;
+  section?: string;
+  leftBarline?: LeftBarline;
+  rightBarline?: RightBarline;
+  repeatCount?: number;
+  volta?: 1 | 2 | 3 | 4;
+  navMarkers?: NavMarker[];
+  /** Optional jump repeat count for D.S. / D.C. markers (2x, 3x, 4x, etc.; default 1x when omitted) */
+  navRepeatCount?: number;
+  /** Optional vertical placement for D.S. / D.C. jump labels (default 'above') */
+  navJumpPosition?: 'above' | 'below';
+  repeatSymbol?: 'one-bar' | 'two-bar';
+  /** Optional mid-song time signature change starting at this measure */
+  timeSignature?: TimeSignature;
+  /** Optional custom horizontal width multiplier for this specific measure (default 1.0) */
+  widthScale?: number;
+  /** Optional extra vertical spacing above the system row containing this measure (↓=1, ↓↓=2, ↓↓↓=3) */
+  spaceAbove?: 1 | 2 | 3;
+  /** Optional explicit line break after this measure */
+  lineBreakAfter?: boolean;
+  slots: BeatSlot[];
+  annotations: TextAnnotation[];
+  /** Optional tablature-style rhythmic notation (stems + beams, no noteheads) above or below the measure */
+  rhythmAnnotations?: RhythmAnnotation[];
+}
+
+export interface BeatSyncMap {
+  mode: 'per-beat' | 'per-bar';
+  /** Index into the unrolled playback sequence of measures */
+  anchorUnrolledIndex: number;
+  /** 1-based beat index inside the anchor measure */
+  anchorBeat: number;
+  /** Compensation for human tap reaction latency in ms */
+  latencyOffsetMs: number;
+  /** Sorted timestamps in milliseconds corresponding to each recorded tap */
+  timestampsMs: number[];
+}
+
+export interface AudioLinkConfig {
+  sourceType: 'youtube' | 'spotify' | 'local';
+  url: string;
+  videoId?: string;
+  spotifyId?: string;
+  spotifyTitle?: string;
+  spotifyArtist?: string;
+  resolvedYoutubeId?: string;
+  localFileName?: string;
+  /** Unique ID for the persisted local audio file linked to this song */
+  localAudioId?: string;
+  syncMap?: BeatSyncMap;
+}
+
+export interface SongMeta {
+  title: string;
+  composer: string;
+  arranger: string;
+  genre: string;
+  /** Optional explicit written key label (e.g. 'C', 'Am', 'Bb'); auto-detected when omitted */
+  key?: string;
+  /** Optional song tempo in beats per minute (BPM) */
+  bpm?: number;
+  timeSignature: TimeSignature;
+  barsPerSystem: number;
+  /** Global horizontal measure width multiplier (default 1.0, range 0.55..1.8) */
+  measureWidthScale?: number;
+  chordStyle: ChordStyle;
+  autoCapitalize: boolean;
+  breakOnSection: boolean;
+}
+
+export interface SongDocument {
+  id: string;
+  setlistId: string;
+  order: number;
+  meta: SongMeta;
+  measures: Measure[];
+  audio?: AudioLinkConfig;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SetlistEntry {
+  songId: string;
+  /** Optional key override within this playlist only (never alters the original written chart) */
+  targetKey?: string;
+}
+
+export interface Setlist {
+  id: string;
+  name: string;
+  order: number;
+  collapsed?: boolean;
+  /** Ordered song memberships and per-playlist key overrides */
+  entries?: SetlistEntry[];
+}
+
+export interface CursorPosition {
+  measureIndex: number;
+  slotIndex: number;
+}
+
+export interface SelectionRange {
+  startMeasure: number;
+  endMeasure: number;
+}

@@ -1,0 +1,360 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Headphones, Music, X } from 'lucide-react';
+import { useCifraStore } from './store/useCifraStore';
+import { CifraAudioController } from './audio/audioController';
+import {
+  attachLocalAudioFileToActiveSong,
+  isSupportedAudioFile,
+} from './audio/localAudioPersistence';
+import { useKeyEngine } from './ui/keyboard/useKeyEngine';
+import { Sidebar } from './ui/components/Sidebar';
+import { Toolbar } from './ui/components/Toolbar';
+import { Inspector } from './ui/components/Inspector';
+import { PlayerDock } from './ui/components/PlayerDock';
+import { StageViewBar } from './ui/components/StageViewBar';
+import { UpdateCheckButton } from './ui/components/UpdateCheckButton';
+import { SheetCanvas } from './ui/sheet/SheetCanvas';
+import {
+  CommandPaletteModal,
+  MobileChordBar,
+  PatternCompactorModal,
+} from './ui/components/Modals';
+
+function isDesktopViewport(): boolean {
+  if (typeof window === 'undefined') return true;
+  return window.innerWidth >= 768;
+}
+
+export const App: React.FC = () => {
+  const initLibrary = useCifraStore((s) => s.initLibrary);
+  const focusMode = useCifraStore((s) => s.focusMode);
+  const stageTransposeSemitones = useCifraStore((s) => s.stageTransposeSemitones);
+  const stagePreferFlat = useCifraStore((s) => s.stagePreferFlat);
+  const sidebarOpen = useCifraStore((s) => s.sidebarOpen);
+  const inspectorOpen = useCifraStore((s) => s.inspectorOpen);
+  const toastMessage = useCifraStore((s) => s.toastMessage);
+
+  const audioRef = useRef<CifraAudioController | null>(null);
+  const dragDepthRef = useRef(0);
+  const [draggingAudio, setDraggingAudio] = useState(false);
+  // Default open on desktop in Visualization Mode; collapsed slide-over drawer on mobile phones
+  const [stageSidebarOpen, setStageSidebarOpen] = useState<boolean>(() => isDesktopViewport());
+  const [mobileDrawer, setMobileDrawer] = useState<'sidebar' | 'inspector' | null>(null);
+  const [mobilePlayerOpen, setMobilePlayerOpen] = useState(false);
+
+  useEffect(() => {
+    if (focusMode) {
+      setStageSidebarOpen(isDesktopViewport());
+      setMobileDrawer(null);
+    }
+  }, [focusMode]);
+
+  if (!audioRef.current) {
+    audioRef.current = new CifraAudioController({
+      onTimeUpdate: (timeMs, durationMs) => {
+        const st = useCifraStore.getState();
+        st.updateAudioRuntime({ currentTimeMs: timeMs, durationMs });
+        st.syncFollowTime(timeMs);
+      },
+      onPlayStateChange: (isPlaying) => {
+        const st = useCifraStore.getState();
+        st.updateAudioRuntime({ isPlaying });
+        if (isPlaying && audioRef.current) {
+          const nowMs = audioRef.current.getCurrentTimeMs();
+          st.updateAudioRuntime({ currentTimeMs: nowMs });
+          st.syncFollowTime(nowMs, true);
+        }
+      },
+      onReady: (durationMs) => {
+        useCifraStore.getState().updateAudioRuntime({ durationMs, ready: true, error: null });
+      },
+      onError: (error) => {
+        useCifraStore.getState().updateAudioRuntime({ error, isPlaying: false });
+      },
+    });
+  }
+
+  useEffect(() => {
+    if (!useCifraStore.getState().initialized) {
+      void initLibrary();
+    }
+    return () => {
+      audioRef.current?.dispose();
+    };
+  }, [initLibrary]);
+
+  // Global ultra-fast keyboard engine
+  useKeyEngine(audioRef.current);
+
+  // Global window Drag & Drop for attaching local audio files directly to the active song
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDraggingAudio(true);
+    };
+
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy';
+      }
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) {
+        setDraggingAudio(false);
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setDraggingAudio(false);
+
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      const st = useCifraStore.getState();
+
+      const bundleFile = files.find((f) => /\.(cifra|json)$/i.test(f.name));
+      if (bundleFile) {
+        void bundleFile
+          .text()
+          .then((text) => st.importCifraBundle(text))
+          .catch((err) =>
+            st.showToast(err instanceof Error ? err.message : 'Erro ao importar .cifra.'),
+          );
+        return;
+      }
+
+      const audioFile = files.find(isSupportedAudioFile);
+
+      if (!audioFile) {
+        if (files.length > 0) {
+          st.showToast('Formato não suportado. Arraste um arquivo de áudio (MP3, WAV, M4A, FLAC, OGG).');
+        }
+        return;
+      }
+
+      const activeTitle = st.getActiveSong().meta.title.trim() || 'Sem Título';
+      void attachLocalAudioFileToActiveSong(audioFile, audioRef.current).then(() => {
+        const updatedTitle = useCifraStore.getState().getActiveSong().meta.title.trim() || activeTitle;
+        useCifraStore.getState().showToast(`Áudio "${audioFile.name}" vinculado a "${updatedTitle}"!`);
+      });
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, []);
+
+  const dropOverlay = draggingAudio ? (
+    <div
+      data-testid="audio-drop-overlay"
+      className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs"
+    >
+      <div className="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-amber-400 bg-[#252525]/95 px-8 py-6 text-center shadow-2xl">
+        <Music className="h-9 w-9 text-amber-400" />
+        <div className="text-sm font-semibold text-neutral-100">
+          Solte o arquivo de áudio aqui
+        </div>
+        <div className="text-xs text-neutral-300">
+          Será vinculado à música{' '}
+          <strong className="text-amber-300">
+            {useCifraStore.getState().getActiveSong().meta.title.trim() || 'Sem Título'}
+          </strong>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
+  // Read-Only Visualization / Stage Mode: fit-to-screen cropped chord sheet + toggleable left songs/setlists drawer + minimalist bottom stage bar + discreet top-right update button!
+  if (focusMode) {
+    return (
+      <div className="relative flex h-[100dvh] w-screen flex-col gap-2 sm:gap-3 bg-[#262626] p-2 sm:p-3 overflow-hidden select-none">
+        <div className="relative flex min-h-0 flex-1 gap-3">
+          {/* Setlists panel: docked left on desktop (default open), slide-over drawer on mobile phones */}
+          {stageSidebarOpen && (
+            <div
+              data-testid="stage-sidebar-panel"
+              className="fixed inset-0 z-40 flex md:static md:inset-auto md:z-auto md:h-full md:shrink-0"
+            >
+              <div
+                className="absolute inset-0 bg-black/60 backdrop-blur-[1px] md:hidden"
+                onClick={() => setStageSidebarOpen(false)}
+              />
+              <div className="relative z-10 flex h-full max-w-[84vw] p-2 md:max-w-none md:p-0">
+                <Sidebar />
+                <button
+                  type="button"
+                  aria-label="Fechar lista de músicas"
+                  onClick={() => setStageSidebarOpen(false)}
+                  className="ml-1.5 mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15 md:hidden"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <main className="relative flex min-w-0 flex-1 items-center justify-center overflow-hidden rounded-2xl bg-[#303030] p-1.5 sm:p-2">
+            {/* Discreet top-right GitHub update checker */}
+            <div className="absolute right-2.5 top-2.5 z-30">
+              <UpdateCheckButton variant="floating" />
+            </div>
+
+            <SheetCanvas
+              audioController={audioRef.current}
+              readOnly
+              transposeSemitones={stageTransposeSemitones}
+              preferFlat={stagePreferFlat}
+            />
+          </main>
+        </div>
+
+        <StageViewBar
+          sidebarOpen={stageSidebarOpen}
+          onToggleSidebar={() => setStageSidebarOpen((v) => !v)}
+        />
+        {dropOverlay}
+        {toastMessage && (
+          <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#1e1e1e]/95 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-xl ring-1 ring-amber-400/35 backdrop-blur">
+            {toastMessage}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-[100dvh] w-screen flex-col gap-2 sm:gap-3 bg-[#545454] p-2 sm:p-3 overflow-hidden select-none">
+      {/* Main 3-column workspace (desktop) / collapsible slide-over drawers (mobile/Android) */}
+      <div className="flex min-h-0 flex-1 gap-3">
+        {/* Left Sidebar: Músicas / Setlists (Desktop) */}
+        {!focusMode && sidebarOpen && (
+          <div className="hidden md:flex h-full">
+            <Sidebar />
+          </div>
+        )}
+
+        {/* Center Column: Top Toolbar + White Sheet Canvas Container */}
+        <div className="flex min-w-0 flex-1 flex-col gap-2 sm:gap-3">
+          <Toolbar
+            onOpenMobileSidebar={() => setMobileDrawer('sidebar')}
+            onOpenMobileInspector={() => setMobileDrawer('inspector')}
+          />
+
+          <main className="relative flex-1 overflow-auto rounded-2xl bg-[#383838] p-1.5 sm:p-2 shadow-inner">
+            <SheetCanvas audioController={audioRef.current} />
+          </main>
+        </div>
+
+        {/* Right Inspector: Metadata + 4x8 iReal Symbol Palette (Desktop) */}
+        {!focusMode && inspectorOpen && (
+          <div className="hidden lg:flex h-full">
+            <Inspector />
+          </div>
+        )}
+      </div>
+
+      {/* Mobile/Tablet Slide-Over Drawers for Sidebar & Inspector */}
+      {mobileDrawer && (
+        <div className="fixed inset-0 z-40 flex" data-testid={`mobile-drawer-${mobileDrawer}`}>
+          <div
+            className="absolute inset-0 bg-black/60 backdrop-blur-[1px]"
+            onClick={() => setMobileDrawer(null)}
+          />
+          {mobileDrawer === 'sidebar' ? (
+            <div className="relative z-10 flex h-full max-w-[86vw] p-2">
+              <Sidebar />
+              <button
+                type="button"
+                aria-label="Fechar painel lateral"
+                onClick={() => setMobileDrawer(null)}
+                className="ml-1.5 mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          ) : (
+            <div className="relative z-10 ml-auto flex h-full max-w-[90vw] p-2">
+              <button
+                type="button"
+                aria-label="Fechar inspetor"
+                onClick={() => setMobileDrawer(null)}
+                className="mr-1.5 mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15"
+              >
+                <X className="h-4 w-4" />
+              </button>
+              <Inspector />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Touch Chord Keyboard on narrow mobile/Android viewports */}
+      <MobileChordBar />
+
+      {/* Mobile collapsible Audio Player toggle bar (< md); always expanded on desktop (>= md) */}
+      <div className="md:hidden">
+        {!mobilePlayerOpen ? (
+          <button
+            type="button"
+            data-testid="mobile-player-toggle"
+            onClick={() => setMobilePlayerOpen(true)}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#343434] py-1.5 text-xs font-medium text-neutral-200 shadow-inner ring-1 ring-white/10"
+          >
+            <Headphones className="h-3.5 w-3.5 text-amber-300" />
+            <span>Expandir Áudio &amp; Sincronia</span>
+          </button>
+        ) : (
+          <div className="space-y-1">
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setMobilePlayerOpen(false)}
+                className="rounded-lg bg-[#2b2b2b] px-2 py-0.5 text-[10.5px] text-neutral-300"
+              >
+                Recolher áudio ▾
+              </button>
+            </div>
+            <PlayerDock audioController={audioRef.current} />
+          </div>
+        )}
+      </div>
+
+      {/* Desktop Bottom Audio Player & Beat Sync Dock */}
+      <div className="hidden md:block">
+        <PlayerDock audioController={audioRef.current} />
+      </div>
+
+      {/* Modals & Overlays */}
+      <PatternCompactorModal />
+      <CommandPaletteModal />
+      {dropOverlay}
+
+      {/* Subtle Toast Notifications */}
+      {toastMessage && (
+        <div className="pointer-events-none fixed bottom-24 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#1e1e1e]/95 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-xl ring-1 ring-amber-400/35 backdrop-blur">
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;

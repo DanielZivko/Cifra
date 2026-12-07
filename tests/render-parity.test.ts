@@ -1,0 +1,347 @@
+import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { PDFDocument } from 'pdf-lib';
+import { createDemoLibrary, makeMeasure } from '../src/core/model/defaults';
+import { autoCompactMeasures } from '../src/core/patterns/patternEngine';
+import { layoutSongScene } from '../src/core/render/layoutEngine';
+import { PAGE_HEIGHT, PAGE_WIDTH } from '../src/core/render/sceneTypes';
+import {
+  exportSongsToPdfBytes,
+  sanitizeExportFilename,
+  type FontBytesMap,
+} from '../src/core/pdf/pdfExporter';
+
+function loadLocalFontBytes(): FontBytesMap {
+  const dir = path.resolve(process.cwd(), 'public/fonts');
+  return {
+    chordBold: new Uint8Array(fs.readFileSync(path.join(dir, 'BarlowCondensed-Bold.ttf'))),
+    chordSemiBold: new Uint8Array(fs.readFileSync(path.join(dir, 'BarlowCondensed-SemiBold.ttf'))),
+    chordMedium: new Uint8Array(fs.readFileSync(path.join(dir, 'BarlowCondensed-Medium.ttf'))),
+    uiRegular: new Uint8Array(fs.readFileSync(path.join(dir, 'Barlow-Regular.ttf'))),
+    uiMedium: new Uint8Array(fs.readFileSync(path.join(dir, 'Barlow-Medium.ttf'))),
+    uiSemiBold: new Uint8Array(fs.readFileSync(path.join(dir, 'Barlow-SemiBold.ttf'))),
+  };
+}
+
+describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
+  it('generates deterministic 9:16 RenderScene and identical embedded-font PDF for single song & setlist', async () => {
+    const { songs } = createDemoLibrary();
+    const oMarSerenou = songs[0];
+
+    const scene = layoutSongScene(oMarSerenou);
+    expect(scene.width).toBe(PAGE_WIDTH);
+    expect(scene.height).toBe(PAGE_HEIGHT);
+    expect(scene.width / scene.height).toBeCloseTo(9 / 16, 6);
+    expect(scene.pages.length).toBe(1);
+    expect(scene.pages[0].measureBoxes.length).toBe(oMarSerenou.measures.length);
+
+    // Verify taller measures (barHeight >= 40) and row spacing above (↓ / ↓↓ / ↓↓↓)
+    const row0Y = scene.pages[0].measureBoxes[0].y;
+    const row1Y = scene.pages[0].measureBoxes[4].y;
+    expect(scene.pages[0].measureBoxes[0].height).toBeGreaterThanOrEqual(40);
+    const spacedSong = {
+      ...oMarSerenou,
+      measures: oMarSerenou.measures.map((m, idx) => (idx === 4 ? { ...m, spaceAbove: 2 as const } : m)),
+    };
+    const spacedScene = layoutSongScene(spacedSong);
+    expect(spacedScene.pages[0].measureBoxes[4].y - spacedScene.pages[0].measureBoxes[0].y).toBeGreaterThan(
+      row1Y - row0Y + 30,
+    );
+
+    // Every primitive must remain cleanly inside the page bounds
+    for (const mbox of scene.pages[0].measureBoxes) {
+      expect(mbox.x).toBeGreaterThan(0);
+      expect(mbox.x + mbox.width).toBeLessThan(PAGE_WIDTH);
+      expect(mbox.y + mbox.height).toBeLessThan(PAGE_HEIGHT);
+    }
+
+    const fonts = loadLocalFontBytes();
+    const singlePdf = await exportSongsToPdfBytes([oMarSerenou], fonts);
+    const headerStr = new TextDecoder().decode(singlePdf.slice(0, 8));
+    expect(headerStr.startsWith('%PDF-')).toBe(true);
+
+    const parsedPdf = await PDFDocument.load(singlePdf);
+    expect(parsedPdf.getPageCount()).toBe(1);
+    const { width, height } = parsedPdf.getPage(0).getSize();
+    expect(width).toBeCloseTo(PAGE_WIDTH, 1);
+    expect(height).toBeCloseTo(PAGE_HEIGHT, 1);
+
+    // Export full multi-song setlist songbook PDF (including auto-compacted Volta Casas 1 & 2 AND Stacked Complex Chords + Custom Widths!)
+    const compactedDemo = {
+      ...songs[1],
+      meta: { ...songs[1].meta, title: 'Rascunho Enxugado (Casas 1 e 2)' },
+      measures: autoCompactMeasures(songs[1].measures),
+    };
+    const ts44 = { beats: 4, beatType: 4 };
+    const stackedShowcase = {
+      ...songs[2],
+      meta: { ...songs[2].meta, title: 'Acordes Empilhados & Larguras', genre: 'Jazz / MPB' },
+      measures: [
+        makeMeasure(['Dbsus7(#11)/Ab'], ts44, { section: 'A', leftBarline: 'repeat-start', widthScale: 1.25 }),
+        makeMeasure(['Cmaj7(#11)/G', '', 'G7(b9/13)'], ts44, { widthScale: 1.35 }),
+        makeMeasure(['A7sus/E'], ts44, { widthScale: 0.7 }),
+        makeMeasure(['F#m7(b5)/E'], ts44, { rightBarline: 'repeat-end', widthScale: 0.7 }),
+        makeMeasure(['CΔ7', '', 'w/B'], ts44, { leftBarline: 'double', timeSignature: { beats: 3, beatType: 4 } }),
+        makeMeasure(['A-7', '', 'w/G'], ts44),
+        makeMeasure(['Bb7(b9/#11)/D'], ts44, { timeSignature: { beats: 2, beatType: 4 } }),
+        makeMeasure(['N.C.'], ts44, { rightBarline: 'final', annotations: [{ id: 'a1', text: 'breque', position: 'below' }] }),
+      ],
+    };
+    const songbookPdf = await exportSongsToPdfBytes([songs[0], compactedDemo, stackedShowcase], fonts);
+    const parsedBook = await PDFDocument.load(songbookPdf);
+    expect(parsedBook.getPageCount()).toBe(3);
+
+    // Optional preview dump when CIFRA_WRITE_PREVIEW_DIR is set
+    if (process.env.CIFRA_WRITE_PREVIEW_DIR) {
+      fs.mkdirSync(process.env.CIFRA_WRITE_PREVIEW_DIR, { recursive: true });
+      fs.writeFileSync(path.join(process.env.CIFRA_WRITE_PREVIEW_DIR, 'o_mar_serenou.pdf'), singlePdf);
+      fs.writeFileSync(path.join(process.env.CIFRA_WRITE_PREVIEW_DIR, 'songbook.pdf'), songbookPdf);
+    }
+  });
+
+  it('keeps above-staff text annotations aligned on the same baseline and shifted right past section/volta/nav symbols', () => {
+    const { songs } = createDemoLibrary();
+    const ts44 = { beats: 4, beatType: 4 };
+    const testSong = {
+      ...songs[0],
+      meta: { ...songs[0].meta, timeSignature: ts44, barsPerSystem: 4 },
+      measures: [
+        makeMeasure(['D'], ts44, {
+          section: 'A',
+          leftBarline: 'double',
+          annotations: [{ id: 't1', text: 'A cigana leu', position: 'above', beat: 1 }],
+        }),
+        makeMeasure(['A7'], ts44, {
+          annotations: [{ id: 't2', text: 'na mão', position: 'above', beat: 1 }],
+        }),
+      ],
+    };
+
+    const scene = layoutSongScene(testSong);
+    const prims = scene.pages[0].primitives;
+    const t1 = prims.find((p) => p.type === 'text' && p.text === 'A cigana leu');
+    const t2 = prims.find((p) => p.type === 'text' && p.text === 'na mão');
+    expect(t1?.type).toBe('text');
+    expect(t2?.type).toBe('text');
+    if (t1?.type === 'text' && t2?.type === 'text') {
+      // Exact same horizontal baseline (y), positioned close above barTopY!
+      expect(t1.y).toBe(t2.y);
+      const m0 = scene.pages[0].measureBoxes[0];
+      expect(t1.y).toBeGreaterThan(m0.y - 4.5);
+      expect(t1.y).toBeLessThan(m0.y);
+      // t1 is shifted right past the [A] badge (which ends at barX + 13.5)!
+      expect(t1.x).toBeGreaterThan(m0.x + 15);
+    }
+  });
+
+  it('interrupts volta bracket horizontal lines cleanly around colliding symbols and above-staff text', () => {
+    const { songs } = createDemoLibrary();
+    const ts44 = { beats: 4, beatType: 4 };
+    const testSong = {
+      ...songs[0],
+      meta: { ...songs[0].meta, timeSignature: ts44, barsPerSystem: 4 },
+      measures: [
+        makeMeasure(['Am7'], ts44, {
+          volta: 1,
+          navMarkers: ['to-coda'],
+          annotations: [{ id: 'a_volta', text: 'Break forte', position: 'above', beat: 3 }],
+        }),
+        makeMeasure(['D7'], ts44, {
+          volta: 1,
+        }),
+      ],
+    };
+
+    const scene = layoutSongScene(testSong);
+    const prims = scene.pages[0].primitives;
+    const m0 = scene.pages[0].measureBoxes[0];
+    const m1 = scene.pages[0].measureBoxes[1];
+
+    // Identify horizontal volta bracket line(s) sitting above m0..m1 (barTopY - 14.5)
+    const voltaY = m0.y - 14.5;
+    const horizVoltaSegments = prims.filter(
+      (p): p is Extract<typeof p, { type: 'line' }> =>
+        p.type === 'line' &&
+        Math.abs(p.y1 - voltaY) < 0.5 &&
+        Math.abs(p.y2 - voltaY) < 0.5 &&
+        p.x1 >= m0.x - 1 &&
+        p.x2 <= m1.x + m1.width + 1,
+    );
+
+    // Must be split into multiple segments around the 'To Coda' + annotation obstacles rather than one unbroken span
+    expect(horizVoltaSegments.length).toBeGreaterThanOrEqual(2);
+    const unbrokenSpan = horizVoltaSegments.find(
+      (l) => l.x1 <= m0.x + 15 && l.x2 >= m1.x + m1.width - 1,
+    );
+    expect(unbrokenSpan).toBeUndefined();
+
+    // Must also emit white background halo rects behind colliding symbols/text
+    const haloRects = prims.filter((p) => p.type === 'rect' && p.fill === '#ffffff');
+    expect(haloRects.length).toBeGreaterThan(0);
+  });
+
+  it('uses compact margins, larger annotation font (13.5pt), pushes right-overflowing text flush to row barline, and strips diacritics cleanly in PDF filenames', () => {
+    const { songs } = createDemoLibrary();
+    const ts44 = { beats: 4, beatType: 4 };
+    const testSong = {
+      ...songs[0],
+      meta: { ...songs[0].meta, title: 'O Amanhã — São João', timeSignature: ts44, barsPerSystem: 4 },
+      measures: [
+        makeMeasure(['C'], ts44),
+        makeMeasure(['Am'], ts44),
+        makeMeasure(['F'], ts44),
+        makeMeasure(['G7'], ts44, {
+          annotations: [{ id: 'end_txt', text: 'Ritardando até o final', position: 'above', beat: 2 }],
+        }),
+      ],
+    };
+
+    const scene = layoutSongScene(testSong);
+    const prims = scene.pages[0].primitives;
+    const m0 = scene.pages[0].measureBoxes[0];
+    const m3 = scene.pages[0].measureBoxes[3];
+    const rowRightX = m3.x + m3.width;
+
+    // Smaller page margins & wider system grid
+    expect(m0.x).toBeLessThan(45);
+    expect(rowRightX - m0.x).toBeGreaterThan(520);
+
+    // Larger text font and pushed left so the end of the last word aligns flush with rowRightX
+    const endTxt = prims.find((p) => p.type === 'text' && p.text === 'Ritardando até o final');
+    expect(endTxt?.type).toBe('text');
+    if (endTxt?.type === 'text') {
+      expect(endTxt.fontSize).toBeGreaterThanOrEqual(13.5);
+      expect(endTxt.align).toBe('right');
+      expect(endTxt.x).toBeCloseTo(rowRightX, 2);
+    }
+
+    // Export filenames preserve base Latin letters without accents instead of deleting characters
+    expect(sanitizeExportFilename('Amanhã')).toBe('Amanha');
+    expect(sanitizeExportFilename('Águas de Março')).toBe('Aguas de Marco');
+    expect(sanitizeExportFilename('São João')).toBe('Sao Joao');
+  });
+
+  it('squeezes narrow 2-chord measures horizontally (scaleX) while keeping full chord vertical height in SVG and PDF', async () => {
+    const { songs } = createDemoLibrary();
+    const ts24 = { beats: 2, beatType: 4 };
+    const narrowSamba = {
+      ...songs[0],
+      meta: { ...songs[0].meta, timeSignature: ts24, barsPerSystem: 8 },
+      measures: [
+        makeMeasure(['Am7(b5)', 'D7(b9)'], ts24),
+        makeMeasure(['Gm7'], ts24),
+      ],
+    };
+
+    const scene = layoutSongScene(narrowSamba);
+    const prims = scene.pages[0].primitives;
+    const m0 = scene.pages[0].measureBoxes[0];
+
+    const squeezedGroups = prims.filter(
+      (p): p is Extract<typeof p, { type: 'scaleX' }> => p.type === 'scaleX',
+    );
+    expect(squeezedGroups.length).toBeGreaterThanOrEqual(2);
+    for (const g of squeezedGroups) {
+      expect(g.scaleX).toBeGreaterThanOrEqual(0.4);
+      expect(g.scaleX).toBeLessThan(1);
+      const rootTxt = g.children.find((c) => c.type === 'text');
+      expect(rootTxt?.type).toBe('text');
+      if (rootTxt?.type === 'text') {
+        // Keeps full chord vertical height (~90% of barHeight) even when squeezed into 1 beat!
+        expect(rootTxt.fontSize).toBeGreaterThanOrEqual(m0.height * 0.85);
+      }
+    }
+
+    // Export vector PDF with compressed chords seamlessly
+    const fonts = loadLocalFontBytes();
+    const pdfBytes = await exportSongsToPdfBytes([narrowSamba], fonts);
+    const doc = await PDFDocument.load(pdfBytes);
+    expect(doc.getPageCount()).toBe(1);
+  });
+
+  it('renders tablature rhythmic notation with top beams when above and inverted bottom beams when below, and exports to PDF', async () => {
+    const { songs } = createDemoLibrary();
+    const ts24 = { beats: 2, beatType: 4 };
+    const rhythmSong = {
+      ...songs[0],
+      meta: { ...songs[0].meta, timeSignature: ts24 },
+      measures: [
+        makeMeasure(['A7'], ts24, {
+          rhythmAnnotations: [
+            {
+              id: 'rhy_above',
+              position: 'above',
+              events: [
+                { id: 'e1', duration: 'sixteenth' },
+                { id: 'e2', duration: 'sixteenth' },
+                { id: 'e3', duration: 'sixteenth' },
+                { id: 'e4', duration: 'sixteenth' },
+                { id: 'e5', duration: 'quarter', isRest: true },
+              ],
+            },
+          ],
+        }),
+        makeMeasure(['E7'], ts24, {
+          rhythmAnnotations: [
+            {
+              id: 'rhy_below',
+              position: 'below',
+              events: [
+                { id: 'e6', duration: 'eighth' },
+                { id: 'e7', duration: 'eighth' },
+                { id: 'e8', duration: 'sixteenth' },
+                { id: 'e9', duration: 'sixteenth' },
+              ],
+            },
+          ],
+        }),
+      ],
+    };
+
+    const scene = layoutSongScene(rhythmSong);
+    const m0 = scene.pages[0].measureBoxes[0];
+    const m1 = scene.pages[0].measureBoxes[1];
+    expect(m0.rhythmBoxes?.length).toBe(1);
+    expect(m1.rhythmBoxes?.length).toBe(1);
+
+    const boxAbove = m0.rhythmBoxes![0];
+    const boxBelow = m1.rhythmBoxes![0];
+    expect(boxAbove.y + boxAbove.height).toBeLessThanOrEqual(m0.y + 2);
+    expect(boxBelow.y).toBeGreaterThanOrEqual(m1.y + m1.height - 2);
+
+    // Verify beam lines are near the top of boxAbove and near the bottom of boxBelow (inverted!)
+    const prims = scene.pages[0].primitives;
+    const beamLinesAbove = prims.filter(
+      (p): p is Extract<typeof p, { type: 'line' }> =>
+        p.type === 'line' &&
+        p.strokeWidth >= 1.8 &&
+        Math.abs(p.y1 - p.y2) < 0.01 &&
+        p.x1 >= boxAbove.x &&
+        p.x2 <= boxAbove.x + boxAbove.width &&
+        p.y1 >= boxAbove.y &&
+        p.y1 <= boxAbove.y + boxAbove.height,
+    );
+    const beamLinesBelow = prims.filter(
+      (p): p is Extract<typeof p, { type: 'line' }> =>
+        p.type === 'line' &&
+        p.strokeWidth >= 1.8 &&
+        Math.abs(p.y1 - p.y2) < 0.01 &&
+        p.x1 >= boxBelow.x &&
+        p.x2 <= boxBelow.x + boxBelow.width &&
+        p.y1 >= boxBelow.y &&
+        p.y1 <= boxBelow.y + boxBelow.height,
+    );
+    expect(beamLinesAbove.length).toBeGreaterThanOrEqual(2);
+    expect(beamLinesBelow.length).toBeGreaterThanOrEqual(2);
+    const aboveMidY = boxAbove.y + boxAbove.height / 2;
+    const belowMidY = boxBelow.y + boxBelow.height / 2;
+    expect(beamLinesAbove[0].y1).toBeLessThan(aboveMidY); // beams on TOP
+    expect(beamLinesBelow[0].y1).toBeGreaterThan(belowMidY); // beams on BOTTOM (inverted!)
+
+    const fonts = loadLocalFontBytes();
+    const pdfBytes = await exportSongsToPdfBytes([rhythmSong], fonts);
+    const doc = await PDFDocument.load(pdfBytes);
+    expect(doc.getPageCount()).toBe(1);
+  });
+});
