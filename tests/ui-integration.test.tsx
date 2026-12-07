@@ -758,4 +758,66 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(useCifraStore.getState().focusMode).toBe(false);
     expect(screen.getAllByTestId('update-check-btn-toolbar').length).toBeGreaterThanOrEqual(1);
   });
+
+  it('audio sync UX: unified play/pause with restart on left, "Cabeça do compasso" label, large touch TAP button, and full-measure anchor hover', () => {
+    render(<App />);
+
+    // 1. Unified Play/Pause button with Restart ("Voltar ao início") directly to its left
+    const restartBtn = screen.getByTestId('transport-restart-btn');
+    const playPauseBtn = screen.getByTestId('transport-play-pause-btn');
+    expect(restartBtn.nextElementSibling).toBe(playPauseBtn);
+    expect(screen.queryByRole('button', { name: /^Pausar$/i })).toBeNull();
+
+    // 2. Attach local audio metadata so sync controls (Tap mode, Sincroniza, Ancorar) are enabled
+    act(() => {
+      useCifraStore.getState().setAudioConfig({
+        sourceType: 'local',
+        url: '',
+        localFileName: 'Faixa Teste.mp3',
+      });
+    });
+
+    // 3. Activate "Sincroniza" -> opens sync strip + large touchscreen TAP button overlay
+    const syncBtn = screen.getByRole('button', { name: /Sincroniza/i });
+    fireEvent.click(syncBtn);
+    expect(useCifraStore.getState().syncMode).toBe('recording');
+    expect(screen.getByTestId('touch-tap-overlay')).toBeTruthy();
+
+    // 4. Toggle tap mode -> text switches to "Tap: Cabeça do compasso"
+    const tapModeBtn = screen.getByRole('button', { name: /Tap: por tempo/i });
+    fireEvent.click(tapModeBtn);
+    expect(screen.getByRole('button', { name: /Tap: Cabeça do compasso/i })).toBeTruthy();
+
+    // 5. Tap the large touchscreen TAP button -> records taps cleanly, then stop recording
+    const touchTapBtn = screen.getByTestId('touch-tap-btn');
+    fireEvent.pointerDown(touchTapBtn);
+    expect(
+      useCifraStore.getState().getActiveSong().audio?.syncMap?.timestampsMs.length ?? 0,
+    ).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByTestId('touch-tap-stop-btn'));
+    expect(useCifraStore.getState().syncMode).not.toBe('recording');
+    expect(screen.queryByTestId('touch-tap-overlay')).toBeNull();
+    // Finishing recording with >=1 tap automatically enters Anchor Picking mode!
+    expect(useCifraStore.getState().pickingAnchor).toBe(true);
+
+    // 6. Verify "Ancorar" toggle off/on + full-measure cursor-pointer hover & click anchoring
+    const anchorBtn = screen.getByRole('button', { name: /Ancorar/i });
+    fireEvent.click(anchorBtn);
+    expect(useCifraStore.getState().pickingAnchor).toBe(false);
+    fireEvent.click(anchorBtn);
+    expect(useCifraStore.getState().pickingAnchor).toBe(true);
+
+    const slot01 = screen.getByTestId('anchor-slot-0-1');
+    expect(slot01.getAttribute('class')).toContain('cursor-pointer');
+    fireEvent.pointerEnter(slot01);
+    const hoverHighlight = screen.getByTestId('anchor-hover-highlight');
+    expect(hoverHighlight.textContent).toContain('c.1');
+    expect(hoverHighlight.textContent).toContain('t.2');
+
+    // Click to anchor -> exits pickingAnchor cleanly
+    fireEvent.pointerDown(slot01, { button: 0 });
+    expect(useCifraStore.getState().pickingAnchor).toBe(false);
+    expect(screen.queryByTestId('anchor-hover-highlight')).toBeNull();
+  });
 });

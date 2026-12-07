@@ -309,7 +309,7 @@ export const App: React.FC = () => {
       {/* Touch Chord Keyboard on narrow mobile/Android viewports */}
       <MobileChordBar />
 
-      {/* Mobile collapsible Audio Player toggle bar (< md); always expanded on desktop (>= md) */}
+      {/* Mobile collapsible Audio Player toggle bar (< md); single mounted PlayerDock across mobile & desktop */}
       <div className="md:hidden">
         {!mobilePlayerOpen ? (
           <button
@@ -322,23 +322,20 @@ export const App: React.FC = () => {
             <span>Expandir Áudio &amp; Sincronia</span>
           </button>
         ) : (
-          <div className="space-y-1">
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => setMobilePlayerOpen(false)}
-                className="rounded-lg bg-[#2b2b2b] px-2 py-0.5 text-[10.5px] text-neutral-300"
-              >
-                Recolher áudio ▾
-              </button>
-            </div>
-            <PlayerDock audioController={audioRef.current} />
+          <div className="flex justify-end pb-1">
+            <button
+              type="button"
+              onClick={() => setMobilePlayerOpen(false)}
+              className="rounded-lg bg-[#2b2b2b] px-2 py-0.5 text-[10.5px] text-neutral-300"
+            >
+              Recolher áudio ▾
+            </button>
           </div>
         )}
       </div>
 
-      {/* Desktop Bottom Audio Player & Beat Sync Dock */}
-      <div className="hidden md:block">
+      {/* Bottom Audio Player & Beat Sync Dock (single mount so touch TAP overlay works cleanly on both desktop and mobile) */}
+      <div className={mobilePlayerOpen ? 'block' : 'hidden md:block'}>
         <PlayerDock audioController={audioRef.current} />
       </div>
 

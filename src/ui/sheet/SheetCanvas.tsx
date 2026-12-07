@@ -432,8 +432,20 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   }, [adjustSheetZoom, readOnly]);
   const [hoveredBarlineIdx, setHoveredBarlineIdx] = useState<number | null>(null);
   const [hoveredSuggestionId, setHoveredSuggestionId] = useState<string | null>(null);
+  const [hoveredAnchorTarget, setHoveredAnchorTarget] = useState<{
+    measureIndex: number;
+    slotIndex: number;
+    beat: number;
+  } | null>(null);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const secChordInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Clear anchor hover badge whenever Anchor Picking mode ends
+  useEffect(() => {
+    if (!pickingAnchor) {
+      setHoveredAnchorTarget(null);
+    }
+  }, [pickingAnchor]);
 
   // Auto-focus inline on-sheet text input whenever opened or repositioned (↑/↓)
   useEffect(() => {
@@ -741,7 +753,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           xmlns="http://www.w3.org/2000/svg"
         >
           {/* 1. Pure Vector Sheet Layer (100% identical to PDF Export!) */}
-          <g>{page.primitives.map((prim, idx) => renderSvgPrimitive(prim, idx))}</g>
+          <g pointerEvents="none">{page.primitives.map((prim, idx) => renderSvgPrimitive(prim, idx))}</g>
 
           {/* 2. Interactive Editor Overlay Layer (Hidden completely in Read-Only Visualization Mode!) */}
           {!readOnly && (
@@ -767,7 +779,10 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                 mbox.measureIndex >= ghostSectionPaste.targetMeasureIndex &&
                 mbox.measureIndex <
                   ghostSectionPaste.targetMeasureIndex + ghostSectionPaste.sourceMeasures.length;
-              const isHoveredBarline = !linearView && hoveredBarlineIdx === mbox.measureIndex;
+              const isHoveredBarline =
+                !linearView && !pickingAnchor && hoveredBarlineIdx === mbox.measureIndex;
+              const isHoveredAnchorMeasure =
+                pickingAnchor && hoveredAnchorTarget?.measureIndex === mbox.measureIndex;
 
               return (
                 <g
@@ -789,20 +804,25 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                     />
                   )}
 
-                  {/* Anchor picking hover highlight */}
+                  {/* Anchor picking measure frame (visual only — seamless beat slots below handle 100% of hover & click!) */}
                   {pickingAnchor && (
                     <rect
-                      x={mbox.x + 1}
-                      y={mbox.y - 2}
-                      width={mbox.width - 2}
-                      height={mbox.height + 4}
+                      x={mbox.x + 0.5}
+                      y={mbox.y - 3}
+                      width={Math.max(1, mbox.width - 1)}
+                      height={mbox.height + 6}
                       rx={3}
-                      fill="rgba(16, 185, 129, 0.10)"
-                      stroke="rgba(16, 185, 129, 0.65)"
-                      strokeWidth={1}
-                      strokeDasharray="3 2"
-                      className="cursor-pointer hover:fill-emerald-400/25"
-                      onPointerDown={(e) => handleSlotPointerDown(e, mbox.measureIndex, 0, 1)}
+                      fill={
+                        isHoveredAnchorMeasure
+                          ? 'rgba(16, 185, 129, 0.12)'
+                          : 'rgba(16, 185, 129, 0.05)'
+                      }
+                      stroke={
+                        isHoveredAnchorMeasure ? '#059669' : 'rgba(16, 185, 129, 0.55)'
+                      }
+                      strokeWidth={isHoveredAnchorMeasure ? 1.4 : 0.9}
+                      strokeDasharray={isHoveredAnchorMeasure ? undefined : '3 2'}
+                      pointerEvents="none"
                     />
                   )}
 
@@ -842,8 +862,8 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                     </g>
                   )}
 
-                  {/* Beat slots interactive targets + cursor + live Audio Sync highlight */}
-                  {mbox.slots.map((sbox) => {
+                  {/* Beat slots interactive targets + cursor + live Audio Sync highlight + Anchor Picking hover */}
+                  {mbox.slots.map((sbox, idx) => {
                     const isActiveCursor =
                       isCurrentMeasure && cursor.slotIndex === sbox.slotIndex;
                     const isSyncPlayhead =
@@ -853,24 +873,141 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                         ? activeSyncPosition.unrolledIndex === sbox.measureIndex
                         : activeSyncPosition.measureIndex === sbox.measureIndex) &&
                       activeSyncPosition.slotIndex === sbox.slotIndex;
+                    const isHoveredAnchorSlot =
+                      pickingAnchor &&
+                      hoveredAnchorTarget?.measureIndex === sbox.measureIndex &&
+                      hoveredAnchorTarget?.slotIndex === sbox.slotIndex;
+
+                    // Seamless edge-to-edge hit geometry in Anchor Picking mode so 100% of every measure
+                    // (including barline margins & inter-slot gaps) shows pointer hand and highlights its beat!
+                    const prevSlot = idx > 0 ? mbox.slots[idx - 1] : null;
+                    const nextSlot = idx < mbox.slots.length - 1 ? mbox.slots[idx + 1] : null;
+                    const anchorHitX = prevSlot
+                      ? (prevSlot.x + prevSlot.width + sbox.x) / 2
+                      : mbox.x;
+                    const anchorHitRight = nextSlot
+                      ? (sbox.x + sbox.width + nextSlot.x) / 2
+                      : mbox.x + mbox.width;
+                    const hitX = pickingAnchor ? anchorHitX : sbox.x;
+                    const hitWidth = pickingAnchor
+                      ? Math.max(1, anchorHitRight - anchorHitX)
+                      : sbox.width;
+                    const hitY = pickingAnchor ? mbox.y - 4 : sbox.y - 2;
+                    const hitHeight = pickingAnchor ? mbox.height + 8 : sbox.height + 4;
 
                     return (
                       <g
                         key={sbox.slotIndex}
-                        className="cursor-text"
+                        data-testid={
+                          pickingAnchor
+                            ? `anchor-slot-${sbox.measureIndex}-${sbox.slotIndex}`
+                            : undefined
+                        }
+                        className={pickingAnchor ? 'cursor-pointer' : 'cursor-text'}
+                        style={pickingAnchor ? { cursor: 'pointer' } : undefined}
+                        onPointerEnter={() => {
+                          if (pickingAnchor) {
+                            setHoveredAnchorTarget({
+                              measureIndex: sbox.measureIndex,
+                              slotIndex: sbox.slotIndex,
+                              beat: sbox.beat,
+                            });
+                          }
+                        }}
+                        onPointerMove={() => {
+                          if (
+                            pickingAnchor &&
+                            (hoveredAnchorTarget?.measureIndex !== sbox.measureIndex ||
+                              hoveredAnchorTarget?.slotIndex !== sbox.slotIndex)
+                          ) {
+                            setHoveredAnchorTarget({
+                              measureIndex: sbox.measureIndex,
+                              slotIndex: sbox.slotIndex,
+                              beat: sbox.beat,
+                            });
+                          }
+                        }}
+                        onPointerLeave={() => {
+                          if (pickingAnchor) {
+                            setHoveredAnchorTarget((prev) =>
+                              prev &&
+                              prev.measureIndex === sbox.measureIndex &&
+                              prev.slotIndex === sbox.slotIndex
+                                ? null
+                                : prev,
+                            );
+                          }
+                        }}
                         onPointerDown={(e) =>
                           handleSlotPointerDown(e, sbox.measureIndex, sbox.slotIndex, sbox.beat)
                         }
                       >
                         <rect
-                          x={sbox.x}
-                          y={sbox.y - 2}
-                          width={sbox.width}
-                          height={sbox.height + 4}
+                          x={hitX}
+                          y={hitY}
+                          width={hitWidth}
+                          height={hitHeight}
                           fill="transparent"
+                          className={pickingAnchor ? 'cursor-pointer' : 'cursor-text'}
+                          style={pickingAnchor ? { cursor: 'pointer' } : undefined}
                         />
 
-                        {isCurrentMeasure && sbox.slotIndex > 0 && (
+                        {/* Subtle beat divider inside hovered measure when picking an anchor */}
+                        {isHoveredAnchorMeasure && idx > 0 && (
+                          <line
+                            x1={anchorHitX}
+                            y1={mbox.y}
+                            x2={anchorHitX}
+                            y2={mbox.y + mbox.height}
+                            stroke="rgba(5, 150, 105, 0.35)"
+                            strokeWidth={0.8}
+                            strokeDasharray="2 2"
+                            pointerEvents="none"
+                          />
+                        )}
+
+                        {/* Crisp beat highlight + indicator pill when hovering a beat to anchor */}
+                        {isHoveredAnchorSlot && (
+                          <g pointerEvents="none" data-testid="anchor-hover-highlight">
+                            <rect
+                              x={hitX + 0.5}
+                              y={mbox.y - 2.5}
+                              width={Math.max(2, hitWidth - 1)}
+                              height={mbox.height + 5}
+                              rx={3}
+                              fill="rgba(16, 185, 129, 0.32)"
+                              stroke="#059669"
+                              strokeWidth={1.8}
+                            />
+                            <rect
+                              x={Math.max(
+                                4,
+                                Math.min(page.width - 42, hitX + hitWidth / 2 - 19),
+                              )}
+                              y={Math.max(2, mbox.y - 15)}
+                              width={38}
+                              height={11}
+                              rx={3}
+                              fill="#059669"
+                            />
+                            <text
+                              x={Math.max(
+                                23,
+                                Math.min(page.width - 23, hitX + hitWidth / 2),
+                              )}
+                              y={Math.max(10, mbox.y - 7)}
+                              textAnchor="middle"
+                              fontFamily="Inter, system-ui, sans-serif"
+                              fontWeight={700}
+                              fontSize={6.8}
+                              fill="#ffffff"
+                            >
+                              {`c.${sbox.measureIndex + 1} · t.${Math.floor(sbox.beat)}`}
+                            </text>
+                          </g>
+                        )}
+
+                        {!pickingAnchor && isCurrentMeasure && sbox.slotIndex > 0 && (
                           <line
                             x1={sbox.x}
                             y1={sbox.y + 3}
@@ -879,6 +1016,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                             stroke="rgba(245, 158, 11, 0.35)"
                             strokeWidth={0.75}
                             strokeDasharray="2 2"
+                            pointerEvents="none"
                           />
                         )}
 
@@ -892,6 +1030,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                             fill="rgba(16, 185, 129, 0.24)"
                             stroke="#059669"
                             strokeWidth={1.6}
+                            pointerEvents="none"
                           />
                         )}
 
@@ -910,6 +1049,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                               }
                               stroke={isSyncPlayhead ? '#059669' : '#d97706'}
                               strokeWidth={1.3}
+                              pointerEvents="none"
                             />
                             <rect
                               x={sbox.x + 1}
@@ -919,6 +1059,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                               rx={1}
                               fill={isSyncPlayhead ? '#059669' : '#d97706'}
                               className="cifra-caret"
+                              pointerEvents="none"
                             />
                           </>
                         )}
@@ -926,44 +1067,46 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                     );
                   })}
 
-                  {/* Clickable existing text annotations (click to edit inline on staff!) */}
-                  {mbox.annotations.map((abox) => {
-                    const isEditingThis =
-                      inlineTextEdit?.annotationId === abox.annotationId &&
-                      inlineTextEdit.measureIndex === abox.measureIndex;
-                    if (isEditingThis) {
+                  {/* Clickable existing text annotations (disabled during Anchor Picking so nothing steals hover/click) */}
+                  {!pickingAnchor &&
+                    mbox.annotations.map((abox) => {
+                      const isEditingThis =
+                        inlineTextEdit?.annotationId === abox.annotationId &&
+                        inlineTextEdit.measureIndex === abox.measureIndex;
+                      if (isEditingThis) {
+                        return (
+                          <rect
+                            key={abox.annotationId}
+                            x={abox.x}
+                            y={abox.y}
+                            width={abox.width + 8}
+                            height={abox.height}
+                            fill="#ffffff"
+                          />
+                        );
+                      }
                       return (
                         <rect
                           key={abox.annotationId}
+                          data-testid={`ann-hit-${abox.measureIndex}`}
                           x={abox.x}
                           y={abox.y}
-                          width={abox.width + 8}
+                          width={abox.width}
                           height={abox.height}
-                          fill="#ffffff"
+                          rx={2}
+                          fill="transparent"
+                          className="cursor-text hover:fill-amber-400/20"
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            startInlineTextEdit(abox.measureIndex, abox.annotationId);
+                          }}
                         />
                       );
-                    }
-                    return (
-                      <rect
-                        key={abox.annotationId}
-                        data-testid={`ann-hit-${abox.measureIndex}`}
-                        x={abox.x}
-                        y={abox.y}
-                        width={abox.width}
-                        height={abox.height}
-                        rx={2}
-                        fill="transparent"
-                        className="cursor-text hover:fill-amber-400/20"
-                        onPointerDown={(e) => {
-                          e.stopPropagation();
-                          startInlineTextEdit(abox.measureIndex, abox.annotationId);
-                        }}
-                      />
-                    );
-                  })}
+                    })}
 
-                  {/* Clickable tablature rhythmic annotations (click to select/edit · ↑/↓ move above/below · Backspace/Del) */}
+                  {/* Clickable tablature rhythmic annotations (disabled during Anchor Picking) */}
                   {!linearView &&
+                    !pickingAnchor &&
                     (mbox.rhythmBoxes ?? []).map((rbox) => {
                       const isSelectedRhythm =
                         rhythmEdit?.rhythmId === rbox.rhythmId &&
@@ -996,8 +1139,8 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                       );
                     })}
 
-                  {/* Clickable D.S. / D.C. jump label (click then ↑/↓ to move above or below staff!) */}
-                  {!linearView && mbox.navJumpBox && (() => {
+                  {/* Clickable D.S. / D.C. jump label (disabled during Anchor Picking) */}
+                  {!linearView && !pickingAnchor && mbox.navJumpBox && (() => {
                     const njb = mbox.navJumpBox;
                     const isSelectedJump = selectedNavJumpMeasure === njb.measureIndex;
                     return (
@@ -1027,8 +1170,8 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                     );
                   })()}
 
-                  {/* Interactive Click+Drag Barline Resize Handle (Normal View) */}
-                  {!linearView && (
+                  {/* Interactive Click+Drag Barline Resize Handle (Normal View, hidden during Anchor Picking) */}
+                  {!linearView && !pickingAnchor && (
                   <g
                     className="cursor-col-resize"
                     onPointerEnter={() => setHoveredBarlineIdx(mbox.measureIndex)}
@@ -1152,8 +1295,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           )}
         </svg>
 
-        {/* Floating Mini-Bubbles for Smart Pattern Suggestions directly above their measures */}
+        {/* Floating Mini-Bubbles for Smart Pattern Suggestions directly above their measures (hidden while picking an anchor) */}
         {!readOnly &&
+          !pickingAnchor &&
           pageSuggestions.map((item) => {
             if (!item.bubble) return null;
             const s = item.suggestion;

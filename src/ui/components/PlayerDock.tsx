@@ -67,6 +67,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
   const setPickingAnchor = useCifraStore((s) => s.setPickingAnchor);
   const clearSyncMap = useCifraStore((s) => s.clearSyncMap);
   const punchInSyncFrom = useCifraStore((s) => s.punchInSyncFrom);
+  const recordSyncTapNow = useCifraStore((s) => s.recordSyncTapNow);
+  const undoSyncTap = useCifraStore((s) => s.undoSyncTap);
   const showToast = useCifraStore((s) => s.showToast);
 
   const song = useMemo(
@@ -506,7 +508,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
               className="rounded-md bg-[#3a3a3a] px-2 py-0.5 text-neutral-200 hover:bg-white/15"
               title="Alternar entre marcar cada tempo ou apenas a cabeça do compasso"
             >
-              {syncTapMode === 'per-beat' ? 'Tap: por tempo' : 'Tap: 1º tempo'}
+              {syncTapMode === 'per-beat' ? 'Tap: por tempo' : 'Tap: Cabeça do compasso'}
             </button>
             <button
               type="button"
@@ -639,18 +641,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
           )}
         </div>
 
-        {/* Center Transport Controls (matching sketch: Restart, -2s, Loop, Play, Pause) */}
+        {/* Center Transport Controls: -2s, Loop, Restart (left of Play/Pause), Unified Play/Pause */}
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            title="Voltar ao início (0:00)"
-            aria-label="Voltar ao início"
-            onClick={() => audioController?.seekToMs(0)}
-            className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] hover:text-white active:scale-95 transition"
-          >
-            <SkipBack className="h-3.5 w-3.5 fill-current" />
-          </button>
-
           <button
             type="button"
             title="Voltar 2s e tocar (Shift + Espaço)"
@@ -679,24 +671,32 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
 
           <button
             type="button"
-            title="Tocar (Espaço)"
-            onClick={() => audioController?.play()}
-            className={`flex h-9 w-9 items-center justify-center rounded-xl transition ${
-              audioRuntime.isPlaying
-                ? 'bg-amber-400 text-neutral-950'
-                : 'bg-[#2a2a2a] text-neutral-100 hover:bg-[#444444]'
-            }`}
+            data-testid="transport-restart-btn"
+            title="Voltar ao início (0:00)"
+            aria-label="Voltar ao início"
+            onClick={() => audioController?.seekToMs(0)}
+            className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444] hover:text-white active:scale-95 transition"
           >
-            <Play className="h-4 w-4 fill-current" />
+            <SkipBack className="h-4 w-4 fill-current" />
           </button>
 
           <button
             type="button"
-            title="Pausar (Espaço)"
-            onClick={() => audioController?.pause()}
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-100 hover:bg-[#444444] transition"
+            data-testid="transport-play-pause-btn"
+            title={audioRuntime.isPlaying ? 'Pausar (Espaço)' : 'Tocar (Espaço)'}
+            aria-label={audioRuntime.isPlaying ? 'Pausar' : 'Tocar'}
+            onClick={() => audioController?.togglePlayPause()}
+            className={`flex h-9 w-11 items-center justify-center rounded-xl active:scale-95 transition ${
+              audioRuntime.isPlaying
+                ? 'bg-amber-400 text-neutral-950 hover:bg-amber-300 shadow-md shadow-amber-400/20'
+                : 'bg-[#2a2a2a] text-neutral-100 hover:bg-[#444444]'
+            }`}
           >
-            <Pause className="h-4 w-4" />
+            {audioRuntime.isPlaying ? (
+              <Pause className="h-4 w-4 fill-current" />
+            ) : (
+              <Play className="h-4 w-4 fill-current" />
+            )}
           </button>
         </div>
 
@@ -908,6 +908,54 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
           {formatTime(audioRuntime.durationMs)}
         </span>
       </div>
+      {/* Large Floating Touchscreen TAP Button while "Sincroniza" recording is active */}
+      {syncMode === 'recording' && (
+        <div
+          data-testid="touch-tap-overlay"
+          className="fixed bottom-28 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-3xl bg-[#1f1f1f]/95 p-2.5 shadow-2xl ring-2 ring-rose-500/60 backdrop-blur"
+        >
+          <button
+            type="button"
+            data-testid="touch-tap-btn"
+            aria-label="Marcar tempo (Tap)"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              const nowMs = audioController
+                ? audioController.getCurrentTimeMs()
+                : audioRuntime.currentTimeMs;
+              recordSyncTapNow(nowMs);
+            }}
+            className="flex h-20 min-w-[200px] sm:min-w-[240px] flex-col items-center justify-center gap-0.5 rounded-2xl bg-rose-500 px-6 text-white shadow-lg shadow-rose-500/35 active:scale-95 active:bg-rose-400 transition select-none touch-manipulation cursor-pointer"
+          >
+            <span className="text-2xl font-black tracking-wider">TAP</span>
+            <span className="text-[11px] font-medium text-rose-100">
+              {syncTapMode === 'per-beat' ? 'Toque a cada tempo' : 'Toque na cabeça do compasso'}
+              {tapCount > 0 ? ` · ${tapCount}` : ''}
+              {bpm ? ` · ~${bpm} BPM` : ''}
+            </span>
+          </button>
+
+          <div className="flex flex-col gap-1.5">
+            <button
+              type="button"
+              title="Desfazer último tap (Backspace)"
+              disabled={tapCount === 0}
+              onClick={undoSyncTap}
+              className="rounded-xl bg-[#323232] px-3 py-2 text-[11px] font-semibold text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition"
+            >
+              Desfazer
+            </button>
+            <button
+              type="button"
+              data-testid="touch-tap-stop-btn"
+              onClick={handleToggleSyncRecord}
+              className="rounded-xl bg-amber-400 px-3 py-2 text-[11px] font-bold text-neutral-950 hover:bg-amber-300 transition"
+            >
+              Parar
+            </button>
+          </div>
+        </div>
+      )}
     </footer>
   );
 };
