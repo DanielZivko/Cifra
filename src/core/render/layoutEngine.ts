@@ -797,17 +797,19 @@ export function layoutSongScene(song: SongDocument): RenderScene {
       }
 
       const rightEdge = PAGE_WIDTH - marginRight;
+      let rightMetaY = cursorY + 15;
       if (meta.composer.trim()) {
         primitives.push({
           type: 'text',
           x: rightEdge,
-          y: cursorY + 15,
+          y: rightMetaY,
           text: meta.composer.trim(),
           font: 'uiMedium',
           fontSize: 15,
           color: BLACK,
           align: 'right',
         });
+        rightMetaY += 17;
       }
       if (meta.arranger.trim()) {
         const arrLabel = meta.arranger.trim().toLowerCase().startsWith('arr')
@@ -816,10 +818,23 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         primitives.push({
           type: 'text',
           x: rightEdge,
-          y: cursorY + 32,
+          y: rightMetaY,
           text: arrLabel,
           font: 'uiRegular',
           fontSize: 13.5,
+          color: MUTED,
+          align: 'right',
+        });
+        rightMetaY += 15;
+      }
+      if (meta.version?.trim()) {
+        primitives.push({
+          type: 'text',
+          x: rightEdge,
+          y: rightMetaY,
+          text: meta.version.trim(),
+          font: 'uiRegular',
+          fontSize: 12.5,
           color: MUTED,
           align: 'right',
         });

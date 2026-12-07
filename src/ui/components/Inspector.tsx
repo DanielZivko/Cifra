@@ -267,15 +267,32 @@ export const Inspector: React.FC = () => {
           />
         </div>
 
-        <div>
-          <label className="mb-0.5 block text-[10.5px] font-medium text-neutral-400">Autor</label>
-          <input
-            type="text"
-            value={song.meta.composer}
-            onChange={(e) => updateMeta({ composer: e.target.value })}
-            placeholder="Compositor / Intérprete"
-            className="w-full rounded-lg bg-[#262626] px-2.5 py-1 text-[12.5px] text-neutral-100 outline-none ring-1 ring-white/8 focus:ring-amber-400/70 transition"
-          />
+        <div className="grid grid-cols-2 gap-1.5">
+          <div>
+            <label className="mb-0.5 block text-[10.5px] font-medium text-neutral-400">Autor</label>
+            <input
+              type="text"
+              value={song.meta.composer}
+              onChange={(e) => updateMeta({ composer: e.target.value })}
+              placeholder="Compositor"
+              className="w-full rounded-lg bg-[#262626] px-2.5 py-1 text-[12px] text-neutral-100 outline-none ring-1 ring-white/8 focus:ring-amber-400/70 transition"
+            />
+          </div>
+          <div>
+            <label className="mb-0.5 block text-[10.5px] font-medium text-neutral-400">
+              Versão
+            </label>
+            <input
+              type="text"
+              aria-label="Versão da música"
+              value={song.meta.version ?? ''}
+              onChange={(e) =>
+                updateMeta({ version: e.target.value.length > 0 ? e.target.value : undefined })
+              }
+              placeholder="ex: Versão 1"
+              className="w-full rounded-lg bg-[#262626] px-2.5 py-1 text-[12px] text-neutral-100 outline-none ring-1 ring-white/8 focus:ring-amber-400/70 transition"
+            />
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-1.5">

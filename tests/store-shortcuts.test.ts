@@ -329,6 +329,9 @@ describe('Ultra-fast writing shortcuts & smart section paste in store', () => {
     const beforeSongCount = state.songs.length;
     const beforeSlCount = state.setlists.length;
     useCifraStore.getState().importCifraBundle(bundleText);
+    // Re-importing the same songs triggers duplicate conflict resolution -> choose "keep-both" for all!
+    expect(useCifraStore.getState().pendingImportConflicts?.conflicts.length).toBe(sl1.entries!.length);
+    useCifraStore.getState().resolveImportConflict('keep-both', true);
     expect(useCifraStore.getState().songs.length).toBe(beforeSongCount + sl1.entries!.length);
     expect(useCifraStore.getState().setlists.length).toBe(beforeSlCount + 1);
     const importedSl = useCifraStore.getState().setlists[useCifraStore.getState().setlists.length - 1];

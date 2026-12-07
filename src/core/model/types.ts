@@ -121,6 +121,8 @@ export interface SongMeta {
   title: string;
   composer: string;
   arranger: string;
+  /** Optional version label when multiple independent versions share the same song title (e.g. "Versão 1", "Ao Vivo") */
+  version?: string;
   genre: string;
   /** Optional explicit written key label (e.g. 'C', 'Am', 'Bb'); auto-detected when omitted */
   key?: string;

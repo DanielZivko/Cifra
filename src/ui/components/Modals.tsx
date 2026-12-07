@@ -1,6 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CornerDownLeft, MoreHorizontal, Search, Sparkles, Type, X } from 'lucide-react';
+import {
+  Check,
+  CopyPlus,
+  CornerDownLeft,
+  MoreHorizontal,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Type,
+  X,
+} from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
+import { getSongWrittenKey } from '../../core/chord/chordEngine';
 import {
   exportSongsToPdfBytes,
   sanitizeExportFilename,
@@ -989,6 +1001,172 @@ export const MobileChordBar: React.FC = () => {
         >
           Comp. ⇥
         </button>
+      </div>
+    </div>
+  );
+};
+
+/** Modal prompting the user how to handle duplicate song titles during import (single or batch) */
+export const ImportConflictModal: React.FC = () => {
+  const session = useCifraStore((s) => s.pendingImportConflicts);
+  const resolveImportConflict = useCifraStore((s) => s.resolveImportConflict);
+  const cancelImportConflict = useCifraStore((s) => s.cancelImportConflict);
+  const [applyToAll, setApplyToAll] = useState(false);
+
+  useEffect(() => {
+    setApplyToAll(false);
+  }, [session?.conflicts.length]);
+
+  if (!session) return null;
+  const current = session.conflicts[session.currentConflictIdx];
+  if (!current) return null;
+
+  const totalConflicts = session.conflicts.length;
+  const remaining = totalConflicts - session.currentConflictIdx;
+  const existingKey = getSongWrittenKey(current.existingSong).label;
+  const incomingKey = getSongWrittenKey(current.incomingSong).label;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+      onClick={cancelImportConflict}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Resolver música repetida na importação"
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-[460px] rounded-2xl bg-[#242424] p-5 text-neutral-100 shadow-2xl ring-1 ring-white/15 space-y-4"
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-[15px] font-semibold text-white">
+                Música repetida encontrada
+              </h2>
+              {totalConflicts > 1 && (
+                <span className="rounded-full bg-amber-400/20 px-2 py-0.5 text-[10.5px] font-semibold text-amber-300">
+                  {session.currentConflictIdx + 1} de {totalConflicts}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-xs text-neutral-400">
+              Já existe uma música com o título{' '}
+              <strong className="text-neutral-100">
+                "{current.incomingSong.meta.title || 'Sem Título'}"
+              </strong>{' '}
+              na sua biblioteca. O que deseja fazer?
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="Cancelar importação"
+            onClick={cancelImportConflict}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/5 text-neutral-400 hover:bg-white/10 hover:text-white transition cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Comparison Card */}
+        <div className="grid grid-cols-2 gap-2.5 text-xs">
+          <div className="rounded-xl bg-[#1c1c1c] p-2.5 ring-1 ring-white/8 space-y-1">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+              Atual ({current.existingCount > 1 ? `${current.existingCount} versões` : 'na biblioteca'})
+            </div>
+            <div className="truncate font-medium text-neutral-100">
+              {current.existingSong.meta.title}
+            </div>
+            <div className="truncate text-[11px] text-neutral-400">
+              {current.existingSong.meta.composer || 'Sem autor'}
+              {current.existingSong.meta.version ? ` · ${current.existingSong.meta.version}` : ''}
+            </div>
+            <div className="text-[10.5px] text-neutral-500">
+              Tom {existingKey} · {current.existingSong.measures.length} comp.
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-[#1c1c1c] p-2.5 ring-1 ring-amber-400/25 space-y-1">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+              Nova (importada)
+            </div>
+            <div className="truncate font-medium text-neutral-100">
+              {current.incomingSong.meta.title}
+            </div>
+            <div className="truncate text-[11px] text-neutral-400">
+              {current.incomingSong.meta.composer || 'Sem autor'}
+              {current.incomingSong.meta.version ? ` · ${current.incomingSong.meta.version}` : ''}
+            </div>
+            <div className="text-[10.5px] text-neutral-500">
+              Tom {incomingKey} · {current.incomingSong.measures.length} comp.
+            </div>
+          </div>
+        </div>
+
+        {/* Apply to all checkbox (for batch imports with multiple conflicts) */}
+        {remaining > 1 && (
+          <label className="flex items-center gap-2 rounded-xl bg-[#1e1e1e] px-3 py-2 text-xs text-neutral-200 ring-1 ring-white/8 cursor-pointer select-none hover:ring-amber-400/35 transition">
+            <input
+              type="checkbox"
+              aria-label="Aplicar em todos"
+              checked={applyToAll}
+              onChange={(e) => setApplyToAll(e.target.checked)}
+              className="h-4 w-4 rounded accent-amber-400 cursor-pointer"
+            />
+            <span>
+              <strong>Aplicar em todos</strong>{' '}
+              <span className="text-neutral-400">
+                ({remaining} músicas repetidas restantes)
+              </span>
+            </span>
+          </label>
+        )}
+
+        {/* 3 Resolution Buttons */}
+        <div className="space-y-1.5">
+          <button
+            type="button"
+            onClick={() => resolveImportConflict('keep-existing', applyToAll)}
+            className="flex w-full items-center gap-2.5 rounded-xl bg-[#2e2e2e] px-3.5 py-2.5 text-left text-xs font-medium text-neutral-100 hover:bg-[#3a3a3a] ring-1 ring-white/8 transition cursor-pointer"
+          >
+            <ShieldCheck className="h-4 w-4 shrink-0 text-sky-400" />
+            <div>
+              <div className="font-semibold">Manter o antigo</div>
+              <div className="text-[10.5px] text-neutral-400">
+                Ignora a cifra importada e preserva sua versão atual intacta
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => resolveImportConflict('replace-existing', applyToAll)}
+            className="flex w-full items-center gap-2.5 rounded-xl bg-[#2e2e2e] px-3.5 py-2.5 text-left text-xs font-medium text-neutral-100 hover:bg-[#3a3a3a] ring-1 ring-white/8 transition cursor-pointer"
+          >
+            <RefreshCw className="h-4 w-4 shrink-0 text-rose-400" />
+            <div>
+              <div className="font-semibold">Substituir o antigo</div>
+              <div className="text-[10.5px] text-neutral-400">
+                Atualiza a cifra atual com os acordes e estrutura da importada
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => resolveImportConflict('keep-both', applyToAll)}
+            className="flex w-full items-center gap-2.5 rounded-xl bg-amber-400 px-3.5 py-2.5 text-left text-xs font-medium text-neutral-950 hover:bg-amber-300 transition cursor-pointer shadow-sm"
+          >
+            <CopyPlus className="h-4 w-4 shrink-0 text-neutral-950" />
+            <div>
+              <div className="font-bold">Manter os 2 (nova versão)</div>
+              <div className="text-[10.5px] text-neutral-800">
+                Salva como arquivo independente (Versão {current.existingCount + 1}), com áudio e edição próprios
+              </div>
+            </div>
+          </button>
+        </div>
       </div>
     </div>
   );

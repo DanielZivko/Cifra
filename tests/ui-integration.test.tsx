@@ -1274,4 +1274,113 @@ describe('Cifra App UI & KeyEngine integration', () => {
       resetYtCacheManagerForTests();
     }
   });
+
+  it('resolves duplicate imports (keep old, replace old, keep both with Apply to All), groups versions in Todas as músicas, switches version via right-click in Setlists, and separates when renamed', () => {
+    const { container } = render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+    });
+
+    const originalMar = useCifraStore.getState().songs[0]; // "O Mar Serenou"
+    const originalRascunho = useCifraStore.getState().songs[1]; // "Rascunho Linear"
+
+    // 1. Batch-import 2 duplicate songs via iReal link -> opens ImportConflictModal with "Aplicar em todos"
+    const progA = obfuscateIrealProgression('[*AT24G |D7 |G |x Z');
+    const progB = obfuscateIrealProgression('[*AT24F |C7 |F |x Z');
+    const body1 = [originalMar.meta.title, 'Clara Nunes', '', 'Samba', 'G', '', progA, '', '190', '0'].join('=');
+    const body2 = [originalRascunho.meta.title, 'Autor Novo', '', 'Samba', 'F', '', progB, '', '180', '0'].join('=');
+    const batchUrl = `irealb://${encodeURIComponent(`${body1}===${body2}===Setlist Repetida`)}`;
+
+    act(() => {
+      useCifraStore.getState().importCifraBundle(batchUrl);
+    });
+
+    const modal = screen.getByRole('dialog', { name: 'Resolver música repetida na importação' });
+    expect(modal.textContent).toContain('1 de 2');
+    const applyAllCheckbox = within(modal).getByRole('checkbox', { name: 'Aplicar em todos' });
+    fireEvent.click(applyAllCheckbox);
+    fireEvent.click(within(modal).getByRole('button', { name: /Manter os 2/i }));
+
+    // Modal closed & both songs now have "Versão 1" and "Versão 2"!
+    expect(screen.queryByRole('dialog', { name: 'Resolver música repetida na importação' })).toBeNull();
+    const marVersions = useCifraStore
+      .getState()
+      .songs.filter((s) => s.meta.title === originalMar.meta.title);
+    expect(marVersions).toHaveLength(2);
+    expect(marVersions[0].meta.version).toBe('Versão 1');
+    expect(marVersions[1].meta.version).toBe('Versão 2');
+
+    // Version name appears in Inspector & can be edited, and renders on the SVG sheet alongside composer/arranger!
+    act(() => {
+      useCifraStore.getState().selectSong(marVersions[1].id, null);
+    });
+    const versionInput = screen.getByLabelText('Versão da música') as HTMLInputElement;
+    expect(versionInput.value).toBe('Versão 2');
+    fireEvent.change(versionInput, { target: { value: 'Ao Vivo' } });
+    expect(useCifraStore.getState().getActiveSong().meta.version).toBe('Ao Vivo');
+    const svgTexts = Array.from(container.querySelectorAll('svg text')).map((el) => el.textContent);
+    expect(svgTexts).toContain('Ao Vivo');
+
+    // Independent audio per version
+    act(() => {
+      useCifraStore.getState().setAudioConfig(
+        { sourceType: 'youtube', url: 'https://youtu.be/abc12345678', videoId: 'abc12345678' },
+        undefined,
+        marVersions[1].id,
+      );
+    });
+    expect(useCifraStore.getState().songs.find((s) => s.id === marVersions[0].id)?.audio).toBeUndefined();
+    expect(useCifraStore.getState().songs.find((s) => s.id === marVersions[1].id)?.audio?.videoId).toBe('abc12345678');
+
+    // In "Todas as músicas", both versions appear grouped underneath the song title card!
+    const libTabs = screen.getByRole('tablist', { name: 'Visualização da biblioteca' });
+    fireEvent.click(within(libTabs).getByRole('tab', { name: /Todas/i }));
+    const groupCard = screen.getByTestId('all-song-group-o mar serenou');
+    expect(groupCard.textContent).toContain('2 versões');
+    expect(within(groupCard).getByTestId(`all-song-version-${marVersions[0].id}`)).toBeTruthy();
+    expect(within(groupCard).getByTestId(`all-song-version-${marVersions[1].id}`)).toBeTruthy();
+
+    // In "Setlists", right-clicking the song card lets the user switch which version is in that setlist!
+    fireEvent.click(within(libTabs).getByRole('tab', { name: /Setlists/i }));
+    const setlistCard = screen.getByTestId(`setlist-song-card-setlist_1-${marVersions[0].id}`);
+    fireEvent.contextMenu(setlistCard, { clientX: 120, clientY: 160 });
+    const verMenu = screen.getByRole('menu', { name: /Versões de O Mar Serenou/i });
+    fireEvent.click(within(verMenu).getByRole('menuitemradio', { name: /Ao Vivo/i }));
+
+    const sl1After = useCifraStore.getState().setlists.find((sl) => sl.id === 'setlist_1')!;
+    expect(sl1After.entries?.[0].songId).toBe(marVersions[1].id);
+
+    // Renaming a version separates it into its own standalone song!
+    act(() => {
+      useCifraStore.getState().selectSong(marVersions[1].id, null);
+      useCifraStore.getState().updateMeta({ title: 'O Mar Serenou (Bônus)' });
+    });
+    fireEvent.click(within(libTabs).getByRole('tab', { name: /Todas/i }));
+    expect(screen.queryByTestId('all-song-group-o mar serenou')).toBeNull();
+
+    // Test "Substituir o antigo" & "Manter o antigo" single conflict resolutions
+    const replaceProg = obfuscateIrealProgression('[*AT24E |B7 |E |x Z');
+    const replaceBody = [originalMar.meta.title, 'Substituído', '', 'Samba', 'E', '', replaceProg, '', '200', '0'].join('=');
+    act(() => {
+      useCifraStore.getState().importCifraBundle(`irealb://${encodeURIComponent(replaceBody)}`);
+    });
+    const modal2 = screen.getByRole('dialog', { name: 'Resolver música repetida na importação' });
+    fireEvent.click(within(modal2).getByRole('button', { name: /Substituir o antigo/i }));
+    expect(useCifraStore.getState().songs.find((s) => s.id === marVersions[0].id)?.meta.composer).toBe(
+      'Substituído',
+    );
+
+    const keepProg = obfuscateIrealProgression('[*AT24A |E7 |A |x Z');
+    const keepBody = [originalMar.meta.title, 'Ignorado', '', 'Samba', 'A', '', keepProg, '', '150', '0'].join('=');
+    act(() => {
+      useCifraStore.getState().importCifraBundle(`irealb://${encodeURIComponent(keepBody)}`);
+    });
+    const modal3 = screen.getByRole('dialog', { name: 'Resolver música repetida na importação' });
+    fireEvent.click(within(modal3).getByRole('button', { name: /Manter o antigo/i }));
+    expect(useCifraStore.getState().songs.find((s) => s.id === marVersions[0].id)?.meta.composer).toBe(
+      'Substituído',
+    );
+  });
 });

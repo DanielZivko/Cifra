@@ -20,6 +20,7 @@ import { UpdateCheckButton } from './ui/components/UpdateCheckButton';
 import { SheetCanvas } from './ui/sheet/SheetCanvas';
 import {
   CommandPaletteModal,
+  ImportConflictModal,
   MobileChordBar,
   PatternCompactorModal,
 } from './ui/components/Modals';
@@ -375,6 +376,7 @@ export const App: React.FC = () => {
         </div>
 
         {!stageFullscreen && <StageMiniPlayer audioController={audioRef.current} />}
+        <ImportConflictModal />
         {dropOverlay}
         {toastMessage && (
           <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#1e1e1e]/95 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-xl ring-1 ring-amber-400/35 backdrop-blur">
@@ -487,6 +489,7 @@ export const App: React.FC = () => {
       {/* Modals & Overlays */}
       <PatternCompactorModal />
       <CommandPaletteModal />
+      <ImportConflictModal />
       {dropOverlay}
 
       {/* Subtle Toast Notifications */}

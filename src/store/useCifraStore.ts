@@ -120,6 +120,54 @@ export interface RhythmEditState {
   position: 'above' | 'below';
 }
 
+export type DuplicateResolution = 'keep-existing' | 'replace-existing' | 'keep-both';
+
+export interface PendingImportConflictItem {
+  incomingIndex: number;
+  incomingSong: SongDocument;
+  existingSong: SongDocument;
+  existingCount: number;
+}
+
+export interface PendingImportSession {
+  setlists: Setlist[];
+  songs: SongDocument[];
+  /** Optional single-song target setlist when importing a standalone song (e.g. MusicXML) */
+  standaloneTargetSetlistId?: string | null;
+  conflicts: PendingImportConflictItem[];
+  currentConflictIdx: number;
+  decisions: Record<number, DuplicateResolution>;
+}
+
+/** Accent- and punctuation-insensitive title normalization for duplicate & version grouping */
+export function normalizeSongTitleKey(title: string): string {
+  return (title || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/** Returns all independent SongDocument versions that share the same normalized title */
+export function getSongVersions(songs: SongDocument[], title: string): SongDocument[] {
+  const key = normalizeSongTitleKey(title);
+  if (!key) return [];
+  return songs.filter((s) => normalizeSongTitleKey(s.meta.title) === key);
+}
+
+function getNextAutoVersionLabel(songs: SongDocument[], normTitle: string): string {
+  const same = songs.filter((s) => normalizeSongTitleKey(s.meta.title) === normTitle);
+  let maxNum = same.length;
+  for (const s of same) {
+    const m = s.meta.version?.trim().match(/^vers[aã]o\s*(\d+)$/i);
+    if (m) {
+      maxNum = Math.max(maxNum, parseInt(m[1], 10));
+    }
+  }
+  return `Versão ${Math.max(2, maxNum + 1)}`;
+}
+
 export interface AudioRuntimeState {
   isPlaying: boolean;
   currentTimeMs: number;
@@ -162,6 +210,7 @@ interface CifraStoreState {
   rhythmEdit: RhythmEditState | null;
   selectedNavJumpMeasure: number | null;
   ghostSectionPaste: GhostSectionPaste | null;
+  pendingImportConflicts: PendingImportSession | null;
 
   // Pattern detection
   liveSuggestions: PatternSuggestion[];
@@ -194,11 +243,20 @@ interface CifraStoreState {
       targetSetlistName?: string;
       skipExistingTitles?: boolean;
     },
-  ) => { importedCount: number; skippedCount: number; setlistName?: string; totalInSetlist?: number };
+  ) => {
+    importedCount: number;
+    skippedCount: number;
+    pendingConflicts?: number;
+    setlistName?: string;
+    totalInSetlist?: number;
+  };
+  resolveImportConflict: (action: DuplicateResolution, applyToAll: boolean) => void;
+  cancelImportConflict: () => void;
   deleteSong: (songId: string) => void;
   addSongToSetlist: (setlistId: string, songId: string) => void;
   removeSongFromSetlist: (setlistId: string, songId: string) => void;
   reorderSongInSetlist: (setlistId: string, fromIndex: number, toIndex: number) => void;
+  switchSetlistEntryVersion: (setlistId: string, currentSongId: string, targetSongId: string) => void;
   addSetlist: (name?: string) => void;
   renameSetlist: (setlistId: string, name: string) => void;
   toggleSetlistCollapse: (setlistId: string) => void;
@@ -496,6 +554,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     rhythmEdit: null,
     selectedNavJumpMeasure: null,
     ghostSectionPaste: null,
+    pendingImportConflicts: null,
 
     liveSuggestions: analyzePatterns(initialDemo.songs[0].measures),
     dismissedSuggestionIds: [],
@@ -640,6 +699,32 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         song.setlistId || state.activeSetlistId || state.setlists[0]?.id || 'setlist_1';
       const normalized = { ...song, setlistId: targetSetlist };
 
+      // Detect duplicate song title -> prompt user (keep old, replace old, or keep both as new version)
+      const normTitle = normalizeSongTitleKey(normalized.meta.title);
+      const existingMatches = normTitle
+        ? state.songs.filter((s) => normalizeSongTitleKey(s.meta.title) === normTitle)
+        : [];
+      if (existingMatches.length > 0) {
+        set({
+          pendingImportConflicts: {
+            setlists: [],
+            songs: [normalized],
+            standaloneTargetSetlistId: targetSetlist,
+            conflicts: [
+              {
+                incomingIndex: 0,
+                incomingSong: normalized,
+                existingSong: existingMatches[0],
+                existingCount: existingMatches.length,
+              },
+            ],
+            currentConflictIdx: 0,
+            decisions: {},
+          },
+        });
+        return;
+      }
+
       let updatedSl: Setlist | undefined;
       const nextSetlists = state.setlists.map((sl) => {
         if (sl.id !== targetSetlist) return sl;
@@ -667,14 +752,6 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     },
 
     importCifraBundle: (rawJson, options) => {
-      const normalizeTitle = (title: string): string =>
-        title
-          .normalize('NFKD')
-          .replace(/[\u0300-\u036f]/g, '')
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, ' ')
-          .trim();
-
       const bundle = isIrealInput(rawJson)
         ? parseIrealToCifraBundle(rawJson)
         : parseCifraBundle(rawJson);
@@ -687,21 +764,21 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         fallbackSetlistId,
       );
 
-      // Optional merge directly into an existing setlist by name (preserving existing songs & skipping duplicates)
+      // Optional automated merge directly into an existing setlist by name (e.g. inbox auto-import)
       const targetNameNorm = options?.targetSetlistName
-        ? normalizeTitle(options.targetSetlistName)
+        ? normalizeSongTitleKey(options.targetSetlistName)
         : '';
       const existingTargetSetlist = targetNameNorm
-        ? state.setlists.find((sl) => normalizeTitle(sl.name) === targetNameNorm)
+        ? state.setlists.find((sl) => normalizeSongTitleKey(sl.name) === targetNameNorm)
         : undefined;
 
-      if (existingTargetSetlist) {
+      if (existingTargetSetlist && options?.skipExistingTitles) {
         const existingResolved = getSetlistEntries(existingTargetSetlist, state.songs);
         const existingEntries = existingResolved.map((r) => r.entry);
         const existingTitlesInSetlist = new Set<string>();
         for (const { song } of existingResolved) {
           if (song.meta.title) {
-            existingTitlesInSetlist.add(normalizeTitle(song.meta.title));
+            existingTitlesInSetlist.add(normalizeSongTitleKey(song.meta.title));
           }
         }
 
@@ -710,8 +787,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         const maxOrder = state.songs.reduce((m, s) => Math.max(m, s.order ?? 0), 0);
 
         for (const s of preparedSongs) {
-          const normTitle = normalizeTitle(s.meta.title);
-          if (options?.skipExistingTitles && existingTitlesInSetlist.has(normTitle)) {
+          const normTitle = normalizeSongTitleKey(s.meta.title);
+          if (existingTitlesInSetlist.has(normTitle)) {
             skippedCount += 1;
             continue;
           }
@@ -778,7 +855,43 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         };
       }
 
-      // Default behavior: create imported setlist(s) cleanly
+      // Interactive import: detect any incoming songs whose normalized title already exists in the library
+      const conflicts: PendingImportConflictItem[] = [];
+      preparedSongs.forEach((incomingSong, incomingIndex) => {
+        const normTitle = normalizeSongTitleKey(incomingSong.meta.title);
+        if (!normTitle) return;
+        const matches = state.songs.filter(
+          (s) => normalizeSongTitleKey(s.meta.title) === normTitle,
+        );
+        if (matches.length > 0) {
+          conflicts.push({
+            incomingIndex,
+            incomingSong,
+            existingSong: matches[0],
+            existingCount: matches.length,
+          });
+        }
+      });
+
+      if (conflicts.length > 0) {
+        set({
+          pendingImportConflicts: {
+            setlists: newSetlists,
+            songs: preparedSongs,
+            conflicts,
+            currentConflictIdx: 0,
+            decisions: {},
+          },
+        });
+        return {
+          importedCount: 0,
+          skippedCount: 0,
+          pendingConflicts: conflicts.length,
+          setlistName: newSetlists[0]?.name,
+        };
+      }
+
+      // Default behavior (no duplicates): create imported setlist(s) cleanly
       const newSongs = preparedSongs;
       const nextSetlists = [...state.setlists, ...newSetlists];
       const nextSongs = [...state.songs, ...newSongs];
@@ -817,6 +930,217 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         setlistName: newSetlists[0]?.name,
         totalInSetlist: newSongs.length,
       };
+    },
+
+    resolveImportConflict: (action, applyToAll) => {
+      const state = get();
+      const session = state.pendingImportConflicts;
+      if (!session) return;
+
+      const cur = session.conflicts[session.currentConflictIdx];
+      if (!cur) return;
+
+      const nextDecisions: Record<number, DuplicateResolution> = {
+        ...session.decisions,
+        [cur.incomingIndex]: action,
+      };
+
+      if (applyToAll) {
+        for (let i = session.currentConflictIdx; i < session.conflicts.length; i++) {
+          nextDecisions[session.conflicts[i].incomingIndex] = action;
+        }
+      } else if (session.currentConflictIdx + 1 < session.conflicts.length) {
+        set({
+          pendingImportConflicts: {
+            ...session,
+            decisions: nextDecisions,
+            currentConflictIdx: session.currentConflictIdx + 1,
+          },
+        });
+        return;
+      }
+
+      // Finalize the entire import applying every per-song decision!
+      const conflictByIdx = new Map(session.conflicts.map((c) => [c.incomingIndex, c]));
+      let workingSongs = [...state.songs];
+      const songsToPersist = new Map<string, SongDocument>();
+      const incomingIdToFinalId = new Map<string, string>();
+
+      let addedCount = 0;
+      let replacedCount = 0;
+      let keptExistingCount = 0;
+      let newVersionsCount = 0;
+      let firstAffectedSongId: string | null = null;
+      let maxOrder = workingSongs.reduce((m, s) => Math.max(m, s.order ?? 0), 0);
+
+      session.songs.forEach((incomingSong, idx) => {
+        const conflict = conflictByIdx.get(idx);
+        const decision = conflict ? (nextDecisions[idx] ?? 'keep-existing') : undefined;
+
+        if (!conflict) {
+          maxOrder += 1;
+          const added: SongDocument = { ...incomingSong, order: maxOrder };
+          workingSongs.push(added);
+          songsToPersist.set(added.id, added);
+          incomingIdToFinalId.set(incomingSong.id, added.id);
+          addedCount += 1;
+          if (!firstAffectedSongId) firstAffectedSongId = added.id;
+          return;
+        }
+
+        const existing =
+          workingSongs.find((s) => s.id === conflict.existingSong.id) ?? conflict.existingSong;
+
+        if (decision === 'keep-existing') {
+          incomingIdToFinalId.set(incomingSong.id, existing.id);
+          keptExistingCount += 1;
+          if (!firstAffectedSongId) firstAffectedSongId = existing.id;
+          return;
+        }
+
+        if (decision === 'replace-existing') {
+          const replaced: SongDocument = {
+            ...incomingSong,
+            id: existing.id,
+            setlistId: existing.setlistId,
+            order: existing.order,
+            createdAt: existing.createdAt,
+            updatedAt: Date.now(),
+            // Preserve existing audio/sync if the newly imported file doesn't carry audio
+            audio: incomingSong.audio ?? existing.audio,
+            meta: {
+              ...incomingSong.meta,
+              version: incomingSong.meta.version?.trim() || existing.meta.version,
+            },
+          };
+          workingSongs = workingSongs.map((s) => (s.id === existing.id ? replaced : s));
+          songsToPersist.set(replaced.id, replaced);
+          incomingIdToFinalId.set(incomingSong.id, replaced.id);
+          replacedCount += 1;
+          if (!firstAffectedSongId) firstAffectedSongId = replaced.id;
+          return;
+        }
+
+        // decision === 'keep-both' (save as an independent new version with automatic "Versão 1", "Versão 2"...)
+        const normTitle = normalizeSongTitleKey(incomingSong.meta.title);
+        let unlabeledAssigned = 0;
+        workingSongs = workingSongs.map((s) => {
+          if (normalizeSongTitleKey(s.meta.title) === normTitle && !s.meta.version?.trim()) {
+            unlabeledAssigned += 1;
+            const labeled: SongDocument = {
+              ...s,
+              meta: { ...s.meta, version: `Versão ${unlabeledAssigned}` },
+              updatedAt: Date.now(),
+            };
+            songsToPersist.set(labeled.id, labeled);
+            return labeled;
+          }
+          return s;
+        });
+
+        const nextVerLabel =
+          incomingSong.meta.version?.trim() || getNextAutoVersionLabel(workingSongs, normTitle);
+        maxOrder += 1;
+        const versionedSong: SongDocument = {
+          ...incomingSong,
+          order: maxOrder,
+          meta: {
+            ...incomingSong.meta,
+            version: nextVerLabel,
+          },
+        };
+        workingSongs.push(versionedSong);
+        songsToPersist.set(versionedSong.id, versionedSong);
+        incomingIdToFinalId.set(incomingSong.id, versionedSong.id);
+        addedCount += 1;
+        newVersionsCount += 1;
+        if (!firstAffectedSongId) firstAffectedSongId = versionedSong.id;
+      });
+
+      // Remap setlist entries to point to the resolved final song IDs
+      const finalNewSetlists: Setlist[] = session.setlists.map((sl) => {
+        const seen = new Set<string>();
+        const remappedEntries = (sl.entries ?? [])
+          .map((e) => ({
+            ...e,
+            songId: incomingIdToFinalId.get(e.songId) ?? e.songId,
+          }))
+          .filter((e) => {
+            if (seen.has(e.songId)) return false;
+            seen.add(e.songId);
+            return true;
+          });
+        return { ...sl, entries: remappedEntries };
+      });
+
+      let nextSetlists = [...state.setlists, ...finalNewSetlists];
+      const setlistsToPersist: Setlist[] = [...finalNewSetlists];
+
+      if (session.standaloneTargetSetlistId && session.setlists.length === 0 && firstAffectedSongId) {
+        const targetSlId = session.standaloneTargetSetlistId;
+        const resolvedId = firstAffectedSongId;
+        nextSetlists = nextSetlists.map((sl) => {
+          if (sl.id !== targetSlId) return sl;
+          if (sl.entries?.some((e) => e.songId === resolvedId)) return sl;
+          const updated = {
+            ...sl,
+            collapsed: false,
+            entries: [...(sl.entries ?? []), { songId: resolvedId }],
+          };
+          setlistsToPersist.push(updated);
+          return updated;
+        });
+      }
+
+      const activeSong =
+        workingSongs.find((s) => s.id === firstAffectedSongId) ??
+        workingSongs.find((s) => s.id === state.activeSongId) ??
+        workingSongs[0];
+      const nextActiveSetlistId =
+        finalNewSetlists[0]?.id ??
+        (session.standaloneTargetSetlistId ?? state.activeSetlistId);
+
+      set({
+        pendingImportConflicts: null,
+        setlists: nextSetlists,
+        songs: workingSongs,
+        activeSongId: activeSong.id,
+        activeSetlistId: nextActiveSetlistId,
+        cursor: { measureIndex: 0, slotIndex: 0 },
+        selection: null,
+        ghostSectionPaste: null,
+        inlineTextEdit: null,
+        liveSuggestions: analyzePatterns(activeSong.measures),
+      });
+
+      for (const sl of setlistsToPersist) void saveSetlistToDb(sl);
+      for (const s of songsToPersist.values()) void saveSongToDb(s);
+      saveLastActiveSongId(activeSong.id);
+
+      const summaryParts: string[] = [];
+      if (addedCount > 0) {
+        summaryParts.push(
+          newVersionsCount > 0
+            ? `${addedCount} adicionada${addedCount > 1 ? 's' : ''} (${newVersionsCount} nova${newVersionsCount > 1 ? 's' : ''} versão)`
+            : `${addedCount} adicionada${addedCount > 1 ? 's' : ''}`,
+        );
+      }
+      if (replacedCount > 0) {
+        summaryParts.push(`${replacedCount} substituída${replacedCount > 1 ? 's' : ''}`);
+      }
+      if (keptExistingCount > 0) {
+        summaryParts.push(`${keptExistingCount} mantida${keptExistingCount > 1 ? 's' : ''}`);
+      }
+      get().showToast(
+        summaryParts.length > 0
+          ? `Importação concluída: ${summaryParts.join(' · ')}.`
+          : 'Importação concluída!',
+      );
+    },
+
+    cancelImportConflict: () => {
+      set({ pendingImportConflicts: null });
+      get().showToast('Importação cancelada.');
     },
 
     deleteSong: (songId) => {
@@ -900,6 +1224,52 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         setlists: state.setlists.map((sl) => (sl.id === setlistId ? updatedSl : sl)),
       });
       void saveSetlistToDb(updatedSl);
+    },
+
+    switchSetlistEntryVersion: (setlistId, currentSongId, targetSongId) => {
+      if (currentSongId === targetSongId) return;
+      const state = get();
+      const targetSl = state.setlists.find((sl) => sl.id === setlistId);
+      const targetSong = state.songs.find((s) => s.id === targetSongId);
+      if (!targetSl || !targetSong) return;
+
+      const resolvedEntries = getSetlistEntries(targetSl, state.songs).map((r) => r.entry);
+      const nextEntries = resolvedEntries.map((entry) =>
+        entry.songId === currentSongId ? { ...entry, songId: targetSongId } : entry,
+      );
+      const updatedSl: Setlist = { ...targetSl, entries: nextEntries };
+      const nextSetlists = state.setlists.map((sl) => (sl.id === setlistId ? updatedSl : sl));
+
+      const wasActiveInThisSetlist =
+        state.activeSongId === currentSongId && state.activeSetlistId === setlistId;
+      const stageOverride =
+        wasActiveInThisSetlist && state.focusMode
+          ? resolvePlaylistStageTranspose(targetSong, nextSetlists, setlistId)
+          : null;
+
+      set({
+        setlists: nextSetlists,
+        ...(wasActiveInThisSetlist
+          ? {
+              activeSongId: targetSongId,
+              cursor: { measureIndex: 0, slotIndex: 0 },
+              selection: null,
+              liveSuggestions: analyzePatterns(targetSong.measures),
+              ...(stageOverride
+                ? {
+                    stageTransposeSemitones: stageOverride.semitones,
+                    stagePreferFlat: stageOverride.preferFlat,
+                  }
+                : {}),
+            }
+          : {}),
+      });
+      void saveSetlistToDb(updatedSl);
+      if (wasActiveInThisSetlist) {
+        saveLastActiveSongId(targetSongId);
+      }
+      const verLabel = targetSong.meta.version?.trim() || 'versão selecionada';
+      get().showToast(`"${targetSong.meta.title}" na setlist ${targetSl.name}: ${verLabel}`);
     },
 
     removeSongFromSetlist: (setlistId, songId) => {
