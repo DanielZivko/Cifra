@@ -607,6 +607,7 @@ function drawLeftBarline(
   topY: number,
   bottomY: number,
   isFirstInRow: boolean,
+  prevRightBarline?: Measure['rightBarline'],
 ): RenderPrimitive[] {
   if (barline === 'invisible') return [];
   if (barline === 'repeat-start') {
@@ -618,7 +619,7 @@ function drawLeftBarline(
       { type: 'line', x1: x + 3.0, y1: topY, x2: x + 3.0, y2: bottomY, strokeWidth: 1.35, color: BLACK },
     ];
   }
-  if (isFirstInRow) {
+  if (isFirstInRow || prevRightBarline === 'invisible') {
     return [{ type: 'line', x1: x, y1: topY, x2: x, y2: bottomY, strokeWidth: 1.35, color: BLACK }];
   }
   return [];
@@ -875,19 +876,45 @@ export function layoutSongScene(song: SongDocument): RenderScene {
       }
 
       const rowPrimitivesStartIdx = primitives.length;
-      const rowVoltaSpans: Array<{ volta: number; x1: number; x2: number }> = [];
+      const rowVoltaSpans: Array<{ volta: number; label?: string; x1: number; x2: number }> = [];
       const rowVoltaObstacles: Array<{ x1: number; x2: number; y1: number; y2: number }> = [];
+      const rowAboveFixedObstacles: Array<{
+        x1: number;
+        x2: number;
+        y1: number;
+        y2: number;
+        isSecondary?: boolean;
+      }> = [];
+      const deferredAboveAnns: Array<{
+        ann: NonNullable<Measure['annotations']>[number];
+        m: Measure;
+        mIdx: number;
+        innerX: number;
+        innerW: number;
+        slotCount: number;
+        aboveSymbolClearX: number;
+        hasSecChords: boolean;
+        stackIdx: number;
+        annBoxes: AnnotationHitBox[];
+      }> = [];
       let activeVolta: number | undefined;
+      let activeVoltaLabel: string | undefined;
       let voltaStartX = 0;
 
       const flushVolta = (endX: number) => {
         if (activeVolta === undefined) return;
-        rowVoltaSpans.push({ volta: activeVolta, x1: voltaStartX, x2: endX });
+        rowVoltaSpans.push({
+          volta: activeVolta,
+          label: activeVoltaLabel,
+          x1: voltaStartX,
+          x2: endX,
+        });
         activeVolta = undefined;
+        activeVoltaLabel = undefined;
       };
 
       let runningX = gridLeft;
-      const rowEndX = gridLeft + row.widths.reduce((sum, w) => sum + w, 0);
+      const gridRight = gridLeft + gridWidth;
 
       row.measureIndices.forEach((mIdx, colIdx) => {
         const m = measures[mIdx];
@@ -902,19 +929,31 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         runningX = barRightX;
 
         if (m.volta !== undefined) {
-          if (activeVolta !== m.volta) {
+          if (activeVolta !== m.volta || activeVoltaLabel !== m.voltaLabel) {
             flushVolta(barX);
             activeVolta = m.volta;
+            activeVoltaLabel = m.voltaLabel;
             voltaStartX = barX;
           }
         } else if (activeVolta !== undefined) {
-          if (m.section || m.leftBarline === 'repeat-start') {
+          if (
+            m.section ||
+            m.leftBarline === 'repeat-start' ||
+            (m.leftBarline === 'invisible' && m.rightBarline === 'invisible')
+          ) {
             flushVolta(barX);
           }
         }
 
         primitives.push(
-          ...drawLeftBarline(m.leftBarline, barX, barTopY, barBottomY, colIdx === 0),
+          ...drawLeftBarline(
+            m.leftBarline,
+            barX,
+            barTopY,
+            barBottomY,
+            colIdx === 0,
+            prevM?.rightBarline,
+          ),
         );
 
         primitives.push(
@@ -933,21 +972,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           const repLabel = `${m.repeatCount}x`;
           const repFs = 16.5;
           const repW = estimateTextWidth(repLabel, repFs, 'uiSemiBold');
-          rowVoltaObstacles.push({
+          const repBox = {
             x1: barRightX - 2 - repW,
             x2: barRightX - 1,
             y1: barTopY - 18.5,
             y2: barTopY - 2,
-          });
+          };
+          rowVoltaObstacles.push(repBox);
+          rowAboveFixedObstacles.push(repBox);
           primitives.push(
-            {
-              type: 'rect',
-              x: barRightX - 4 - repW,
-              y: barTopY - 19,
-              width: repW + 4,
-              height: 17,
-              fill: '#ffffff',
-            },
             {
               type: 'text',
               x: barRightX - 2,
@@ -975,7 +1008,9 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           const bx = barX - 1;
           const by = barTopY - badgeH - (m.leftBarline === 'repeat-start' ? 5.5 : 3.5);
           aboveSymbolClearX = Math.max(aboveSymbolClearX, bx + badgeW + 4.5);
-          rowVoltaObstacles.push({ x1: bx, x2: bx + badgeW, y1: by, y2: by + badgeH });
+          const secBadgeBox = { x1: bx, x2: bx + badgeW, y1: by, y2: by + badgeH };
+          rowVoltaObstacles.push(secBadgeBox);
+          rowAboveFixedObstacles.push(secBadgeBox);
           primitives.push(
             { type: 'rect', x: bx, y: by, width: badgeW, height: badgeH, fill: BLACK, rx: 2 },
             {
@@ -991,6 +1026,31 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           );
         }
 
+        // Pre-detect secondary chords so right-aligned nav markers (To Coda, D.C. al Fine) avoid colliding with them
+        const filledSecondary = m.slots
+          .map((slot, sIdx) => ({ slot, sIdx }))
+          .filter(({ slot }) => Boolean(slot.secondaryChord?.trim()));
+        const hasSecChords = filledSecondary.length > 0;
+        const secFontSizeEst = Math.min(20.5, barHeight * 0.46);
+        let secMaxRightX = barX;
+        if (hasSecChords) {
+          const prePadL =
+            m.leftBarline === 'repeat-start' ? 11.5 : m.leftBarline === 'double' ? 6.5 : 4.5;
+          const prePadR =
+            m.rightBarline === 'repeat-end' ? 11.5 : m.rightBarline === 'final' ? 7.5 : 4.0;
+          const preInnerW = Math.max(12, barWidth - prePadL - prePadR);
+          const preSlotCount = Math.max(1, m.slots.length);
+          const preSlotW = preInnerW / preSlotCount;
+          for (const { slot, sIdx } of filledSecondary) {
+            const rawX = barX + prePadL + sIdx * preSlotW + 0.5;
+            const estW = Math.max(
+              14,
+              estimateTextWidth(slot.secondaryChord!, secFontSizeEst * 0.85, 'chordSemiBold'),
+            );
+            secMaxRightX = Math.max(secMaxRightX, Math.max(rawX, aboveSymbolClearX) + estW);
+          }
+        }
+
         let navJumpBox: NavJumpHitBox | undefined;
         if (m.navMarkers && m.navMarkers.length > 0) {
           let labelRightX = barRightX - 2;
@@ -1003,37 +1063,25 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           const jumpPos = m.navJumpPosition ?? 'above';
           for (const marker of m.navMarkers) {
             if (marker === 'segno') {
-              rowVoltaObstacles.push({
+              const segnoBox = {
                 x1: leftMarkerX - 8,
                 x2: leftMarkerX + 8,
                 y1: barTopY - 23,
                 y2: barTopY - 4,
-              });
-              primitives.push({
-                type: 'rect',
-                x: leftMarkerX - 9.5,
-                y: barTopY - 23.5,
-                width: 19,
-                height: 19.5,
-                fill: '#ffffff',
-              });
+              };
+              rowVoltaObstacles.push(segnoBox);
+              rowAboveFixedObstacles.push(segnoBox);
               primitives.push(...drawSegnoGlyph(leftMarkerX, barTopY - 13.5, 18.5, BLACK));
               aboveSymbolClearX = Math.max(aboveSymbolClearX, leftMarkerX + 13.5);
             } else if (marker === 'coda') {
-              rowVoltaObstacles.push({
+              const codaBox = {
                 x1: leftMarkerX - 9,
                 x2: leftMarkerX + 9,
                 y1: barTopY - 23,
                 y2: barTopY - 4,
-              });
-              primitives.push({
-                type: 'rect',
-                x: leftMarkerX - 10.5,
-                y: barTopY - 23.5,
-                width: 21,
-                height: 19.5,
-                fill: '#ffffff',
-              });
+              };
+              rowVoltaObstacles.push(codaBox);
+              rowAboveFixedObstacles.push(codaBox);
               primitives.push(...drawCodaGlyph(leftMarkerX, barTopY - 13.5, 18.5, BLACK));
               aboveSymbolClearX = Math.max(aboveSymbolClearX, leftMarkerX + 14.5);
             } else {
@@ -1051,8 +1099,8 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                 }
                 const placeBelow = isJumpMarker && jumpPos === 'below';
                 const markerFont: FontKey = isJumpMarker ? 'uiSemiBold' : 'chordSemiBold';
-                const markerFontSize = isJumpMarker ? 16.5 : 13.5;
-                const textW = estimateTextWidth(label, markerFontSize, markerFont);
+                const baseMarkerFontSize = isJumpMarker ? 16.5 : 13.5;
+                const baseTextW = estimateTextWidth(label, baseMarkerFontSize, markerFont);
 
                 if (placeBelow) {
                   const textY = barBottomY + 17.5;
@@ -1062,43 +1110,59 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                     y: textY,
                     text: label,
                     font: markerFont,
-                    fontSize: markerFontSize,
+                    fontSize: baseMarkerFontSize,
                     color: BLACK,
                     align: 'right',
                   });
                   navJumpBox = {
                     measureIndex: mIdx,
-                    x: belowRightX - textW - 2,
+                    x: belowRightX - baseTextW - 2,
                     y: textY - 15,
-                    width: textW + 4,
+                    width: baseTextW + 4,
                     height: 18,
                     position: 'below',
                     label,
                   };
-                  belowRightX -= textW + 6;
+                  belowRightX -= baseTextW + 6;
                 } else {
+                  const baseGlyphW = marker === 'to-coda' ? 18 : 0;
+                  const baseLeftEdge = labelRightX - baseGlyphW - baseTextW;
+                  const collidesWithLeftOrSec =
+                    (hasSecChords && baseLeftEdge < secMaxRightX + 3) ||
+                    (hasVoltaAtStart && baseLeftEdge < aboveSymbolClearX + 2);
+
+                  const markerFontSize = collidesWithLeftOrSec
+                    ? isJumpMarker
+                      ? 13.5
+                      : 11.5
+                    : baseMarkerFontSize;
+                  const textW = estimateTextWidth(label, markerFontSize, markerFont);
+                  const glyphSize = marker === 'to-coda' ? (collidesWithLeftOrSec ? 11.5 : 14) : 0;
+                  const glyphW = marker === 'to-coda' ? (collidesWithLeftOrSec ? 14.5 : 18) : 0;
                   const rightEdgeBox = labelRightX;
-                  const glyphW = marker === 'to-coda' ? 18 : 0;
                   const leftEdgeBox = labelRightX - glyphW - textW;
-                  rowVoltaObstacles.push({
+                  const textY = collidesWithLeftOrSec
+                    ? isJumpMarker
+                      ? barTopY - 19.5
+                      : barTopY - 17.5
+                    : isJumpMarker
+                      ? barTopY - 3
+                      : barTopY - 5.5;
+                  const markerBox = {
                     x1: leftEdgeBox,
                     x2: rightEdgeBox,
-                    y1: barTopY - 19.5,
-                    y2: barTopY - 2,
-                  });
-                  primitives.push({
-                    type: 'rect',
-                    x: leftEdgeBox - 2.5,
-                    y: barTopY - 20,
-                    width: rightEdgeBox - leftEdgeBox + 5,
-                    height: 17.5,
-                    fill: '#ffffff',
-                  });
+                    y1: textY - markerFontSize * 0.95,
+                    y2: textY + 2,
+                  };
+                  rowVoltaObstacles.push(markerBox);
+                  rowAboveFixedObstacles.push(markerBox);
                   if (marker === 'to-coda') {
-                    primitives.push(...drawCodaGlyph(labelRightX - 8, barTopY - 11.5, 14, BLACK));
-                    labelRightX -= 18;
+                    const glyphY = collidesWithLeftOrSec ? textY - 4.0 : barTopY - 11.5;
+                    primitives.push(
+                      ...drawCodaGlyph(labelRightX - glyphSize * 0.55, glyphY, glyphSize, BLACK),
+                    );
+                    labelRightX -= glyphW;
                   }
-                  const textY = isJumpMarker ? barTopY - 3 : barTopY - 5.5;
                   primitives.push({
                     type: 'text',
                     x: labelRightX,
@@ -1264,9 +1328,6 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         }
 
         // iReal Pro Alternate / Secondary Chords rendered in smaller chord typography right ABOVE the measure!
-        const filledSecondary = m.slots
-          .map((slot, sIdx) => ({ slot, sIdx }))
-          .filter(({ slot }) => Boolean(slot.secondaryChord?.trim()));
         if (filledSecondary.length > 0) {
           const secBaselineY = barTopY - 3.0;
           const secFontSize = Math.min(20.5, barHeight * 0.46);
@@ -1283,12 +1344,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               maxSecW,
               Math.max(12, estimateTextWidth(slot.secondaryChord!, secFontSize * 0.85, 'chordSemiBold')),
             );
-            rowVoltaObstacles.push({
+            const secBox = {
               x1: secX,
               x2: secX + secEstW,
               y1: secBaselineY - secFontSize * 0.85,
               y2: secBaselineY + 1,
-            });
+              isSecondary: true,
+            };
+            rowVoltaObstacles.push(secBox);
+            rowAboveFixedObstacles.push(secBox);
             primitives.push(
               ...renderChordAt(secParts, secX, secBaselineY, secFontSize, maxSecW, BLACK),
             );
@@ -1296,24 +1360,39 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         }
 
         // Free-form text annotations (Ctrl+T inline on-sheet!)
+        // Above-staff annotations are deferred until after all bars' fixed badges/markers/secondary chords
+        // on the row are laid out so wide text cleanly dodges neighboring bars' symbols & secondary chords!
         const annBoxes: AnnotationHitBox[] = [];
         let aboveAnnCount = 0;
         let belowAnnCount = 0;
-        const hasSecChords = filledSecondary.length > 0;
         if (m.annotations && m.annotations.length > 0) {
-          const annFontSize = 16.5;
+          const baseAnnFontSize = 16.5;
           m.annotations.forEach((ann) => {
             const isBelow = ann.position === 'below';
-            const stackIdx = isBelow ? belowAnnCount++ : aboveAnnCount++;
-            // Positioned slightly closer to barTopY so it visually anchors unambiguously to its own measure
-            const annY = isBelow
-              ? barBottomY + 17.5 + stackIdx * 17.5
-              : barTopY - (hasSecChords ? 23.0 : 3.0) - stackIdx * 17.5;
+            if (!isBelow) {
+              deferredAboveAnns.push({
+                ann,
+                m,
+                mIdx,
+                innerX,
+                innerW,
+                slotCount,
+                aboveSymbolClearX,
+                hasSecChords,
+                stackIdx: aboveAnnCount++,
+                annBoxes,
+              });
+              return;
+            }
+            const annFontSize = ann.fontScale
+              ? Math.max(10.5, Math.min(18, baseAnnFontSize * ann.fontScale))
+              : baseAnnFontSize;
+            const stackIdx = belowAnnCount++;
+            const annY = barBottomY + 17.5 + stackIdx * 17.5;
             const rawAnnX =
               ann.beat && slotCount > 1
                 ? innerX + ((Math.min(slotCount, Math.max(1, ann.beat)) - 1) / slotCount) * innerW
                 : innerX;
-            const initialAnnX = isBelow ? rawAnnX : Math.max(rawAnnX, aboveSymbolClearX);
             const navParsed = parseNavJumpText(ann.text);
             const repParsed =
               !navParsed && m.rightBarline === 'repeat-end'
@@ -1328,31 +1407,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                 estimateTextWidth(trailPart, annFontSize, 'uiMedium')
               : estimateTextWidth(ann.text, annFontSize, 'uiMedium');
 
-            const clampedToRight = initialAnnX + textW > rowEndX;
+            const clampedToRight = rawAnnX + textW > gridRight;
             const leftEdgeX = clampedToRight
-              ? Math.max(gridLeft, rowEndX - textW)
-              : initialAnnX;
-            const fitsWithinRow = textW <= rowEndX - gridLeft;
-            const textDrawX = clampedToRight && fitsWithinRow ? rowEndX : leftEdgeX;
+              ? Math.max(gridLeft, gridRight - textW)
+              : rawAnnX;
+            const fitsWithinRow = textW <= gridRight - gridLeft;
+            const textDrawX = clampedToRight && fitsWithinRow ? gridRight : leftEdgeX;
             const textAlign: 'left' | 'right' =
               clampedToRight && fitsWithinRow ? 'right' : 'left';
             const w = Math.max(28, textW + 5);
-            if (!isBelow) {
-              rowVoltaObstacles.push({
-                x1: leftEdgeX,
-                x2: Math.min(rowEndX, leftEdgeX + textW),
-                y1: annY - 15.0,
-                y2: annY + 1.5,
-              });
-              primitives.push({
-                type: 'rect',
-                x: leftEdgeX - 2.5,
-                y: annY - 15.5,
-                width: textW + 5,
-                height: 17.5,
-                fill: '#ffffff',
-              });
-            }
 
             if (directive && trailPart.trim().length > 0) {
               const boldW = estimateTextWidth(boldPart, annFontSize, 'uiSemiBold');
@@ -1472,7 +1535,12 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           });
         }
 
-        if (activeVolta !== undefined && m.rightBarline === 'repeat-end') {
+        if (
+          activeVolta !== undefined &&
+          (m.rightBarline === 'repeat-end' ||
+            m.rightBarline === 'double' ||
+            m.rightBarline === 'final')
+        ) {
           flushVolta(barRightX);
         }
 
@@ -1496,29 +1564,184 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         flushVolta(runningX);
       }
 
+      // Render deferred above-staff text annotations with row-wide collision avoidance
+      // against fixed symbols, To Coda, and secondary chords (including neighboring bars!)
+      if (deferredAboveAnns.length > 0) {
+        const baseAnnFontSize = 16.5;
+        const overlapsAny = (x1: number, x2: number, y1: number, y2: number) =>
+          rowAboveFixedObstacles.filter(
+            (o) => o.x1 < x2 + 2 && o.x2 > x1 - 2 && o.y1 < y2 && o.y2 > y1,
+          );
+
+        for (const item of deferredAboveAnns) {
+          const { ann, m, mIdx, innerX, innerW, slotCount, aboveSymbolClearX, hasSecChords, stackIdx, annBoxes } =
+            item;
+          const annFontSize = ann.fontScale
+            ? Math.max(10.5, Math.min(18, baseAnnFontSize * ann.fontScale))
+            : baseAnnFontSize;
+          let annY = barTopY - (hasSecChords ? 23.0 : 3.0) - stackIdx * 17.5;
+          const rawAnnX =
+            ann.beat && slotCount > 1
+              ? innerX + ((Math.min(slotCount, Math.max(1, ann.beat)) - 1) / slotCount) * innerW
+              : innerX;
+          const initialAnnX = Math.max(rawAnnX, aboveSymbolClearX);
+          const navParsed = parseNavJumpText(ann.text);
+          const repParsed =
+            !navParsed && m.rightBarline === 'repeat-end'
+              ? parseRepeatCountText(ann.text)
+              : null;
+          const directive = navParsed ?? repParsed;
+
+          const boldPart = directive ? `${directive.leading}${directive.boldPrefix}` : '';
+          const trailPart = directive ? directive.trailing : '';
+          const textW = directive
+            ? estimateTextWidth(boldPart, annFontSize, 'uiSemiBold') +
+              estimateTextWidth(trailPart, annFontSize, 'uiMedium')
+            : estimateTextWidth(ann.text, annFontSize, 'uiMedium');
+
+          let clampedToRight = initialAnnX + textW > gridRight;
+          let leftEdgeX = clampedToRight
+            ? Math.max(gridLeft, gridRight - textW)
+            : initialAnnX;
+
+          // Check collision against fixed above-staff obstacles on this row
+          const hBandTop = annY - annFontSize * 0.9;
+          const hBandBot = annY + 1.5;
+          const blockers = overlapsAny(leftEdgeX, leftEdgeX + textW, hBandTop, hBandBot);
+          if (blockers.length > 0) {
+            // Try sliding left to clear the leftmost blocking obstacle on the right
+            const minBlockerX1 = Math.min(...blockers.map((b) => b.x1));
+            const shiftedX = minBlockerX1 - 10 - textW;
+            if (
+              shiftedX >= gridLeft &&
+              overlapsAny(shiftedX, shiftedX + textW, hBandTop, hBandBot).length === 0
+            ) {
+              leftEdgeX = shiftedX;
+              clampedToRight = false;
+            } else {
+              // Otherwise bump cleanly onto the upper vertical tier
+              let bumps = 0;
+              while (
+                bumps < 2 &&
+                overlapsAny(leftEdgeX, leftEdgeX + textW, annY - annFontSize * 0.9, annY + 1.5).length > 0
+              ) {
+                annY -= 16.0;
+                bumps += 1;
+              }
+            }
+          }
+
+          const fitsWithinRow = textW <= gridRight - gridLeft;
+          const textDrawX = clampedToRight && fitsWithinRow ? gridRight : leftEdgeX;
+          const textAlign: 'left' | 'right' =
+            clampedToRight && fitsWithinRow ? 'right' : 'left';
+          const w = Math.max(28, textW + 5);
+
+          const placedBox = {
+            x1: leftEdgeX,
+            x2: Math.min(gridRight, leftEdgeX + textW),
+            y1: annY - annFontSize * 0.9,
+            y2: annY + 1.5,
+          };
+          rowVoltaObstacles.push(placedBox);
+          rowAboveFixedObstacles.push(placedBox);
+
+          if (directive && trailPart.trim().length > 0) {
+            const boldW = estimateTextWidth(boldPart, annFontSize, 'uiSemiBold');
+            primitives.push(
+              {
+                type: 'text',
+                x: leftEdgeX,
+                y: annY,
+                text: boldPart,
+                font: 'uiSemiBold',
+                fontSize: annFontSize,
+                color: BLACK,
+                align: 'left',
+              },
+              {
+                type: 'text',
+                x: leftEdgeX + boldW,
+                y: annY,
+                text: trailPart,
+                font: 'uiMedium',
+                fontSize: annFontSize,
+                color: MUTED,
+                align: 'left',
+              },
+            );
+          } else if (directive) {
+            primitives.push({
+              type: 'text',
+              x: textDrawX,
+              y: annY,
+              text: ann.text,
+              font: 'uiSemiBold',
+              fontSize: annFontSize,
+              color: BLACK,
+              align: textAlign,
+            });
+          } else {
+            primitives.push({
+              type: 'text',
+              x: textDrawX,
+              y: annY,
+              text: ann.text,
+              font: 'uiMedium',
+              fontSize: annFontSize,
+              color: MUTED,
+              align: textAlign,
+            });
+          }
+
+          annBoxes.push({
+            annotationId: ann.id,
+            measureIndex: mIdx,
+            x: leftEdgeX - 2,
+            y: annY - 16,
+            width: w,
+            height: 19,
+            position: ann.position,
+            text: ann.text,
+          });
+        }
+      }
+
       // Emit Volta brackets BEFORE row symbols/text, with horizontal line interrupted around every colliding
       // symbol/text bounding box (To Coda, Coda, Segno, D.S., Fine, annotations, section badges, etc.)!
       if (rowVoltaSpans.length > 0) {
-        const vy = barTopY - 14.5;
         const voltaPrimitives: RenderPrimitive[] = [];
         const pad = 3.5;
 
         for (const span of rowVoltaSpans) {
+          const hasSecondaryInSpan = rowAboveFixedObstacles.some(
+            (o) => o.isSecondary && o.x2 > span.x1 && o.x1 < span.x2,
+          );
+          const vy = hasSecondaryInSpan ? barTopY - 22.0 : barTopY - 14.5;
           const vxStart = span.x1 + 1.5;
           const vxEnd = span.x2 - 2;
-          voltaPrimitives.push(
-            { type: 'line', x1: vxStart, y1: vy + 9, x2: vxStart, y2: vy, strokeWidth: 1.35, color: BLACK },
-            {
+          const voltaText = span.label !== undefined ? span.label : `${span.volta}.`;
+          voltaPrimitives.push({
+            type: 'line',
+            x1: vxStart,
+            y1: vy + 9,
+            x2: vxStart,
+            y2: vy,
+            strokeWidth: 1.35,
+            color: BLACK,
+          });
+          if (voltaText.length > 0) {
+            voltaPrimitives.push({
               type: 'text',
               x: span.x1 + 5.0,
               y: vy + 12.0,
-              text: `${span.volta}.`,
+              text: voltaText,
               font: 'uiSemiBold',
               fontSize: 13,
               color: BLACK,
               align: 'left',
-            },
-          );
+            });
+          }
 
           // Subtract any obstacle intervals overlapping [vy - 2, vy + 2]
           const cuts = rowVoltaObstacles

@@ -4,6 +4,7 @@ import {
   ChevronRight,
   FileDown,
   FolderPlus,
+  Link2,
   ListMusic,
   Package,
   Pencil,
@@ -69,10 +70,36 @@ export const Sidebar: React.FC = () => {
     song: SongDocument;
     setlist: Setlist | null;
   } | null>(null);
+  const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const [irealPasteOpen, setIrealPasteOpen] = useState(false);
+  const [irealLinkInput, setIrealLinkInput] = useState('');
 
   const bundleInputRef = useRef<HTMLInputElement | null>(null);
+  const importMenuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const keyPickerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!importMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (importMenuRef.current && !importMenuRef.current.contains(e.target as Node)) {
+        setImportMenuOpen(false);
+        setIrealPasteOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setImportMenuOpen(false);
+        setIrealPasteOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [importMenuOpen]);
 
   useEffect(() => {
     if (editingSetlistId) {
@@ -173,10 +200,26 @@ export const Sidebar: React.FC = () => {
     try {
       const text = await file.text();
       importCifraBundle(text);
+      setImportMenuOpen(false);
+      setIrealPasteOpen(false);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Erro ao importar arquivo .cifra.');
+      showToast(err instanceof Error ? err.message : 'Erro ao importar arquivo.');
     } finally {
       e.target.value = '';
+    }
+  };
+
+  const handleImportIrealLink = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = irealLinkInput.trim();
+    if (!raw) return;
+    try {
+      importCifraBundle(raw);
+      setIrealLinkInput('');
+      setIrealPasteOpen(false);
+      setImportMenuOpen(false);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Link iReal Pro inválido.');
     }
   };
 
@@ -212,18 +255,88 @@ export const Sidebar: React.FC = () => {
           >
             <FolderPlus className="h-3.5 w-3.5" />
           </button>
-          <button
-            type="button"
-            title="Importar música ou setlist (.cifra)"
-            onClick={() => bundleInputRef.current?.click()}
-            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-amber-300 transition"
-          >
-            <Upload className="h-3.5 w-3.5" />
-          </button>
+          <div ref={importMenuRef} className="relative">
+            <button
+              type="button"
+              aria-label="Importar música ou setlist"
+              aria-expanded={importMenuOpen}
+              title="Importar (.cifra ou iReal Pro .html / irealb://)"
+              onClick={() => {
+                setImportMenuOpen((v) => !v);
+                setIrealPasteOpen(false);
+              }}
+              className={`flex h-7 w-7 items-center justify-center rounded-lg transition cursor-pointer ${
+                importMenuOpen
+                  ? 'bg-amber-400 text-neutral-950'
+                  : 'bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-amber-300'
+              }`}
+            >
+              <Upload className="h-3.5 w-3.5" />
+            </button>
+
+            {importMenuOpen && (
+              <div
+                role="dialog"
+                aria-label="Opções de importação"
+                className="absolute right-0 top-[calc(100%+6px)] z-50 w-[224px] rounded-xl bg-[#222222]/98 p-2 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md space-y-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportMenuOpen(false);
+                    bundleInputRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg bg-[#2e2e2e] px-2.5 py-2 text-left text-[11.5px] font-medium text-neutral-100 hover:bg-amber-400 hover:text-neutral-950 transition cursor-pointer"
+                >
+                  <Upload className="h-3.5 w-3.5 shrink-0" />
+                  <span>Arquivo .cifra ou iReal (.html)</span>
+                </button>
+
+                {!irealPasteOpen ? (
+                  <button
+                    type="button"
+                    onClick={() => setIrealPasteOpen(true)}
+                    className="flex w-full items-center gap-2 rounded-lg bg-[#2e2e2e] px-2.5 py-2 text-left text-[11.5px] font-medium text-neutral-100 hover:bg-amber-400 hover:text-neutral-950 transition cursor-pointer"
+                  >
+                    <Link2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>Colar link iReal (irealb://)</span>
+                  </button>
+                ) : (
+                  <form onSubmit={handleImportIrealLink} className="space-y-1.5 pt-0.5">
+                    <textarea
+                      autoFocus
+                      rows={3}
+                      aria-label="Link iReal Pro"
+                      value={irealLinkInput}
+                      onChange={(e) => setIrealLinkInput(e.target.value)}
+                      placeholder="Cole o link irealb://... ou HTML do iReal Pro"
+                      className="w-full resize-none rounded-lg bg-[#181818] p-2 text-[11px] text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/10 focus:ring-amber-400"
+                    />
+                    <div className="flex justify-end gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setIrealPasteOpen(false)}
+                        className="rounded-md bg-[#333333] px-2 py-1 text-[10.5px] text-neutral-300 hover:bg-white/15 cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={!irealLinkInput.trim()}
+                        className="rounded-md bg-amber-400 px-2.5 py-1 text-[10.5px] font-bold text-neutral-950 hover:bg-amber-300 disabled:opacity-40 cursor-pointer"
+                      >
+                        Importar
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+          </div>
           <input
             ref={bundleInputRef}
             type="file"
-            accept=".cifra,.json"
+            accept=".cifra,.json,.html,.htm"
             className="hidden"
             onChange={(e) => void handleImportBundleFile(e)}
           />

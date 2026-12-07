@@ -5,6 +5,7 @@ import { App } from '../src/App';
 import { useCifraStore } from '../src/store/useCifraStore';
 import { createDemoLibrary } from '../src/core/model/defaults';
 import { layoutSongScene } from '../src/core/render/layoutEngine';
+import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
 
 describe('Cifra App UI & KeyEngine integration', () => {
   beforeEach(() => {
@@ -939,5 +940,32 @@ describe('Cifra App UI & KeyEngine integration', () => {
     const m1Restored = scene.pages[0].measureBoxes.find((mb) => mb.measureIndex === 1)!;
     const m2Restored = scene.pages[0].measureBoxes.find((mb) => mb.measureIndex === 2)!;
     expect(m2Restored.systemIndex).toBeGreaterThan(m1Restored.systemIndex);
+  });
+
+  it('imports an iReal Pro setlist link (irealb://) directly from the Sidebar Import menu', () => {
+    render(<App />);
+
+    const prog = obfuscateIrealProgression(
+      '[*AT24<*68 Samba Teste>G |x |E-7 |A7 |D7 |x |G |x Z',
+    );
+    const songBody = ['Samba Teste', 'Compositor X', '', 'Samba', 'G', '', prog, '', '190', '0'].join('=');
+    const irealUrl = `irealb://${encodeURIComponent(`${songBody}===Setlist iReal UI`)}`;
+
+    // Open Sidebar Import popover -> choose "Colar link iReal (irealb://)" -> paste -> submit!
+    fireEvent.click(screen.getByLabelText('Importar música ou setlist'));
+    const dialog = screen.getByRole('dialog', { name: 'Opções de importação' });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Colar link iReal/i }));
+
+    const textarea = within(dialog).getByLabelText('Link iReal Pro');
+    fireEvent.change(textarea, { target: { value: irealUrl } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Importar' }));
+
+    const state = useCifraStore.getState();
+    const importedSetlist = state.setlists.find((sl) => sl.name === 'Setlist iReal UI');
+    expect(importedSetlist).toBeTruthy();
+    const active = state.getActiveSong();
+    expect(active.meta.title).toBe('Samba Teste');
+    expect(active.meta.bpm).toBe(190);
+    expect(active.measures[0].slots[0].rawText).toBe('G');
   });
 });

@@ -26,6 +26,8 @@ export interface TextAnnotation {
   beat?: number;
   text: string;
   position: 'above' | 'below';
+  /** Optional relative font scale for imported charts (e.g. iReal Pro *64/*68 text sizing) */
+  fontScale?: number;
 }
 
 export type RhythmDuration = 'whole' | 'half' | 'quarter' | 'eighth' | 'sixteenth';
@@ -67,6 +69,8 @@ export interface Measure {
   rightBarline?: RightBarline;
   repeatCount?: number;
   volta?: 1 | 2 | 3 | 4;
+  /** Optional custom volta bracket label (e.g. '' for iReal N0 or '1.-3.' for grouped endings) */
+  voltaLabel?: string;
   navMarkers?: NavMarker[];
   /** Optional jump repeat count for D.S. / D.C. markers (2x, 3x, 4x, etc.; default 1x when omitted) */
   navRepeatCount?: number;

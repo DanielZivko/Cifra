@@ -44,6 +44,10 @@ import {
   prepareCifraBundleForImport,
 } from '../core/export/cifraBundle';
 import {
+  isIrealInput,
+  parseIrealToCifraBundle,
+} from '../core/import/irealImporter';
+import {
   effectiveEventQuarterBeats,
   measureCapacityInQuarterBeats,
 } from '../core/render/rhythmRenderer';
@@ -652,7 +656,9 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     },
 
     importCifraBundle: (rawJson) => {
-      const bundle = parseCifraBundle(rawJson);
+      const bundle = isIrealInput(rawJson)
+        ? parseIrealToCifraBundle(rawJson)
+        : parseCifraBundle(rawJson);
       const state = get();
       const fallbackSetlistId =
         state.activeSetlistId ?? state.setlists[0]?.id ?? 'setlist_1';
