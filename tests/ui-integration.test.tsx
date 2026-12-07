@@ -4,6 +4,7 @@ import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import { App } from '../src/App';
 import { useCifraStore } from '../src/store/useCifraStore';
 import { useGoogleSyncStore } from '../src/sync/useGoogleSyncStore';
+import * as googleConfig from '../src/sync/googleConfig';
 import { createDemoLibrary } from '../src/core/model/defaults';
 import { layoutSongScene } from '../src/core/render/layoutEngine';
 import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
@@ -1389,6 +1390,11 @@ describe('Cifra App UI & KeyEngine integration', () => {
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(new Response('{}', { status: 200 }));
+    const credsSpy = vi.spyOn(googleConfig, 'getGoogleOAuthCredentials').mockReturnValue({
+      platform: 'web',
+      clientId: '',
+      configured: false,
+    });
     localStorage.clear();
     useGoogleSyncStore.setState({
       session: null,
@@ -1440,6 +1446,7 @@ describe('Cifra App UI & KeyEngine integration', () => {
     });
     expect(useGoogleSyncStore.getState().session).toBeNull();
     expect(useCifraStore.getState().songs.length).toBe(songCountBefore);
+    credsSpy.mockRestore();
     fetchSpy.mockRestore();
   });
 });

@@ -30,6 +30,7 @@ ios/DerivedData/
 # Editor / env
 .env
 .env.local
+GoogleOAUTH/
 .vscode/
 .idea/
 release-artifacts/

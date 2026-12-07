@@ -1,3 +1,5 @@
+import { App as CapApp } from '@capacitor/app';
+import { Browser } from '@capacitor/browser';
 import {
   GOOGLE_AUTH_ENDPOINT,
   GOOGLE_OAUTH_SCOPES,
@@ -407,18 +409,6 @@ async function runTauriLoopbackOAuth(params: {
   return { code: res.code, redirectUri: res.redirectUri };
 }
 
-interface CapacitorBrowserLike {
-  open: (opts: { url: string; presentationStyle?: string }) => Promise<void>;
-  close?: () => Promise<void>;
-}
-
-interface CapacitorAppLike {
-  addListener: (
-    eventName: 'appUrlOpen',
-    cb: (data: { url: string }) => void,
-  ) => Promise<{ remove: () => Promise<void> }>;
-}
-
 async function runCapacitorMobileOAuth(params: {
   clientId: string;
   codeChallenge: string;
@@ -431,19 +421,6 @@ async function runCapacitorMobileOAuth(params: {
     codeChallenge: params.codeChallenge,
     state: params.state,
   });
-
-  const capGlobal = (window as unknown as {
-    Capacitor?: { Plugins?: { Browser?: CapacitorBrowserLike; App?: CapacitorAppLike } };
-  }).Capacitor;
-
-  const Browser = capGlobal?.Plugins?.Browser;
-  const CapApp = capGlobal?.Plugins?.App;
-
-  if (!Browser || !CapApp) {
-    throw new Error(
-      'Plugins nativos de OAuth (Browser/App) indisponíveis nesta compilação mobile.',
-    );
-  }
 
   return new Promise<{ code: string; redirectUri: string }>((resolve, reject) => {
     let settled = false;
