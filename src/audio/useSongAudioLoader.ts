@@ -5,12 +5,14 @@ import {
   buildLocalAudioSourceKey,
   restoreLocalAudioFileForSong,
 } from './localAudioPersistence';
-import { invokeDownloadYouTubeMp3, isTauriDesktop } from '../platform/tauriBridge';
+import { ensureYouTubeMp3Cached } from './ytCacheManager';
 
 /**
  * Automatically loads the active song's linked audio (local file from IndexedDB/macOS
- * or cached YouTube MP3) in BOTH Visualization Mode and Editor Mode without interrupting
- * playback when toggling between modes.
+ * or background-cached YouTube MP3) in BOTH Visualization Mode and Editor Mode.
+ *
+ * - Background YouTube MP3 downloads continue uninterrupted when switching songs.
+ * - Never falls back to YouTube IFrame embedding (MP3 cache only).
  */
 export function useSongAudioLoader(audioController: CifraAudioController | null): void {
   const songs = useCifraStore((s) => s.songs);
@@ -25,12 +27,14 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
   useEffect(() => {
     if (!audioController || !song) return;
     let cancelled = false;
+    const songId = song.id;
 
     const ytId = song.audio?.videoId || song.audio?.resolvedYoutubeId;
     const localKey = buildLocalAudioSourceKey(song);
 
     if (localKey) {
       if (audioController.getLoadedSourceKey() === localKey) return;
+      audioController.unload();
       audioController.setLoadedSourceKey(localKey);
       updateAudioRuntime({
         isPlaying: false,
@@ -41,7 +45,7 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
       });
 
       void restoreLocalAudioFileForSong(song).then((restoredFile) => {
-        if (cancelled) return;
+        if (cancelled || useCifraStore.getState().activeSongId !== songId) return;
         if (restoredFile) {
           audioController.loadLocalFile(restoredFile);
         } else {
@@ -61,37 +65,32 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
     }
 
     if (ytId) {
-      const ytKey = `yt:${song.id}:${ytId}`;
+      const ytKey = `yt:${songId}:${ytId}`;
       if (audioController.getLoadedSourceKey() === ytKey) return;
-      audioController.setLoadedSourceKey(ytKey);
-      updateAudioRuntime({ error: null });
 
-      void (async () => {
-        try {
-          let data: { ok?: boolean; audioUrl?: string; error?: string };
-          if (isTauriDesktop()) {
-            data = await invokeDownloadYouTubeMp3(ytId);
-          } else {
-            const res = await fetch('/api/yt-cache/download', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ videoId: ytId }),
-            });
-            data = (await res.json()) as { ok?: boolean; audioUrl?: string; error?: string };
-            if (!res.ok) data = { ok: false, error: data.error };
-          }
-          if (cancelled) return;
-          if (data.ok && data.audioUrl) {
-            audioController.loadAudioUrl(data.audioUrl);
-            return;
-          }
-        } catch {
-          // fall back silently if cache endpoint unavailable
+      // Stop previous song's audio immediately while this song's MP3 loads/downloads in background
+      audioController.unload();
+      updateAudioRuntime({
+        isPlaying: false,
+        currentTimeMs: 0,
+        durationMs: 0,
+        ready: false,
+        error: null,
+      });
+
+      // Joins any in-flight background download or starts a new one (never aborted on song switch!)
+      void ensureYouTubeMp3Cached(ytId).then((res) => {
+        if (cancelled || useCifraStore.getState().activeSongId !== songId) return;
+        if (res.ok && res.audioUrl) {
+          audioController.setLoadedSourceKey(ytKey);
+          audioController.loadAudioUrl(res.audioUrl);
+          updateAudioRuntime({ error: null });
+        } else {
+          updateAudioRuntime({
+            error: res.error ?? 'Não foi possível baixar o MP3 do YouTube.',
+          });
         }
-        if (!cancelled) {
-          await audioController.loadYouTube(ytId).catch(() => {});
-        }
-      })();
+      });
       return () => {
         cancelled = true;
       };

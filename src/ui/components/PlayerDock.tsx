@@ -12,8 +12,6 @@ import {
   RotateCcw,
   SkipBack,
   Trash2,
-  Video,
-  X,
 } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
 import {
@@ -24,12 +22,12 @@ import {
 import { estimateBpm, getEffectiveBeatTimestamps } from '../../core/sync/beatSyncEngine';
 import type { CifraAudioController } from '../../audio/audioController';
 import { AppSlider } from './CustomControls';
+import { attachLocalAudioFileToActiveSong } from '../../audio/localAudioPersistence';
 import {
-  attachLocalAudioFileToActiveSong,
-  buildLocalAudioSourceKey,
-  restoreLocalAudioFileForSong,
-} from '../../audio/localAudioPersistence';
-import { invokeDownloadYouTubeMp3, isTauriDesktop } from '../../platform/tauriBridge';
+  ensureYouTubeMp3Cached,
+  getYtCacheEntry,
+  useYtCacheStatus,
+} from '../../audio/ytCacheManager';
 
 interface PlayerDockProps {
   audioController: CifraAudioController | null;
@@ -78,198 +76,121 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
   );
 
   const [urlInput, setUrlInput] = useState(song.audio?.url ?? '');
-  const [showVideoPopup, setShowVideoPopup] = useState(false);
   const [speedPopoverOpen, setSpeedPopoverOpen] = useState(false);
-  const [loadingMeta, setLoadingMeta] = useState(false);
-  const [cacheStatus, setCacheStatus] = useState<'idle' | 'downloading' | 'cached' | 'iframe'>('idle');
   const [scrubMs, setScrubMs] = useState<number | null>(null);
 
-  const ytHostRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const speedPopoverRef = useRef<HTMLDivElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const lastDragSeekPerfRef = useRef<number>(0);
 
+  const activeYtId = song.audio?.videoId || song.audio?.resolvedYoutubeId;
+  const { entry: ytCacheEntry, activeDownloadCount } = useYtCacheStatus(activeYtId);
+
   useEffect(() => {
     setUrlInput(song.audio?.url ?? song.audio?.localFileName ?? '');
   }, [song.id, song.audio?.url, song.audio?.localFileName]);
-
-  useEffect(() => {
-    setCacheStatus('idle');
-  }, [song.id]);
-
-  useEffect(() => {
-    audioController?.attachYouTubeContainer(ytHostRef.current);
-  }, [audioController]);
-
-  const loadYouTubeViaMp3Cache = async (videoId: string, silent = false): Promise<boolean> => {
-    if (!audioController) return false;
-    audioController.setLoadedSourceKey(`yt:${song.id}:${videoId}`);
-    setCacheStatus('downloading');
-    updateAudioRuntime({ error: null });
-    if (!silent) {
-      showToast('Baixando MP3 do YouTube para cache temporário...');
-    }
-    let cacheErrorMsg: string | null = null;
-    try {
-      let data: {
-        ok?: boolean;
-        cached?: boolean;
-        audioUrl?: string;
-        error?: string;
-      };
-      if (isTauriDesktop()) {
-        data = await invokeDownloadYouTubeMp3(videoId);
-      } else {
-        const res = await fetch('/api/yt-cache/download', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoId }),
-        });
-        data = (await res.json()) as {
-          ok?: boolean;
-          cached?: boolean;
-          audioUrl?: string;
-          error?: string;
-        };
-        if (!res.ok) {
-          cacheErrorMsg = data.error ?? `HTTP ${res.status}`;
-          data = { ok: false };
-        }
-      }
-      if (data.ok && data.audioUrl) {
-        updateAudioRuntime({ error: null });
-        audioController.loadAudioUrl(data.audioUrl);
-        setCacheStatus('cached');
-        if (!silent) {
-          showToast(
-            data.cached
-              ? 'MP3 recuperado do cache! Aperte Espaço para tocar.'
-              : 'MP3 baixado e salvo em cache! Aperte Espaço para tocar.',
-          );
-        }
-        return true;
-      }
-      cacheErrorMsg = cacheErrorMsg ?? data.error ?? 'Erro desconhecido no cache';
-    } catch (err) {
-      cacheErrorMsg = err instanceof Error ? err.message : String(err);
-    }
-    setCacheStatus('iframe');
-    if (cacheErrorMsg) {
-      updateAudioRuntime({ error: `Cache MP3 falhou (${cacheErrorMsg}) — tentando YouTube IFrame...` });
-    }
-    await audioController.loadYouTube(videoId);
-    return false;
-  };
-
-  // Auto-load saved audio (Local file from IndexedDB / macOS storage, OR YouTube MP3 cache) when switching songs or reopening app!
-  useEffect(() => {
-    if (!audioController) return;
-    let cancelled = false;
-
-    const ytId = song.audio?.videoId || song.audio?.resolvedYoutubeId;
-    const localKey = buildLocalAudioSourceKey(song);
-
-    if (localKey) {
-      if (audioController.getLoadedSourceKey() === localKey) return;
-      audioController.setLoadedSourceKey(localKey);
-      updateAudioRuntime({ isPlaying: false, currentTimeMs: 0, durationMs: 0, ready: false, error: null });
-
-      void restoreLocalAudioFileForSong(song).then((restoredFile) => {
-        if (cancelled) return;
-        if (restoredFile) {
-          audioController.loadLocalFile(restoredFile);
-        } else {
-          audioController.unload();
-          updateAudioRuntime({
-            isPlaying: false,
-            currentTimeMs: 0,
-            durationMs: 0,
-            ready: false,
-            error: `Áudio local "${song.audio?.localFileName ?? ''}" precisa ser vinculado novamente (arraste o arquivo ou clique na pasta).`,
-          });
-        }
-      });
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    if (ytId) {
-      const ytKey = `yt:${song.id}:${ytId}`;
-      if (audioController.getLoadedSourceKey() === ytKey) return;
-      void loadYouTubeViaMp3Cache(ytId, true);
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    // Switched to a song without playable local/YouTube audio -> unload previous song cleanly
-    if (audioController.getLoadedSourceKey() !== null) {
-      audioController.unload();
-      updateAudioRuntime({ isPlaying: false, currentTimeMs: 0, durationMs: 0, ready: false, error: null });
-    }
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    song.id,
-    song.audio?.sourceType,
-    song.audio?.localAudioId,
-    song.audio?.localFileName,
-    song.audio?.videoId,
-    song.audio?.resolvedYoutubeId,
-    audioController,
-  ]);
 
   const handleLoadUrl = async (rawValue?: string) => {
     const raw = (rawValue ?? urlInput).trim();
     if (!raw) return;
 
+    const targetSongId = song.id;
+    const targetSongTitle = song.meta.title.trim() || 'Sem Título';
     const parsed = parseMediaLink(raw);
+
     if (parsed.sourceType === 'youtube' && parsed.videoId) {
-      setLoadingMeta(true);
+      const videoId = parsed.videoId;
+      const alreadyCached = getYtCacheEntry(videoId).status === 'cached';
+
+      // 1. Immediately persist the YouTube link on THIS song so switching songs NEVER loses it!
       updateAudioRuntime({ error: null });
-      const [meta, usedMp3Cache] = await Promise.all([
-        fetchLinkMetadata(parsed),
-        loadYouTubeViaMp3Cache(parsed.videoId, false),
-      ]);
       setAudioConfig(
         {
           sourceType: 'youtube',
           url: parsed.url,
-          videoId: parsed.videoId,
+          videoId,
         },
-        meta,
+        undefined,
+        targetSongId,
       );
-      setLoadingMeta(false);
-      if (meta.title && usedMp3Cache) {
-        showToast(`MP3 em cache: ${meta.title} (Espaço para tocar)`);
+
+      if (!alreadyCached) {
+        showToast(`Link salvo em "${targetSongTitle}" — baixando MP3 em segundo plano...`);
       }
+
+      // 2. Fetch metadata in background scoped strictly to targetSongId
+      void fetchLinkMetadata(parsed).then((meta) => {
+        if (!meta.title && !meta.artist) return;
+        const currentTarget = useCifraStore
+          .getState()
+          .songs.find((s) => s.id === targetSongId);
+        if (!currentTarget || currentTarget.audio?.videoId !== videoId) return;
+        useCifraStore.getState().setAudioConfig(
+          currentTarget.audio,
+          meta,
+          targetSongId,
+        );
+      });
+
+      // 3. Kick off (or join) detached background MP3 cache download (never falls back to YouTube IFrame!)
+      void ensureYouTubeMp3Cached(videoId).then((res) => {
+        const latestSong = useCifraStore
+          .getState()
+          .songs.find((s) => s.id === targetSongId);
+        const label = latestSong?.meta.title.trim() || targetSongTitle;
+        if (res.ok && res.audioUrl) {
+          if (!alreadyCached) {
+            useCifraStore
+              .getState()
+              .showToast(
+                res.cached
+                  ? `MP3 recuperado do cache: "${label}"`
+                  : `MP3 baixado em cache: "${label}"`,
+              );
+          }
+        } else if (useCifraStore.getState().activeSongId === targetSongId) {
+          useCifraStore.getState().updateAudioRuntime({
+            error: res.error ?? 'Não foi possível baixar o MP3 do YouTube.',
+          });
+        }
+      });
       return;
     }
 
     if (parsed.sourceType === 'spotify' && parsed.spotifyId) {
-      setLoadingMeta(true);
       updateAudioRuntime({ error: null });
-      const meta = await fetchLinkMetadata(parsed);
       setAudioConfig(
         {
           sourceType: 'spotify',
           url: parsed.url,
           spotifyId: parsed.spotifyId,
-          spotifyTitle: meta.title,
-          spotifyArtist: meta.artist,
         },
-        meta,
+        undefined,
+        targetSongId,
       );
-      setLoadingMeta(false);
-      showToast(
-        meta.title
-          ? `Spotify detectado: ${meta.title} — metadados preenchidos!`
-          : 'Link do Spotify carregado! Use o player embutido ou vincule YouTube para 0.5x–1.25x.',
-      );
+      void fetchLinkMetadata(parsed).then((meta) => {
+        const currentTarget = useCifraStore
+          .getState()
+          .songs.find((s) => s.id === targetSongId);
+        if (!currentTarget?.audio || currentTarget.audio.spotifyId !== parsed.spotifyId) return;
+        useCifraStore.getState().setAudioConfig(
+          {
+            ...currentTarget.audio,
+            spotifyTitle: meta.title,
+            spotifyArtist: meta.artist,
+          },
+          meta,
+          targetSongId,
+        );
+        useCifraStore
+          .getState()
+          .showToast(
+            meta.title
+              ? `Spotify detectado: ${meta.title} — metadados preenchidos!`
+              : 'Link do Spotify carregado! Use o player embutido ou vincule YouTube para 0.5x–1.25x.',
+          );
+      });
       return;
     }
 
@@ -422,27 +343,6 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
 
   return (
     <footer className="relative shrink-0 rounded-2xl bg-[#383838] px-4 py-2.5 text-neutral-200 shadow-inner">
-      {/* Hidden or Pop-up YouTube IFrame container */}
-      <div
-        className={`absolute bottom-[calc(100%+10px)] left-4 z-40 overflow-hidden rounded-xl bg-black shadow-2xl ring-1 ring-white/20 transition-all ${
-          showVideoPopup
-            ? 'h-[152px] w-[264px] opacity-100 pointer-events-auto'
-            : 'h-[1px] w-[1px] opacity-0 pointer-events-none'
-        }`}
-      >
-        <div className="flex items-center justify-between bg-[#252525] px-2 py-1 text-[10px] text-neutral-300">
-          <span>YouTube Player</span>
-          <button
-            type="button"
-            onClick={() => setShowVideoPopup(false)}
-            className="text-neutral-400 hover:text-white"
-          >
-            <X className="h-3 w-3" />
-          </button>
-        </div>
-        <div ref={ytHostRef} className="h-[135px] w-[264px]" />
-      </div>
-
       {/* Spotify Hybrid Pop-up Bar when Spotify URL is loaded without YouTube bridge */}
       {isSpotifyOnly && song.audio?.spotifyId && (
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#272727] px-3 py-1.5 text-xs ring-1 ring-emerald-500/30">
@@ -580,11 +480,10 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
             />
             <button
               type="button"
-              disabled={loadingMeta}
               onClick={() => void handleLoadUrl()}
               className="absolute right-1 top-1/2 -translate-y-1/2 rounded-lg bg-[#3c3c3c] px-2 py-0.5 text-[10.5px] font-medium text-neutral-200 hover:bg-amber-400 hover:text-neutral-950 transition"
             >
-              {loadingMeta ? '...' : 'Abrir'}
+              Abrir
             </button>
           </div>
 
@@ -612,33 +511,35 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
               Áudio Local
             </span>
           )}
-          {cacheStatus === 'downloading' && (
-            <span className="shrink-0 rounded-lg bg-amber-500/20 px-2 py-1 text-[10px] font-medium text-amber-300 animate-pulse">
-              Baixando MP3...
+          {ytCacheEntry.status === 'downloading' && (
+            <span
+              data-testid="yt-downloading-badge"
+              className="shrink-0 rounded-lg bg-amber-500/20 px-2 py-1 text-[10px] font-medium text-amber-300 animate-pulse"
+            >
+              {activeDownloadCount > 1
+                ? `Baixando MP3 (${activeDownloadCount})...`
+                : 'Baixando MP3...'}
             </span>
           )}
-          {cacheStatus === 'cached' && (
+          {ytCacheEntry.status !== 'downloading' && activeDownloadCount > 0 && (
             <span
+              data-testid="yt-bg-downloading-badge"
+              title={`${activeDownloadCount} download(s) de MP3 em andamento em segundo plano`}
+              className="shrink-0 rounded-lg bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-300/90 animate-pulse"
+            >
+              {activeDownloadCount === 1
+                ? '1 MP3 em 2º plano...'
+                : `${activeDownloadCount} MP3s em 2º plano...`}
+            </span>
+          )}
+          {ytCacheEntry.status === 'cached' && (
+            <span
+              data-testid="yt-cached-badge"
               title="Áudio MP3 salvo em cache temporário local (funciona mesmo em vídeos bloqueados!)"
               className="shrink-0 rounded-lg bg-emerald-500/20 px-2 py-1 text-[10px] font-semibold text-emerald-300"
             >
               MP3 Cache
             </span>
-          )}
-
-          {song.audio?.videoId && cacheStatus === 'iframe' && (
-            <button
-              type="button"
-              title="Mostrar/ocultar mini vídeo do YouTube"
-              onClick={() => setShowVideoPopup((v) => !v)}
-              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition ${
-                showVideoPopup
-                  ? 'bg-amber-400 text-neutral-950'
-                  : 'bg-[#272727] text-neutral-300 hover:bg-[#444444]'
-              }`}
-            >
-              <Video className="h-4 w-4" />
-            </button>
           )}
         </div>
 

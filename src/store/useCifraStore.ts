@@ -328,7 +328,11 @@ interface CifraStoreState {
   redo: () => void;
 
   // Audio & Beat Sync actions
-  setAudioConfig: (audio: AudioLinkConfig | undefined, autoMeta?: { title?: string; artist?: string }) => void;
+  setAudioConfig: (
+    audio: AudioLinkConfig | undefined,
+    autoMeta?: { title?: string; artist?: string },
+    targetSongId?: string,
+  ) => void;
   updateAudioRuntime: (patch: Partial<AudioRuntimeState>) => void;
   setSyncMode: (mode: SyncStateMode) => void;
   setSyncTapMode: (mode: 'per-beat' | 'per-bar') => void;
@@ -2714,29 +2718,40 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       void saveSongToDb(nextSnap);
     },
 
-    setAudioConfig: (audio, autoMeta) => {
-      const activeId = get().getActiveSong().id;
+    setAudioConfig: (audio, autoMeta, targetSongId) => {
+      const state = get();
+      const songId = targetSongId ?? state.getActiveSong().id;
+      const targetSong = state.songs.find((s) => s.id === songId);
+      if (!targetSong) return;
+
       if (!audio || audio.sourceType !== 'local') {
-        void deleteAudioFileFromDb(activeId);
+        void deleteAudioFileFromDb(songId);
         if (isNativeMacApp()) {
-          void fetch(`/api/local-audio/file/${encodeURIComponent(activeId)}`, {
+          void fetch(`/api/local-audio/file/${encodeURIComponent(songId)}`, {
             method: 'DELETE',
           }).catch(() => {});
         }
       }
-      commitSongChange(
-        (draft) => {
-          const existingSync = draft.audio?.syncMap;
-          draft.audio = audio ? { ...audio, syncMap: audio.syncMap ?? existingSync } : undefined;
-          if (autoMeta?.title && (!draft.meta.title.trim() || draft.meta.title === 'Nova Música')) {
-            draft.meta.title = autoMeta.title;
-          }
-          if (autoMeta?.artist && !draft.meta.composer.trim()) {
-            draft.meta.composer = autoMeta.artist;
-          }
-        },
-        { pushUndo: false },
-      );
+
+      const existingSync = targetSong.audio?.syncMap;
+      const nextMeta = { ...targetSong.meta };
+      if (autoMeta?.title && (!nextMeta.title.trim() || nextMeta.title === 'Nova Música')) {
+        nextMeta.title = autoMeta.title;
+      }
+      if (autoMeta?.artist && !nextMeta.composer.trim()) {
+        nextMeta.composer = autoMeta.artist;
+      }
+      const updatedSong: SongDocument = {
+        ...targetSong,
+        meta: nextMeta,
+        audio: audio ? { ...audio, syncMap: audio.syncMap ?? existingSync } : undefined,
+        updatedAt: Date.now(),
+      };
+
+      set({
+        songs: state.songs.map((s) => (s.id === songId ? updatedSong : s)),
+      });
+      void saveSongToDb(updatedSong);
     },
 
     updateAudioRuntime: (patch) => {

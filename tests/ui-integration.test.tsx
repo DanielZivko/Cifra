@@ -6,6 +6,7 @@ import { useCifraStore } from '../src/store/useCifraStore';
 import { createDemoLibrary } from '../src/core/model/defaults';
 import { layoutSongScene } from '../src/core/render/layoutEngine';
 import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
+import { resetYtCacheManagerForTests } from '../src/audio/ytCacheManager';
 
 describe('Cifra App UI & KeyEngine integration', () => {
   beforeEach(() => {
@@ -1167,5 +1168,110 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id2}`).textContent).toBe('1');
     expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id0}`).textContent).toBe('2');
     expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id1}`).textContent).toBe('3');
+  });
+
+  it('persists YouTube links immediately when switching songs mid-download, downloads in background, and never falls back to YouTube IFrame', async () => {
+    resetYtCacheManagerForTests();
+
+    const resolvers: Record<string, (val: Response) => void> = {};
+    const requestedVideoIds: string[] = [];
+    const origFetch = globalThis.fetch;
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/yt-cache/download')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { videoId: string };
+        requestedVideoIds.push(body.videoId);
+        return new Promise<Response>((resolve) => {
+          resolvers[body.videoId] = resolve;
+        });
+      }
+      // oEmbed metadata stub
+      return Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    }) as typeof fetch;
+
+    try {
+      render(<App />);
+      act(() => {
+        const st = useCifraStore.getState();
+        if (st.focusMode) st.toggleFocusMode();
+        st.addSong('setlist_1', 'Música B', 'Samba');
+        st.selectSong(st.songs[0].id, 'setlist_1');
+      });
+
+      const songAId = useCifraStore.getState().songs[0].id;
+      const songBId = useCifraStore.getState().songs.find((s) => s.meta.title === 'Música B')!.id;
+
+      // Paste YouTube link #1 on Song A while download is pending
+      const urlInput = screen.getByPlaceholderText('Colar link YouTube ou Spotify...');
+      fireEvent.change(urlInput, { target: { value: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Abrir' }));
+
+      // Link #1 is IMMEDIATELY saved on Song A even BEFORE the download resolves!
+      expect(useCifraStore.getState().songs.find((s) => s.id === songAId)?.audio?.videoId).toBe(
+        'dQw4w9WgXcQ',
+      );
+
+      // Immediately switch to Song B while link #1 is STILL downloading!
+      act(() => {
+        useCifraStore.getState().selectSong(songBId, 'setlist_1');
+      });
+
+      // Paste YouTube link #2 on Song B
+      fireEvent.change(screen.getByPlaceholderText('Colar link YouTube ou Spotify...'), {
+        target: { value: 'https://www.youtube.com/watch?v=9bZkp7q19f0' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Abrir' }));
+
+      // BOTH songs have their own distinct YouTube links saved, and BOTH downloads started without canceling #1!
+      expect(useCifraStore.getState().songs.find((s) => s.id === songAId)?.audio?.videoId).toBe(
+        'dQw4w9WgXcQ',
+      );
+      expect(useCifraStore.getState().songs.find((s) => s.id === songBId)?.audio?.videoId).toBe(
+        '9bZkp7q19f0',
+      );
+      expect(requestedVideoIds).toContain('dQw4w9WgXcQ');
+      expect(requestedVideoIds).toContain('9bZkp7q19f0');
+      // Deduplicated: each videoId requested exactly once despite PlayerDock + useSongAudioLoader!
+      expect(requestedVideoIds.filter((id) => id === 'dQw4w9WgXcQ')).toHaveLength(1);
+      expect(requestedVideoIds.filter((id) => id === '9bZkp7q19f0')).toHaveLength(1);
+
+      // Resolve #1 successfully in background, and fail #2 -> verify NO YouTube IFrame script is ever injected!
+      await act(async () => {
+        resolvers['dQw4w9WgXcQ'](
+          new Response(
+            JSON.stringify({
+              ok: true,
+              cached: false,
+              audioUrl: '/api/yt-cache/file/dQw4w9WgXcQ.mp3',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+        resolvers['9bZkp7q19f0'](
+          new Response(JSON.stringify({ ok: false, error: 'Erro simulado MP3' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      expect(
+        document.querySelector('script[src*="youtube.com/iframe_api"]'),
+      ).toBeNull();
+      expect(useCifraStore.getState().audioRuntime.error).toContain('Erro simulado MP3');
+      expect(useCifraStore.getState().songs.find((s) => s.id === songAId)?.audio?.videoId).toBe(
+        'dQw4w9WgXcQ',
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      resetYtCacheManagerForTests();
+    }
   });
 });
