@@ -820,4 +820,25 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(useCifraStore.getState().pickingAnchor).toBe(false);
     expect(screen.queryByTestId('anchor-hover-highlight')).toBeNull();
   });
+
+  it('inserting a mid-song time signature via Inspector with selected measures automatically restores original meter on the following measure', () => {
+    render(<App />);
+
+    // Select measures 2..3 (1-based: compassos 3–4) on O Mar Serenou (2/4)
+    act(() => {
+      useCifraStore.getState().setSelectionRange({ startMeasure: 2, endMeasure: 3 });
+    });
+
+    const meterSelect = screen.getByLabelText('Mudança de compasso neste compasso') as HTMLSelectElement;
+    fireEvent.change(meterSelect, { target: { value: '3/4' } });
+
+    const measures = useCifraStore.getState().getActiveSong().measures;
+    expect(measures[2].timeSignature).toEqual({ beats: 3, beatType: 4 });
+    expect(measures[3].timeSignature).toBeUndefined();
+    expect(measures[2].slots.length).toBe(3);
+    expect(measures[3].slots.length).toBe(3);
+    // Measure 4 (next after selection) automatically reverts to 2/4
+    expect(measures[4].timeSignature).toEqual({ beats: 2, beatType: 4 });
+    expect(measures[4].slots.length).toBe(2);
+  });
 });

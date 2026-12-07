@@ -197,6 +197,7 @@ export const CommandPaletteModal: React.FC = () => {
   const toggleLinearView = useCifraStore((s) => s.toggleLinearView);
   const linearView = useCifraStore((s) => s.linearView);
   const cursor = useCifraStore((s) => s.cursor);
+  const selection = useCifraStore((s) => s.selection);
   const setMeasureTimeSignature = useCifraStore((s) => s.setMeasureTimeSignature);
   const getActiveSong = useCifraStore((s) => s.getActiveSong);
   const showToast = useCifraStore((s) => s.showToast);
@@ -284,27 +285,44 @@ export const CommandPaletteModal: React.FC = () => {
       hint: 'Visualização',
       run: () => toggleLinearView(),
     },
-    ...(
-      [
-        ['2/4', 2, 4],
-        ['3/4', 3, 4],
-        ['4/4', 4, 4],
-        ['5/4', 5, 4],
-        ['6/8', 6, 8],
-        ['7/8', 7, 8],
-      ] as const
-    ).map(([label, beats, beatType]) => ({
-      id: `meter_${label}`,
-      label: `Mudar fórmula de compasso aqui (c.${cursor.measureIndex + 1}) para ${label}`,
-      hint: 'Compasso',
-      run: () => setMeasureTimeSignature(cursor.measureIndex, { beats, beatType }),
-    })),
-    {
-      id: 'meter_clear',
-      label: `Remover mudança de compasso no c.${cursor.measureIndex + 1}`,
-      hint: 'Compasso',
-      run: () => setMeasureTimeSignature(cursor.measureIndex, undefined),
-    },
+    ...(() => {
+      const meterStart = selection
+        ? Math.min(selection.startMeasure, selection.endMeasure)
+        : cursor.measureIndex;
+      const meterEnd = selection
+        ? Math.max(selection.startMeasure, selection.endMeasure)
+        : undefined;
+      const totalMeasures = getActiveSong().measures.length;
+      const scopeDesc = selection
+        ? meterStart === meterEnd
+          ? `c.${meterStart + 1}${meterEnd! + 1 < totalMeasures ? `, volta no c.${meterEnd! + 2}` : ''}`
+          : `c.${meterStart + 1}–${meterEnd! + 1}${meterEnd! + 1 < totalMeasures ? `, volta no c.${meterEnd! + 2}` : ''}`
+        : `c.${meterStart + 1}`;
+
+      return [
+        ...(
+          [
+            ['2/4', 2, 4],
+            ['3/4', 3, 4],
+            ['4/4', 4, 4],
+            ['5/4', 5, 4],
+            ['6/8', 6, 8],
+            ['7/8', 7, 8],
+          ] as const
+        ).map(([label, beats, beatType]) => ({
+          id: `meter_${label}`,
+          label: `Mudar fórmula de compasso (${scopeDesc}) para ${label}`,
+          hint: 'Compasso',
+          run: () => setMeasureTimeSignature(meterStart, { beats, beatType }, meterEnd),
+        })),
+        {
+          id: 'meter_clear',
+          label: `Remover mudança de compasso (${selection ? (meterStart === meterEnd ? `c.${meterStart + 1}` : `c.${meterStart + 1}–${meterEnd! + 1}`) : `c.${meterStart + 1}`})`,
+          hint: 'Compasso',
+          run: () => setMeasureTimeSignature(meterStart, undefined, meterEnd),
+        },
+      ];
+    })(),
     ...songs.map((s) => ({
       id: `song_${s.id}`,
       label: `Abrir: ${s.meta.title || 'Sem Título'}${s.meta.composer ? ` — ${s.meta.composer}` : ''}`,

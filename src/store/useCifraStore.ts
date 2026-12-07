@@ -291,7 +291,11 @@ interface CifraStoreState {
   updateMeta: (patch: Partial<SongMeta>) => void;
   setSongWrittenKey: (newKey: string | undefined, mode: 'nominal' | 'transpose') => void;
   changeTimeSignature: (ts: TimeSignature) => void;
-  setMeasureTimeSignature: (measureIndex: number, ts: TimeSignature | undefined) => void;
+  setMeasureTimeSignature: (
+    measureIndex: number,
+    ts: TimeSignature | undefined,
+    endMeasureIndex?: number,
+  ) => void;
   transpose: (semitones: number, preferFlat?: boolean) => void;
   toggleEnharmonic: () => void;
 
@@ -2220,6 +2224,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         // Adjust measure slot counts smoothly ONLY up to the first mid-song meter change
         for (let i = 0; i < draft.measures.length; i++) {
           const m = draft.measures[i];
+          if (i === 0) m.timeSignature = undefined;
           if (i > 0 && m.timeSignature) break;
           const fresh = createSlotsForTimeSignature(ts);
           m.slots.forEach((oldSlot, idx) => {
@@ -2238,54 +2243,118 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       set({ cursor: { measureIndex: get().cursor.measureIndex, slotIndex: 0 } });
     },
 
-    setMeasureTimeSignature: (measureIndex, ts) => {
-      if (measureIndex <= 0) {
+    setMeasureTimeSignature: (measureIndex, ts, endMeasureIndex) => {
+      const sel = get().selection;
+      const isRangeScoped = endMeasureIndex !== undefined || sel !== null;
+      const rawStart =
+        endMeasureIndex !== undefined
+          ? Math.min(measureIndex, endMeasureIndex)
+          : sel !== null
+            ? Math.min(sel.startMeasure, sel.endMeasure)
+            : measureIndex;
+      const rawEnd =
+        endMeasureIndex !== undefined
+          ? Math.max(measureIndex, endMeasureIndex)
+          : sel !== null
+            ? Math.max(sel.startMeasure, sel.endMeasure)
+            : measureIndex;
+
+      const sameTs = (a: TimeSignature, b: TimeSignature) =>
+        a.beats === b.beats && a.beatType === b.beatType;
+
+      const adaptSlots = (cur: Measure, targetTs: TimeSignature) => {
+        const fresh = createSlotsForTimeSignature(targetTs);
+        cur.slots.forEach((oldSlot, idx) => {
+          if (idx < fresh.length) {
+            fresh[idx].rawText = oldSlot.rawText;
+            fresh[idx].secondaryChord = oldSlot.secondaryChord;
+            fresh[idx].fermata = oldSlot.fermata;
+            fresh[idx].diamond = oldSlot.diamond;
+            fresh[idx].breakHit = oldSlot.breakHit;
+            fresh[idx].small = oldSlot.small;
+          }
+        });
+        cur.slots = fresh;
+      };
+
+      // Unscoped change on measure 0 behaves as global song time signature change
+      if (!isRangeScoped && rawStart <= 0) {
         if (ts) get().changeTimeSignature(ts);
         return;
       }
 
+      let revertedTo: TimeSignature | null = null;
+      let finalStart = rawStart;
+      let finalEnd = rawEnd;
+
       commitSongChange((draft) => {
-        const m = draft.measures[measureIndex];
-        if (!m) return;
+        if (draft.measures.length === 0) return;
+        const clampedStart = Math.max(0, Math.min(rawStart, draft.measures.length - 1));
+        const clampedEnd = Math.max(clampedStart, Math.min(rawEnd, draft.measures.length - 1));
+        finalStart = clampedStart;
+        finalEnd = clampedEnd;
 
-        const prevTs = getEffectiveTimeSignature(
-          draft.measures,
-          draft.meta.timeSignature,
-          measureIndex - 1,
-        );
+        const startMeasure = draft.measures[clampedStart];
+        if (!startMeasure) return;
 
-        const isSameAsPrev =
-          ts !== undefined && ts.beats === prevTs.beats && ts.beatType === prevTs.beatType;
+        const prevTs =
+          clampedStart > 0
+            ? getEffectiveTimeSignature(draft.measures, draft.meta.timeSignature, clampedStart - 1)
+            : draft.meta.timeSignature;
 
-        if (!ts || isSameAsPrev) {
-          m.timeSignature = undefined;
-        } else {
-          m.timeSignature = { ...ts };
+        if (!isRangeScoped) {
+          const isSameAsPrev = ts !== undefined && sameTs(ts, prevTs);
+          startMeasure.timeSignature = !ts || isSameAsPrev ? undefined : { ...ts };
+          const effectiveTs = startMeasure.timeSignature ?? prevTs;
+
+          // Adapt slot counts from measureIndex forward until the next mid-song meter change
+          for (let i = clampedStart; i < draft.measures.length; i++) {
+            const cur = draft.measures[i];
+            if (i > clampedStart && cur.timeSignature) break;
+            adaptSlots(cur, effectiveTs);
+          }
+          return;
         }
 
-        const effectiveTs = m.timeSignature ?? prevTs;
+        // Range-scoped change (1 whole measure or multiple selected measures):
+        // Apply meter ONLY across [clampedStart..clampedEnd], and automatically restore
+        // the original/prevailing time signature on measure (clampedEnd + 1)!
+        const afterIdx = clampedEnd + 1;
+        const afterMeasure = draft.measures[afterIdx];
+        const restoreTs: TimeSignature =
+          afterMeasure?.timeSignature ?? (clampedStart > 0 ? prevTs : draft.meta.timeSignature);
 
-        // Adapt slot counts from measureIndex forward until the next mid-song meter change
-        for (let i = measureIndex; i < draft.measures.length; i++) {
-          const cur = draft.measures[i];
-          if (i > measureIndex && cur.timeSignature) break;
-          const fresh = createSlotsForTimeSignature(effectiveTs);
-          cur.slots.forEach((oldSlot, idx) => {
-            if (idx < fresh.length) {
-              fresh[idx].rawText = oldSlot.rawText;
-              fresh[idx].secondaryChord = oldSlot.secondaryChord;
-              fresh[idx].fermata = oldSlot.fermata;
-              fresh[idx].diamond = oldSlot.diamond;
-              fresh[idx].breakHit = oldSlot.breakHit;
-              fresh[idx].small = oldSlot.small;
-            }
-          });
-          cur.slots = fresh;
+        const isSameAsPrev = ts !== undefined && sameTs(ts, prevTs);
+        startMeasure.timeSignature = !ts || isSameAsPrev ? undefined : { ...ts };
+
+        // Clear any intermediate mid-song meter overrides inside the selected range
+        for (let i = clampedStart + 1; i <= clampedEnd; i++) {
+          draft.measures[i].timeSignature = undefined;
+        }
+
+        const rangeEffectiveTs = startMeasure.timeSignature ?? prevTs;
+        for (let i = clampedStart; i <= clampedEnd; i++) {
+          adaptSlots(draft.measures[i], rangeEffectiveTs);
+        }
+
+        if (afterMeasure) {
+          if (sameTs(restoreTs, rangeEffectiveTs)) {
+            afterMeasure.timeSignature = undefined;
+          } else {
+            afterMeasure.timeSignature = { ...restoreTs };
+            revertedTo = { ...restoreTs };
+          }
+          // Ensure measures from afterIdx until the next explicit meter change match restoreTs
+          for (let i = afterIdx; i < draft.measures.length; i++) {
+            const cur = draft.measures[i];
+            if (i > afterIdx && cur.timeSignature) break;
+            adaptSlots(cur, restoreTs);
+          }
         }
       });
 
       const updated = get().getActiveSong();
-      const targetSlots = updated.measures[measureIndex]?.slots.length ?? 1;
+      const targetSlots = updated.measures[get().cursor.measureIndex]?.slots.length ?? 1;
       set((s) => ({
         cursor: {
           measureIndex: s.cursor.measureIndex,
@@ -2293,10 +2362,23 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         },
       }));
 
-      if (ts) {
-        get().showToast(`Compasso ${measureIndex + 1}: fórmula alterada para ${ts.beats}/${ts.beatType}`);
+      if (isRangeScoped) {
+        const rangeLabel =
+          finalStart === finalEnd
+            ? `Compasso ${finalStart + 1}`
+            : `Compassos ${finalStart + 1}–${finalEnd + 1}`;
+        if (ts) {
+          const revertSuffix = revertedTo
+            ? ` (volta para ${(revertedTo as TimeSignature).beats}/${(revertedTo as TimeSignature).beatType} no compasso ${finalEnd + 2})`
+            : '';
+          get().showToast(`${rangeLabel}: fórmula ${ts.beats}/${ts.beatType}${revertSuffix}`);
+        } else {
+          get().showToast(`Mudança de compasso removida (${rangeLabel.toLowerCase()})`);
+        }
+      } else if (ts) {
+        get().showToast(`Compasso ${finalStart + 1}: fórmula alterada para ${ts.beats}/${ts.beatType}`);
       } else {
-        get().showToast(`Mudança de compasso removida no compasso ${measureIndex + 1}`);
+        get().showToast(`Mudança de compasso removida no compasso ${finalStart + 1}`);
       }
     },
 

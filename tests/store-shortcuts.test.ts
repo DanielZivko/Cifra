@@ -293,4 +293,65 @@ describe('Ultra-fast writing shortcuts & smart section paste in store', () => {
     const songJson = serializeSongBundle(useCifraStore.getState().getActiveSong());
     expect(parseCifraBundle(songJson).songs).toHaveLength(1);
   });
+
+  it('auto-reverts mid-song time signature on the measure after a single- or multi-measure selection', () => {
+    const st = useCifraStore.getState();
+    st.selectSong('song_o_mar_serenou', 'setlist_1'); // 2/4 samba
+
+    // 1. Single whole measure selected (measure 3 -> 3/4): measure 4 automatically reverts to 2/4
+    st.setSelectionRange({ startMeasure: 3, endMeasure: 3 });
+    useCifraStore.getState().setMeasureTimeSignature(3, { beats: 3, beatType: 4 });
+    let measures = useCifraStore.getState().getActiveSong().measures;
+    expect(measures[3].timeSignature).toEqual({ beats: 3, beatType: 4 });
+    expect(measures[3].slots.length).toBe(3);
+    expect(measures[4].timeSignature).toEqual({ beats: 2, beatType: 4 });
+    expect(measures[4].slots.length).toBe(2);
+
+    // Single Ctrl+Z undo reverts both the 3/4 and the automatic 2/4 restore atomically
+    useCifraStore.getState().undo();
+    measures = useCifraStore.getState().getActiveSong().measures;
+    expect(measures[3].timeSignature).toBeUndefined();
+    expect(measures[4].timeSignature).toBeUndefined();
+    expect(measures[3].slots.length).toBe(2);
+
+    // 2. Multiple selected measures (measures 5..7 -> 4/4): measure 5 gets 4/4, 6..7 inherit 4/4, measure 8 reverts to 2/4
+    useCifraStore.getState().setSelectionRange({ startMeasure: 5, endMeasure: 7 });
+    useCifraStore.getState().setMeasureTimeSignature(5, { beats: 4, beatType: 4 });
+    measures = useCifraStore.getState().getActiveSong().measures;
+    expect(measures[5].timeSignature).toEqual({ beats: 4, beatType: 4 });
+    expect(measures[6].timeSignature).toBeUndefined();
+    expect(measures[7].timeSignature).toBeUndefined();
+    expect(measures[5].slots.length).toBe(4);
+    expect(measures[6].slots.length).toBe(4);
+    expect(measures[7].slots.length).toBe(4);
+    expect(measures[8].timeSignature).toEqual({ beats: 2, beatType: 4 });
+    expect(measures[8].slots.length).toBe(2);
+
+    // Clearing the meter on the selected range cleans up BOTH measure 5 and the redundant revert on measure 8
+    useCifraStore.getState().setMeasureTimeSignature(5, undefined);
+    measures = useCifraStore.getState().getActiveSong().measures;
+    expect(measures[5].timeSignature).toBeUndefined();
+    expect(measures[8].timeSignature).toBeUndefined();
+    expect(measures[5].slots.length).toBe(2);
+    expect(measures[7].slots.length).toBe(2);
+
+    // 3. Selecting measure 0 alone (index 0) applies 3/4 ONLY to measure 0 and restores 2/4 at measure 1
+    useCifraStore.getState().setSelectionRange({ startMeasure: 0, endMeasure: 0 });
+    useCifraStore.getState().setMeasureTimeSignature(0, { beats: 3, beatType: 4 });
+    let song = useCifraStore.getState().getActiveSong();
+    expect(song.meta.timeSignature).toEqual({ beats: 2, beatType: 4 });
+    expect(song.measures[0].timeSignature).toEqual({ beats: 3, beatType: 4 });
+    expect(song.measures[0].slots.length).toBe(3);
+    expect(song.measures[1].timeSignature).toEqual({ beats: 2, beatType: 4 });
+    expect(song.measures[1].slots.length).toBe(2);
+    useCifraStore.getState().undo();
+
+    // 4. Without selection (cursor only), changing measure 3 to 3/4 persists forward without inserting a revert at measure 4
+    useCifraStore.getState().clearSelection();
+    useCifraStore.getState().setMeasureTimeSignature(3, { beats: 3, beatType: 4 });
+    measures = useCifraStore.getState().getActiveSong().measures;
+    expect(measures[3].timeSignature).toEqual({ beats: 3, beatType: 4 });
+    expect(measures[4].timeSignature).toBeUndefined();
+    expect(measures[4].slots.length).toBe(3);
+  });
 });

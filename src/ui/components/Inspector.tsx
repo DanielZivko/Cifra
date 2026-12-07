@@ -68,6 +68,7 @@ export const Inspector: React.FC = () => {
   const activeSongId = useCifraStore((s) => s.activeSongId);
   const activeSetlistId = useCifraStore((s) => s.activeSetlistId);
   const cursor = useCifraStore((s) => s.cursor);
+  const selection = useCifraStore((s) => s.selection);
 
   const updateMeta = useCifraStore((s) => s.updateMeta);
   const setSongWrittenKey = useCifraStore((s) => s.setSongWrittenKey);
@@ -100,6 +101,9 @@ export const Inspector: React.FC = () => {
 
   const mIdx = cursor.measureIndex;
   const currentMeasure = song.measures[mIdx];
+  const meterStartIdx = selection ? Math.min(selection.startMeasure, selection.endMeasure) : mIdx;
+  const meterEndIdx = selection ? Math.max(selection.startMeasure, selection.endMeasure) : undefined;
+  const meterStartMeasure = song.measures[meterStartIdx];
   const currentTsLabel = `${song.meta.timeSignature.beats}/${song.meta.timeSignature.beatType}`;
   const writtenKey = useMemo(() => getSongWrittenKey(song), [song]);
   const autoKey = useMemo(() => detectSongKey(song.measures), [song.measures]);
@@ -580,38 +584,57 @@ export const Inspector: React.FC = () => {
       <div className="mt-4 pt-3 border-t border-white/10">
         <div className="mb-2 flex items-center justify-between gap-1 text-[10.5px] text-neutral-400">
           <span className="truncate">
-            Comp. <strong className="text-neutral-200">{mIdx + 1}</strong> · T.
-            <strong className="text-neutral-200">{cursor.slotIndex + 1}</strong>
+            {selection ? (
+              meterStartIdx === meterEndIdx ? (
+                <>
+                  Comp. <strong className="text-sky-300">{meterStartIdx + 1}</strong> (sel.)
+                </>
+              ) : (
+                <>
+                  Comps.{' '}
+                  <strong className="text-sky-300">
+                    {meterStartIdx + 1}–{(meterEndIdx ?? meterStartIdx) + 1}
+                  </strong>
+                </>
+              )
+            ) : (
+              <>
+                Comp. <strong className="text-neutral-200">{mIdx + 1}</strong> · T.
+                <strong className="text-neutral-200">{cursor.slotIndex + 1}</strong>
+              </>
+            )}
           </span>
           <div className="flex items-center gap-1 shrink-0">
             <select
               aria-label="Mudança de compasso neste compasso"
               title={
-                mIdx === 0
-                  ? 'Fórmula de compasso inicial'
-                  : 'Inserir mudança de fórmula de compasso a partir deste compasso'
+                selection
+                  ? 'Alterar fórmula de compasso somente na seleção (volta automaticamente ao original no próximo compasso)'
+                  : mIdx === 0
+                    ? 'Fórmula de compasso inicial'
+                    : 'Inserir mudança de fórmula de compasso a partir deste compasso'
               }
               value={
-                currentMeasure?.timeSignature
-                  ? `${currentMeasure.timeSignature.beats}/${currentMeasure.timeSignature.beatType}`
+                meterStartMeasure?.timeSignature
+                  ? `${meterStartMeasure.timeSignature.beats}/${meterStartMeasure.timeSignature.beatType}`
                   : ''
               }
               onChange={(e) => {
                 const val = e.target.value;
                 if (!val) {
-                  setMeasureTimeSignature(mIdx, undefined);
+                  setMeasureTimeSignature(meterStartIdx, undefined, meterEndIdx);
                   return;
                 }
                 const found = TIME_SIGNATURES.find((t) => t.label === val);
-                if (found) setMeasureTimeSignature(mIdx, found.value);
+                if (found) setMeasureTimeSignature(meterStartIdx, found.value, meterEndIdx);
               }}
               className={`rounded px-1.5 py-0.5 text-[10px] font-semibold outline-none cursor-pointer transition ${
-                currentMeasure?.timeSignature
+                meterStartMeasure?.timeSignature
                   ? 'bg-amber-400 text-neutral-950'
                   : 'bg-[#2a2a2a] text-neutral-300 hover:bg-white/15'
               }`}
             >
-              <option value="">{mIdx === 0 ? currentTsLabel : 'Meter —'}</option>
+              <option value="">{!selection && mIdx === 0 ? currentTsLabel : 'Meter —'}</option>
               {TIME_SIGNATURES.map((t) => (
                 <option key={t.label} value={t.label}>
                   {t.label}
