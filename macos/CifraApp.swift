@@ -10,6 +10,8 @@ final class CifraLocalServer {
     private let webRoot: URL
     private let cacheDir: URL
     private let localAudioDir: URL
+    private let importInboxFile: URL
+    private let importInboxResultFile: URL
     private let serverFd: Int32
     private let downloadLock = NSLock()
     private var activeDownloads: Set<String> = []
@@ -21,6 +23,8 @@ final class CifraLocalServer {
         let appDir = appSupport.appendingPathComponent("Cifra", isDirectory: true)
         self.cacheDir = appDir.appendingPathComponent("audio-cache", isDirectory: true)
         self.localAudioDir = appDir.appendingPathComponent("local-audio", isDirectory: true)
+        self.importInboxFile = appDir.appendingPathComponent("import-inbox.json", isDirectory: false)
+        self.importInboxResultFile = appDir.appendingPathComponent("import-inbox-result.json", isDirectory: false)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: localAudioDir, withIntermediateDirectories: true)
 
@@ -241,6 +245,28 @@ final class CifraLocalServer {
         if path == "/api/export-file" && req.method == "POST" {
             let filename = comps?.queryItems?.first(where: { $0.name == "filename" })?.value ?? "Cifra.pdf"
             handleNativeExport(fd, filename: filename, body: req.body)
+            return
+        }
+
+        // 4b. Local Import Inbox (~/Library/Application Support/Cifra/import-inbox.json)
+        if path == "/api/import-inbox" {
+            if req.method == "GET" {
+                if let data = try? Data(contentsOf: importInboxFile), !data.isEmpty {
+                    sendResponse(fd, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                } else {
+                    sendResponse(fd, status: "204 No Content", contentType: "text/plain", body: Data())
+                }
+                return
+            }
+            if req.method == "DELETE" {
+                try? FileManager.default.removeItem(at: importInboxFile)
+                sendJson(fd, status: "200 OK", obj: ["ok": true])
+                return
+            }
+        }
+        if path == "/api/import-inbox/result" && req.method == "POST" {
+            try? req.body.write(to: importInboxResultFile, options: .atomic)
+            sendJson(fd, status: "200 OK", obj: ["ok": true])
             return
         }
 

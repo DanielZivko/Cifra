@@ -188,7 +188,13 @@ interface CifraStoreState {
   setActiveSetlistId: (setlistId: string | null) => void;
   addSong: (setlistId?: string | null, title?: string, genre?: string) => void;
   importSongDocument: (song: SongDocument) => void;
-  importCifraBundle: (rawJson: string) => void;
+  importCifraBundle: (
+    rawJson: string,
+    options?: {
+      targetSetlistName?: string;
+      skipExistingTitles?: boolean;
+    },
+  ) => { importedCount: number; skippedCount: number; setlistName?: string; totalInSetlist?: number };
   deleteSong: (songId: string) => void;
   addSongToSetlist: (setlistId: string, songId: string) => void;
   removeSongFromSetlist: (setlistId: string, songId: string) => void;
@@ -655,21 +661,120 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       get().showToast(`"${normalized.meta.title}" importada!`);
     },
 
-    importCifraBundle: (rawJson) => {
+    importCifraBundle: (rawJson, options) => {
+      const normalizeTitle = (title: string): string =>
+        title
+          .normalize('NFKD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, ' ')
+          .trim();
+
       const bundle = isIrealInput(rawJson)
         ? parseIrealToCifraBundle(rawJson)
         : parseCifraBundle(rawJson);
       const state = get();
       const fallbackSetlistId =
         state.activeSetlistId ?? state.setlists[0]?.id ?? 'setlist_1';
-      const { setlists: newSetlists, songs: newSongs } = prepareCifraBundleForImport(
+      const { setlists: newSetlists, songs: preparedSongs } = prepareCifraBundleForImport(
         bundle,
         state.setlists.length,
         fallbackSetlistId,
       );
 
-      // If it was a standalone song bundle and a playlist is active, link it there too;
-      // otherwise it's always available in "Todas as músicas".
+      // Optional merge directly into an existing setlist by name (preserving existing songs & skipping duplicates)
+      const targetNameNorm = options?.targetSetlistName
+        ? normalizeTitle(options.targetSetlistName)
+        : '';
+      const existingTargetSetlist = targetNameNorm
+        ? state.setlists.find((sl) => normalizeTitle(sl.name) === targetNameNorm)
+        : undefined;
+
+      if (existingTargetSetlist) {
+        const existingResolved = getSetlistEntries(existingTargetSetlist, state.songs);
+        const existingEntries = existingResolved.map((r) => r.entry);
+        const existingTitlesInSetlist = new Set<string>();
+        for (const { song } of existingResolved) {
+          if (song.meta.title) {
+            existingTitlesInSetlist.add(normalizeTitle(song.meta.title));
+          }
+        }
+
+        const songsToAdd: SongDocument[] = [];
+        let skippedCount = 0;
+        const maxOrder = state.songs.reduce((m, s) => Math.max(m, s.order ?? 0), 0);
+
+        for (const s of preparedSongs) {
+          const normTitle = normalizeTitle(s.meta.title);
+          if (options?.skipExistingTitles && existingTitlesInSetlist.has(normTitle)) {
+            skippedCount += 1;
+            continue;
+          }
+          existingTitlesInSetlist.add(normTitle);
+          songsToAdd.push({
+            ...s,
+            setlistId: existingTargetSetlist.id,
+            order: maxOrder + songsToAdd.length + 1,
+          });
+        }
+
+        if (songsToAdd.length === 0) {
+          get().showToast(
+            `Nenhuma música nova para importar em "${existingTargetSetlist.name}".`,
+          );
+          return {
+            importedCount: 0,
+            skippedCount,
+            setlistName: existingTargetSetlist.name,
+            totalInSetlist: existingEntries.length,
+          };
+        }
+
+        const updatedTargetSetlist: Setlist = {
+          ...existingTargetSetlist,
+          collapsed: false,
+          entries: [
+            ...existingEntries,
+            ...songsToAdd.map((s) => ({ songId: s.id })),
+          ],
+        };
+
+        const nextSetlists = state.setlists.map((sl) =>
+          sl.id === existingTargetSetlist.id ? updatedTargetSetlist : sl,
+        );
+        const nextSongs = [...state.songs, ...songsToAdd];
+        const firstSong = songsToAdd[0];
+
+        set({
+          setlists: nextSetlists,
+          songs: nextSongs,
+          activeSongId: firstSong.id,
+          activeSetlistId: existingTargetSetlist.id,
+          cursor: { measureIndex: 0, slotIndex: 0 },
+          selection: null,
+          ghostSectionPaste: null,
+          inlineTextEdit: null,
+          liveSuggestions: analyzePatterns(firstSong.measures),
+        });
+
+        void saveSetlistToDb(updatedTargetSetlist);
+        for (const s of songsToAdd) void saveSongToDb(s);
+        saveLastActiveSongId(firstSong.id);
+
+        get().showToast(
+          `${songsToAdd.length} música${songsToAdd.length > 1 ? 's' : ''} importada${songsToAdd.length > 1 ? 's' : ''} em "${existingTargetSetlist.name}"!`,
+        );
+
+        return {
+          importedCount: songsToAdd.length,
+          skippedCount,
+          setlistName: existingTargetSetlist.name,
+          totalInSetlist: updatedTargetSetlist.entries?.length ?? 0,
+        };
+      }
+
+      // Default behavior: create imported setlist(s) cleanly
+      const newSongs = preparedSongs;
       const nextSetlists = [...state.setlists, ...newSetlists];
       const nextSongs = [...state.songs, ...newSongs];
       const firstSong = newSongs[0];
@@ -700,6 +805,13 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           `${newSongs.length} cifra${newSongs.length > 1 ? 's' : ''} importada${newSongs.length > 1 ? 's' : ''} em Todas as músicas!`,
         );
       }
+
+      return {
+        importedCount: newSongs.length,
+        skippedCount: 0,
+        setlistName: newSetlists[0]?.name,
+        totalInSetlist: newSongs.length,
+      };
     },
 
     deleteSong: (songId) => {

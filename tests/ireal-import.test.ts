@@ -169,4 +169,69 @@ describe('iReal Pro Importer (irealb://, irealbook://, HTML playlists)', () => {
       fs.writeFileSync(path.join(scratchDir, 'Samba_Silvanei_10.pdf'), pdfBytes);
     }
   });
+
+  it('parses and lays out all 33 filtered Samba Silvanei songs and stages inbox when requested', () => {
+    const scratchDir =
+      '/Users/danielzivko/.gemini/antigravity/brain/8956b9c2-b4bd-468d-999e-abbedda0f42a/scratch';
+    const jsonPath = path.join(scratchDir, 'samba_silvanei_33.json');
+    if (!fs.existsSync(jsonPath)) return;
+
+    const rawSongs = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as Array<{
+      title: string;
+      composer: string;
+      style: string;
+      key: string;
+      bpm: number;
+      repeats: number;
+      progression: string;
+    }>;
+    expect(rawSongs).toHaveLength(33);
+
+    const bodies = rawSongs.map((s) =>
+      [
+        s.title,
+        s.composer,
+        '',
+        s.style,
+        s.key,
+        '',
+        obfuscateIrealProgression(s.progression),
+        '',
+        String(s.bpm || 0),
+        String(s.repeats || 0),
+      ].join('='),
+    );
+    const url = 'irealb://' + encodeURIComponent(`${bodies.join('===')}===Samba Silvanei`);
+    const html = `<!doctype html><html><head><title>Samba Silvanei</title></head><body><a href="${url}">Open</a></body></html>`;
+
+    const bundle = parseIrealToCifraBundle(html);
+    expect(bundle.songs).toHaveLength(33);
+    expect(bundle.setlists[0].name).toBe('Samba Silvanei');
+
+    for (const song of bundle.songs) {
+      const scene = layoutSongScene(song);
+      expect(scene.pages.length).toBeGreaterThanOrEqual(1);
+    }
+
+    if (process.env.STAGE_SAMBA_SILVANEI_INBOX === '1') {
+      const appSupportDir = path.join(process.env.HOME || '', 'Library', 'Application Support', 'Cifra');
+      fs.mkdirSync(appSupportDir, { recursive: true });
+      const inboxPath = path.join(appSupportDir, 'import-inbox.json');
+      const resultPath = path.join(appSupportDir, 'import-inbox-result.json');
+      if (fs.existsSync(resultPath)) fs.unlinkSync(resultPath);
+      fs.writeFileSync(
+        inboxPath,
+        JSON.stringify(
+          {
+            rawContent: html,
+            targetSetlistName: 'Samba Silvanei',
+            skipExistingTitles: true,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    }
+  });
 });

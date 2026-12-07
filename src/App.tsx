@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Headphones, Music, X } from 'lucide-react';
 import { useCifraStore } from './store/useCifraStore';
+import { cifraDb } from './store/db';
+import { isNativeMacApp } from './platform/tauriBridge';
 import { CifraAudioController } from './audio/audioController';
 import {
   attachLocalAudioFileToActiveSong,
@@ -75,10 +77,59 @@ export const App: React.FC = () => {
   }
 
   useEffect(() => {
-    if (!useCifraStore.getState().initialized) {
-      void initLibrary();
-    }
+    let cancelled = false;
+    const boot = async () => {
+      if (!useCifraStore.getState().initialized) {
+        await initLibrary();
+      }
+      if (cancelled || !isNativeMacApp()) return;
+      try {
+        const res = await fetch('/api/import-inbox', { cache: 'no-store' });
+        if (res.status !== 200) return;
+        const payload = (await res.json()) as {
+          rawContent?: string;
+          targetSetlistName?: string;
+          skipExistingTitles?: boolean;
+        };
+        if (!payload.rawContent) return;
+        const summary = useCifraStore.getState().importCifraBundle(payload.rawContent, {
+          targetSetlistName: payload.targetSetlistName,
+          skipExistingTitles: payload.skipExistingTitles,
+        });
+        // Wait for queued Dexie IndexedDB writes to flush before acknowledging completion
+        const dbSongCount = await cifraDb.songs.count().catch(() => -1);
+        const stateAfter = useCifraStore.getState();
+        const setlistSnapshot = stateAfter.setlists.map((sl) => ({
+          id: sl.id,
+          name: sl.name,
+          count: sl.entries?.length ?? 0,
+        }));
+        await fetch('/api/import-inbox/result', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ok: true,
+            ...summary,
+            dbSongCount,
+            setlists: setlistSnapshot,
+            importedAt: new Date().toISOString(),
+          }),
+        });
+        await fetch('/api/import-inbox', { method: 'DELETE' });
+      } catch (err) {
+        await fetch('/api/import-inbox/result', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        }).catch(() => {});
+      }
+    };
+    void boot();
     return () => {
+      cancelled = true;
       audioRef.current?.dispose();
     };
   }, [initLibrary]);
@@ -123,7 +174,7 @@ export const App: React.FC = () => {
       const files = Array.from(e.dataTransfer?.files ?? []);
       const st = useCifraStore.getState();
 
-      const bundleFile = files.find((f) => /\.(cifra|json)$/i.test(f.name));
+      const bundleFile = files.find((f) => /\.(cifra|json|html|htm)$/i.test(f.name));
       if (bundleFile) {
         void bundleFile
           .text()

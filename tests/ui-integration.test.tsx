@@ -967,5 +967,26 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(active.meta.title).toBe('Samba Teste');
     expect(active.meta.bpm).toBe(190);
     expect(active.measures[0].slots[0].rawText).toBe('G');
+
+    // Merge another iReal bundle into the existing "Setlist iReal UI", skipping duplicate title
+    const progNew = obfuscateIrealProgression('[*AT24C |G7 |C |x Z');
+    const dupBody = ['samba teste', 'Compositor X', '', 'Samba', 'G', '', prog, '', '190', '0'].join('=');
+    const newBody = ['Nova Música', 'Compositor Y', '', 'Samba', 'C', '', progNew, '', '180', '0'].join('=');
+    const mergeUrl = `irealb://${encodeURIComponent(`${dupBody}===${newBody}===Setlist iReal UI`)}`;
+
+    let mergeRes!: ReturnType<typeof state.importCifraBundle>;
+    act(() => {
+      mergeRes = useCifraStore.getState().importCifraBundle(mergeUrl, {
+        targetSetlistName: 'Setlist iReal UI',
+        skipExistingTitles: true,
+      });
+    });
+    expect(mergeRes.importedCount).toBe(1);
+    expect(mergeRes.skippedCount).toBe(1);
+    expect(mergeRes.totalInSetlist).toBe(2);
+    const mergedSetlist = useCifraStore
+      .getState()
+      .setlists.find((sl) => sl.name === 'Setlist iReal UI');
+    expect(mergedSetlist?.entries).toHaveLength(2);
   });
 });

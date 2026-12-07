@@ -129,9 +129,14 @@ export function isIrealInput(rawText: string): boolean {
  */
 export function parseIrealInput(rawText: string): ParsedIrealPayload {
   // Extract irealb:// or irealbook:// URL from HTML href or plain text
-  const hrefMatch = rawText.match(/href\s*=\s*["'](irealb(?:ook)?:\/\/[^"']+)["']/i);
-  const directMatch = rawText.match(/(irealb(?:ook)?:\/\/[^\s"'<>]+)/i);
-  const rawUrl = decodeHtmlEntities((hrefMatch?.[1] ?? directMatch?.[1] ?? '').trim());
+  // Note: encodeURIComponent leaves single-quotes (') unescaped (e.g. "Lata D'Água"), so match
+  // double-quoted and single-quoted href attributes separately instead of stopping on any quote!
+  const hrefDoubleMatch = rawText.match(/href\s*=\s*"(irealb(?:ook)?:\/\/[^"]+)"/i);
+  const hrefSingleMatch = rawText.match(/href\s*=\s*'(irealb(?:ook)?:\/\/[^']+)'/i);
+  const directMatch = rawText.match(/(irealb(?:ook)?:\/\/[^\s"<>]+)/i);
+  const rawUrl = decodeHtmlEntities(
+    (hrefDoubleMatch?.[1] ?? hrefSingleMatch?.[1] ?? directMatch?.[1] ?? '').trim(),
+  );
 
   if (!rawUrl) {
     throw new Error('Nenhum link irealb:// ou irealbook:// encontrado no arquivo/texto.');
