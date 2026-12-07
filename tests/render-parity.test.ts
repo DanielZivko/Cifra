@@ -344,4 +344,50 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     const doc = await PDFDocument.load(pdfBytes);
     expect(doc.getPageCount()).toBe(1);
   });
+
+  it('renders slash-only bass chords (W/D) with invisible root spacer and smaller subscripted /D matching E-/D', () => {
+    const { songs } = createDemoLibrary();
+    const ts24 = { beats: 2, beatType: 4 };
+    const slashSong = {
+      ...songs[0],
+      meta: { ...songs[0].meta, title: 'Teste Baixo', timeSignature: ts24, barsPerSystem: 4 },
+      measures: [
+        makeMeasure(['E-', 'W/D'], ts24),
+        makeMeasure(['E-', 'E-/D'], ts24),
+      ],
+    };
+
+    const scene = layoutSongScene(slashSong);
+    const flatPrims = scene.pages[0].primitives.flatMap((p) =>
+      p.type === 'scaleX' ? p.children : [p],
+    );
+    const m0 = scene.pages[0].measureBoxes[0];
+    const m0Slot1 = m0.slots[1];
+
+    // Find 'E' root of bar 0 beat 1 and 'D' bass of bar 0 beat 2 (W/D)
+    const bar0Texts = flatPrims.filter(
+      (p): p is Extract<typeof p, { type: 'text' }> =>
+        p.type === 'text' && p.x >= m0.x && p.x <= m0.x + m0.width && p.y >= m0.y && p.y <= m0.y + m0.height + 8,
+    );
+    const rootE = bar0Texts.find((t) => t.text === 'E');
+    const bassD = bar0Texts.find((t) => t.text === 'D');
+    expect(rootE).toBeTruthy();
+    expect(bassD).toBeTruthy();
+
+    // 1. /D in W/D uses smaller subscripted font size (~56% of root) & lowered baseline below E
+    expect(bassD!.fontSize).toBeLessThan(rootE!.fontSize * 0.65);
+    expect(bassD!.y).toBeGreaterThan(rootE!.y);
+
+    // 2. Invisible "W" reserves clear horizontal root width before the slash inside beat 2's slot
+    const slashLine = flatPrims.find(
+      (p): p is Extract<typeof p, { type: 'line' }> =>
+        p.type === 'line' &&
+        p.x1 >= m0Slot1.x &&
+        p.x1 <= m0.x + m0.width &&
+        p.x2 > p.x1 &&
+        p.y1 > p.y2,
+    );
+    expect(slashLine).toBeTruthy();
+    expect(slashLine!.x1 - m0Slot1.x).toBeGreaterThanOrEqual(8);
+  });
 });

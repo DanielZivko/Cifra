@@ -295,14 +295,32 @@ function renderChordAt(
     });
   }
 
-  // Pure slash-only bass (e.g. w/G -> /G)
+  // Pure slash-only bass (e.g. W/D -> invisible root spacer + smaller subscripted /D)
+  // Matches the exact slash-bass typography & vertical placement of stacked slash chords (e.g. E-/D),
+  // reserving invisible root width for the "W" so `/D` clearly reads as a separate beat and never
+  // merges visually with the previous chord (e.g. `E-` followed by `W/D` != `E-/D`).
   if (parts.kind === 'slash-only' && parts.bassRoot) {
     const bassRoot = parts.bassRoot;
     const bassAcc = parts.bassAccidental;
-    const baseBassFs = baseFontSize * 0.78;
-    return fitPrimitivesHorizontally(x, maxWidth, (scale) =>
-      drawSlashBassAt(bassRoot, bassAcc, x, baselineY, baseBassFs * scale, color),
-    );
+    return fitPrimitivesHorizontally(x, maxWidth, (scale) => {
+      const rootFs = baseFontSize * scale;
+      const invisibleRootOffset = rootFs * 0.40;
+      const bassFs = rootFs * 0.56;
+      const bassBaselineY = baselineY + rootFs * 0.09;
+      const bDraw = drawSlashBassAt(
+        bassRoot,
+        bassAcc,
+        x + invisibleRootOffset,
+        bassBaselineY,
+        bassFs,
+        color,
+        0.76,
+      );
+      return {
+        primitives: bDraw.primitives,
+        width: invisibleRootOffset + bDraw.width,
+      };
+    });
   }
 
   const chordType = parts.chordType ?? '';
