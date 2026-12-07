@@ -42,6 +42,7 @@ export const Sidebar: React.FC = () => {
   const deleteSong = useCifraStore((s) => s.deleteSong);
   const addSongToSetlist = useCifraStore((s) => s.addSongToSetlist);
   const removeSongFromSetlist = useCifraStore((s) => s.removeSongFromSetlist);
+  const reorderSongInSetlist = useCifraStore((s) => s.reorderSongInSetlist);
   const addSetlist = useCifraStore((s) => s.addSetlist);
   const renameSetlist = useCifraStore((s) => s.renameSetlist);
   const toggleSetlistCollapse = useCifraStore((s) => s.toggleSetlistCollapse);
@@ -73,6 +74,19 @@ export const Sidebar: React.FC = () => {
   const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [irealPasteOpen, setIrealPasteOpen] = useState(false);
   const [irealLinkInput, setIrealLinkInput] = useState('');
+  const [dragState, setDragState] = useState<{ setlistId: string; fromIdx: number } | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    setlistId: string;
+    index: number;
+    position: 'above' | 'below';
+  } | null>(null);
+  const touchDragRef = useRef<{
+    setlistId: string;
+    fromIdx: number;
+    targetIdx: number;
+    position: 'above' | 'below';
+    moved: boolean;
+  } | null>(null);
 
   const bundleInputRef = useRef<HTMLInputElement | null>(null);
   const importMenuRef = useRef<HTMLDivElement | null>(null);
@@ -496,8 +510,20 @@ export const Sidebar: React.FC = () => {
           </div>
         ) : (
           setlists.map((sl) => {
-            const entries = getSetlistEntries(sl, songs).filter(({ song }) => matchesQuery(song));
+            const allEntries = getSetlistEntries(sl, songs);
+            const entries = allEntries
+              .map((item, origIdx) => ({ ...item, position: origIdx + 1, origIdx }))
+              .filter(({ song }) => matchesQuery(song));
             const isCollapsed = Boolean(sl.collapsed) && !normalizedQ;
+            const canReorder = !normalizedQ && allEntries.length > 1;
+
+            const commitDrop = (fromIdx: number, targetIdx: number, pos: 'above' | 'below') => {
+              const rawInsert = pos === 'below' ? targetIdx + 1 : targetIdx;
+              const toIdx = rawInsert > fromIdx ? rawInsert - 1 : rawInsert;
+              if (toIdx !== fromIdx) {
+                reorderSongInSetlist(sl.id, fromIdx, toIdx);
+              }
+            };
 
             return (
               <div key={sl.id} className="select-none">
@@ -603,16 +629,84 @@ export const Sidebar: React.FC = () => {
                         Nenhuma música
                       </div>
                     ) : (
-                      entries.map(({ entry, song }) => {
+                      entries.map(({ entry, song, position, origIdx }) => {
                         const active = song.id === activeSongId && activeSetlistId === sl.id;
                         const written = getSongWrittenKey(song);
                         const hasOverride =
                           Boolean(entry.targetKey) && entry.targetKey !== written.label;
+                        const isDragging =
+                          dragState?.setlistId === sl.id && dragState.fromIdx === origIdx;
+                        const showDropAbove =
+                          dropTarget?.setlistId === sl.id &&
+                          dropTarget.index === origIdx &&
+                          dropTarget.position === 'above' &&
+                          dragState?.fromIdx !== origIdx;
+                        const showDropBelow =
+                          dropTarget?.setlistId === sl.id &&
+                          dropTarget.index === origIdx &&
+                          dropTarget.position === 'below' &&
+                          dragState?.fromIdx !== origIdx;
 
                         return (
                           <div
                             key={`${sl.id}_${song.id}`}
-                            className={`group flex items-center justify-between rounded-lg px-2 py-1.5 text-[12.5px] cursor-pointer transition ${
+                            data-testid={`setlist-song-card-${sl.id}-${song.id}`}
+                            data-setlist-card="true"
+                            data-setlist-id={sl.id}
+                            data-setlist-index={origIdx}
+                            draggable={canReorder}
+                            onDragStart={(e) => {
+                              if (!canReorder) return;
+                              setDragState({ setlistId: sl.id, fromIdx: origIdx });
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/plain', String(origIdx));
+                            }}
+                            onDragOver={(e) => {
+                              if (!canReorder || !dragState || dragState.setlistId !== sl.id) return;
+                              e.preventDefault();
+                              e.dataTransfer.dropEffect = 'move';
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const pos: 'above' | 'below' =
+                                Number.isFinite(e.clientY) && rect.height > 0
+                                  ? e.clientY < rect.top + rect.height / 2
+                                    ? 'above'
+                                    : 'below'
+                                  : origIdx < dragState.fromIdx
+                                    ? 'above'
+                                    : 'below';
+                              if (
+                                dropTarget?.setlistId !== sl.id ||
+                                dropTarget.index !== origIdx ||
+                                dropTarget.position !== pos
+                              ) {
+                                setDropTarget({ setlistId: sl.id, index: origIdx, position: pos });
+                              }
+                            }}
+                            onDrop={(e) => {
+                              if (!canReorder || !dragState || dragState.setlistId !== sl.id) return;
+                              e.preventDefault();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const pos: 'above' | 'below' =
+                                dropTarget?.setlistId === sl.id && dropTarget.index === origIdx
+                                  ? dropTarget.position
+                                  : Number.isFinite(e.clientY) && rect.height > 0
+                                    ? e.clientY < rect.top + rect.height / 2
+                                      ? 'above'
+                                      : 'below'
+                                    : origIdx < dragState.fromIdx
+                                      ? 'above'
+                                      : 'below';
+                              commitDrop(dragState.fromIdx, origIdx, pos);
+                              setDragState(null);
+                              setDropTarget(null);
+                            }}
+                            onDragEnd={() => {
+                              setDragState(null);
+                              setDropTarget(null);
+                            }}
+                            className={`relative group flex items-center justify-between rounded-lg px-2 py-1.5 text-[12.5px] cursor-pointer transition ${
+                              isDragging ? 'opacity-45 scale-[0.98]' : ''
+                            } ${
                               active
                                 ? 'bg-[#252525] text-amber-300 font-medium shadow-sm ring-1 ring-amber-400/25'
                                 : song.id === activeSongId
@@ -621,6 +715,71 @@ export const Sidebar: React.FC = () => {
                             }`}
                             onClick={() => selectSong(song.id, sl.id)}
                           >
+                            {showDropAbove && (
+                              <div className="pointer-events-none absolute -top-[2px] left-1 right-1 h-[2px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)]" />
+                            )}
+                            {showDropBelow && (
+                              <div className="pointer-events-none absolute -bottom-[2px] left-1 right-1 h-[2px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)]" />
+                            )}
+
+                            {/* 1-based Setlist Position Number (also serves as touch drag grip on tablets/phones) */}
+                            <span
+                              data-testid={`setlist-song-pos-${sl.id}-${song.id}`}
+                              title={canReorder ? 'Arraste para cima ou para baixo para reordenar' : undefined}
+                              onTouchStart={(e) => {
+                                if (!canReorder || e.touches.length !== 1) return;
+                                e.stopPropagation();
+                                touchDragRef.current = {
+                                  setlistId: sl.id,
+                                  fromIdx: origIdx,
+                                  targetIdx: origIdx,
+                                  position: 'above',
+                                  moved: false,
+                                };
+                                setDragState({ setlistId: sl.id, fromIdx: origIdx });
+                              }}
+                              onTouchMove={(e) => {
+                                const td = touchDragRef.current;
+                                if (!td || td.setlistId !== sl.id || e.touches.length !== 1) return;
+                                e.stopPropagation();
+                                const touch = e.touches[0];
+                                const el = document
+                                  .elementFromPoint(touch.clientX, touch.clientY)
+                                  ?.closest('[data-setlist-card="true"]') as HTMLElement | null;
+                                if (!el || el.dataset.setlistId !== sl.id) return;
+                                const idx = Number(el.dataset.setlistIndex);
+                                if (Number.isNaN(idx)) return;
+                                const rect = el.getBoundingClientRect();
+                                const pos: 'above' | 'below' =
+                                  touch.clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+                                td.targetIdx = idx;
+                                td.position = pos;
+                                td.moved = true;
+                                setDropTarget({ setlistId: sl.id, index: idx, position: pos });
+                              }}
+                              onTouchEnd={(e) => {
+                                const td = touchDragRef.current;
+                                touchDragRef.current = null;
+                                if (!td) return;
+                                e.stopPropagation();
+                                if (td.moved) {
+                                  commitDrop(td.fromIdx, td.targetIdx, td.position);
+                                }
+                                setDragState(null);
+                                setDropTarget(null);
+                              }}
+                              onTouchCancel={() => {
+                                touchDragRef.current = null;
+                                setDragState(null);
+                                setDropTarget(null);
+                              }}
+                              className={`mr-2 shrink-0 self-start pt-[1px] min-w-[16px] text-right font-normal tabular-nums text-[15px] leading-tight select-none ${
+                                active ? 'text-amber-300/80' : 'text-neutral-500'
+                              } ${canReorder ? 'cursor-grab active:cursor-grabbing touch-none' : ''}`}
+                            >
+                              {position}
+                            </span>
+
                             <div className="min-w-0 flex-1">
                               <div className="truncate">{song.meta.title || 'Sem Título'}</div>
                               {song.meta.composer && (

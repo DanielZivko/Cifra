@@ -198,6 +198,7 @@ interface CifraStoreState {
   deleteSong: (songId: string) => void;
   addSongToSetlist: (setlistId: string, songId: string) => void;
   removeSongFromSetlist: (setlistId: string, songId: string) => void;
+  reorderSongInSetlist: (setlistId: string, fromIndex: number, toIndex: number) => void;
   addSetlist: (name?: string) => void;
   renameSetlist: (setlistId: string, name: string) => void;
   toggleSetlistCollapse: (setlistId: string) => void;
@@ -871,6 +872,30 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       });
       void saveSetlistToDb(updatedSl);
       get().showToast(`"${targetSong.meta.title}" adicionada a ${targetSl.name}`);
+    },
+
+    reorderSongInSetlist: (setlistId, fromIndex, toIndex) => {
+      const state = get();
+      const targetSl = state.setlists.find((sl) => sl.id === setlistId);
+      if (!targetSl) return;
+      const resolvedEntries = getSetlistEntries(targetSl, state.songs).map((r) => r.entry);
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= resolvedEntries.length ||
+        toIndex >= resolvedEntries.length
+      ) {
+        return;
+      }
+      const nextEntries = [...resolvedEntries];
+      const [moved] = nextEntries.splice(fromIndex, 1);
+      nextEntries.splice(toIndex, 0, moved);
+      const updatedSl: Setlist = { ...targetSl, entries: nextEntries };
+      set({
+        setlists: state.setlists.map((sl) => (sl.id === setlistId ? updatedSl : sl)),
+      });
+      void saveSetlistToDb(updatedSl);
     },
 
     removeSongFromSetlist: (setlistId, songId) => {

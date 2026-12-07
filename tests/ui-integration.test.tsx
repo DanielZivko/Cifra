@@ -1127,4 +1127,45 @@ describe('Cifra App UI & KeyEngine integration', () => {
     fireEvent.click(within(otherDialog2).getByRole('button', { name: 'Segno' }));
     expect(useCifraStore.getState().getActiveSong().measures[0].navMarkers).toContain('segno');
   });
+
+  it('displays 1-based position numbers on setlist song cards and reorders songs via drag-and-drop', () => {
+    render(<App />);
+
+    // Add 2 more songs to setlist_1 so we have 3 songs in order [s0, s1, s2]
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong('setlist_1', 'Segunda da Lista', 'Samba');
+      st.addSong('setlist_1', 'Terceira da Lista', 'Samba');
+    });
+
+    const slBefore = useCifraStore.getState().setlists.find((s) => s.id === 'setlist_1')!;
+    const initialIds = slBefore.entries!.map((e) => e.songId);
+    const [id0, id1, id2, ...restIds] = initialIds;
+
+    // Position numbers 1, 2, 3... match initial order
+    expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id0}`).textContent).toBe('1');
+    expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id1}`).textContent).toBe('2');
+    expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id2}`).textContent).toBe('3');
+
+    // Drag song 3 (index 2) up onto the top half of song 1 (index 0) -> new order [id2, id0, id1, ...rest]
+    const card2 = screen.getByTestId(`setlist-song-card-setlist_1-${id2}`);
+    const card0 = screen.getByTestId(`setlist-song-card-setlist_1-${id0}`);
+    card0.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 140, height: 40, left: 0, right: 200, width: 200, x: 0, y: 100, toJSON: () => {} }) as DOMRect;
+    const dt = { effectAllowed: '', dropEffect: '', setData: () => {} };
+
+    fireEvent.dragStart(card2, { dataTransfer: dt });
+    fireEvent.dragOver(card0, { clientY: 105, dataTransfer: dt });
+    fireEvent.drop(card0, { clientY: 105, dataTransfer: dt });
+    fireEvent.dragEnd(card2);
+
+    const slAfter = useCifraStore.getState().setlists.find((s) => s.id === 'setlist_1')!;
+    expect(slAfter.entries!.map((e) => e.songId)).toEqual([id2, id0, id1, ...restIds]);
+
+    // Position numbers automatically update to 1, 2, 3 in the new order!
+    expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id2}`).textContent).toBe('1');
+    expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id0}`).textContent).toBe('2');
+    expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id1}`).textContent).toBe('3');
+  });
 });
