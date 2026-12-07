@@ -13,8 +13,10 @@ export function genId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${idCounter.toString(36)}`;
 }
 
+export const MAX_SLOTS_PER_MEASURE = 12;
+
 export function createSlotsForTimeSignature(ts: TimeSignature): BeatSlot[] {
-  const count = Math.max(1, Math.min(12, ts.beats));
+  const count = Math.max(1, Math.min(MAX_SLOTS_PER_MEASURE, ts.beats));
   return Array.from({ length: count }, (_, idx) => ({
     id: genId('slot'),
     beat: idx + 1,
@@ -23,23 +25,47 @@ export function createSlotsForTimeSignature(ts: TimeSignature): BeatSlot[] {
 }
 
 /**
- * Returns the harmonic subdivision factor unlocked by manually stretching a measure:
- * - widthScale < 1.45  -> 1 (standard 1 chord per beat: 2 chords in 2/4, 4 in 4/4)
- * - widthScale >= 1.45 -> 2 (eighth-note subdivisions: 4 chords in 2/4, 8 in 4/4)
- * - widthScale >= 2.35 -> 4 (sixteenth-note subdivisions: 8 chords in 2/4, 16 in 4/4)
+ * Returns the highest uniform beat subdivision factor (1, 2, or 4) a time signature
+ * can accommodate without exceeding MAX_SLOTS_PER_MEASURE (12 chords/measure):
+ * - 2/4 (2 beats): 1x (2), 2x eighth (4), 4x sixteenth (8 <= 12)
+ * - 3/4 (3 beats): 1x (3), 2x eighth (6), 4x sixteenth (12 <= 12)
+ * - 4/4 (4 beats): 1x (4), 2x eighth (8 <= 12)  [4*4 = 16 > 12 -> capped at 2x]
+ * - 5/4 (5 beats): 1x (5), 2x eighth (10 <= 12) [5*4 = 20 > 12 -> capped at 2x]
+ * - 6/4, 6/8 (6 beats): 1x (6), 2x eighth (12 <= 12) [6*4 = 24 > 12 -> capped at 2x]
+ * - 7/8, 9/8, 12/8 (>=7 beats): 1x (already eighth-note grid; 2x > 12)
  */
-export function getSubdivisionFactorForWidthScale(widthScale = 1.0): 1 | 2 | 4 {
-  if (widthScale >= 2.35) return 4;
-  if (widthScale >= 1.45) return 2;
+export function getMaxSubdivisionFactorForTimeSignature(ts: TimeSignature): 1 | 2 | 4 {
+  const baseBeats = Math.max(1, Math.min(MAX_SLOTS_PER_MEASURE, ts.beats));
+  if (baseBeats * 4 <= MAX_SLOTS_PER_MEASURE) return 4;
+  if (baseBeats * 2 <= MAX_SLOTS_PER_MEASURE) return 2;
   return 1;
+}
+
+/**
+ * Returns the harmonic subdivision factor unlocked by manually stretching a measure:
+ * - widthScale < 1.45  -> 1 (standard 1 chord per beat)
+ * - widthScale >= 1.45 -> 2 (eighth-note / half-beat slots, if baseBeats * 2 <= 12)
+ * - widthScale >= 2.35 -> 4 (sixteenth-note / quarter-beat slots, if baseBeats * 4 <= 12)
+ */
+export function getSubdivisionFactorForWidthScale(
+  widthScale = 1.0,
+  ts?: TimeSignature,
+): 1 | 2 | 4 {
+  const requested: 1 | 2 | 4 = widthScale >= 2.35 ? 4 : widthScale >= 1.45 ? 2 : 1;
+  if (!ts) return requested;
+  const maxFactor = getMaxSubdivisionFactorForTimeSignature(ts);
+  return Math.min(requested, maxFactor) as 1 | 2 | 4;
 }
 
 export function getAllowedSlotCountForMeasure(
   ts: TimeSignature,
   widthScale = 1.0,
 ): number {
-  const baseBeats = Math.max(1, Math.min(12, ts.beats));
-  return Math.min(16, baseBeats * getSubdivisionFactorForWidthScale(widthScale));
+  const baseBeats = Math.max(1, Math.min(MAX_SLOTS_PER_MEASURE, ts.beats));
+  return Math.min(
+    MAX_SLOTS_PER_MEASURE,
+    baseBeats * getSubdivisionFactorForWidthScale(widthScale, ts),
+  );
 }
 
 function slotHasAnyContent(slot: BeatSlot): boolean {
@@ -55,17 +81,17 @@ function slotHasAnyContent(slot: BeatSlot): boolean {
 
 /**
  * Expands or contracts a measure's BeatSlot list cleanly according to its stretched widthScale,
- * preserving all existing chords & cues at their beat positions.
+ * preserving all existing chords & cues at their beat positions and never exceeding 12 slots/bar.
  */
 export function reconcileSlotsForSubdivision(
   existingSlots: BeatSlot[],
   ts: TimeSignature,
   widthScale = 1.0,
 ): BeatSlot[] {
-  const baseBeats = Math.max(1, Math.min(12, ts.beats));
-  const factor = getSubdivisionFactorForWidthScale(widthScale);
+  const baseBeats = Math.max(1, Math.min(MAX_SLOTS_PER_MEASURE, ts.beats));
+  const factor = getSubdivisionFactorForWidthScale(widthScale, ts);
   const step = 1 / factor;
-  const maxTotal = Math.min(16, baseBeats * factor);
+  const maxTotal = Math.min(MAX_SLOTS_PER_MEASURE, baseBeats * factor);
 
   const targetBeats: number[] = [];
   for (let idx = 0; idx < maxTotal; idx++) {
@@ -92,7 +118,7 @@ export function reconcileSlotsForSubdivision(
   });
 
   result.sort((a, b) => a.beat - b.beat);
-  return result.slice(0, 16);
+  return result.slice(0, MAX_SLOTS_PER_MEASURE);
 }
 
 /**

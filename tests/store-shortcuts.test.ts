@@ -203,6 +203,51 @@ describe('Ultra-fast writing shortcuts & smart section paste in store', () => {
     expect(m0.slots[0].rawText).toBe('Dm7');
     expect(m0.slots[2].rawText).toBe('Em7');
     expect(m0.slots[4].rawText).toBe('G7');
+
+    // 5/4: 5 default slots -> stretched unlocks eighth-note grid (10 slots, 2 per beat), capped at 10 (5*4=20 > 12)!
+    useCifraStore.getState().changeTimeSignature({ beats: 5, beatType: 4 });
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 1.0 }], false);
+    useCifraStore.getState().setSlotText(0, 0, 'Cm7', false);
+    useCifraStore.getState().setSlotText(0, 4, 'G7', false); // beat 5!
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots).toHaveLength(5);
+
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 1.6 }], true);
+    m0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0.slots).toHaveLength(10);
+    expect(m0.slots.map((s) => s.beat)).toEqual([1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5]);
+    expect(m0.slots[0].rawText).toBe('Cm7');
+    expect(m0.slots[8].rawText).toBe('G7'); // beat 5 preserved cleanly at index 8!
+
+    // Stretching 5/4 further to 2.8x stays cleanly at 10 slots (never exceeds 12 or drops beat 5!)
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 2.8 }], true);
+    m0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0.slots).toHaveLength(10);
+    expect(m0.slots[8].rawText).toBe('G7');
+
+    // 3/4: 3 default -> 6 (eighths) -> 12 (sixteenths, exact 12-chord cap!)
+    useCifraStore.getState().changeTimeSignature({ beats: 3, beatType: 4 });
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 1.0 }], false);
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots).toHaveLength(3);
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 1.55 }], false);
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots).toHaveLength(6);
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 2.5 }], false);
+    m0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0.slots).toHaveLength(12);
+    expect(m0.slots[0].beat).toBe(1);
+    expect(m0.slots[11].beat).toBe(3.75);
+
+    // 4/4 -> max 8 slots (eighths, since 4*4=16 > 12); 6/4 -> max 12 slots (eighths); 7/8 -> stays 7 slots (7*2=14 > 12)
+    useCifraStore.getState().changeTimeSignature({ beats: 4, beatType: 4 });
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 2.8 }], false);
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots).toHaveLength(8);
+
+    useCifraStore.getState().changeTimeSignature({ beats: 6, beatType: 4 });
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 2.8 }], false);
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots).toHaveLength(12);
+
+    useCifraStore.getState().changeTimeSignature({ beats: 7, beatType: 8 });
+    useCifraStore.getState().setMeasureWidthScales([{ measureIndex: 0, widthScale: 2.8 }], false);
+    expect(useCifraStore.getState().getActiveSong().measures[0].slots).toHaveLength(7);
   });
 
   it('persists last active song ID and validates supported local audio extensions/keys', async () => {

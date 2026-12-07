@@ -1007,18 +1007,25 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                           </g>
                         )}
 
-                        {!pickingAnchor && isCurrentMeasure && sbox.slotIndex > 0 && (
-                          <line
-                            x1={sbox.x}
-                            y1={sbox.y + 3}
-                            x2={sbox.x}
-                            y2={sbox.y + sbox.height - 3}
-                            stroke="rgba(245, 158, 11, 0.35)"
-                            strokeWidth={0.75}
-                            strokeDasharray="2 2"
-                            pointerEvents="none"
-                          />
-                        )}
+                        {!pickingAnchor && isCurrentMeasure && sbox.slotIndex > 0 && (() => {
+                          const isMainBeat = Math.abs(sbox.beat - Math.round(sbox.beat)) < 0.02;
+                          return (
+                            <line
+                              x1={sbox.x}
+                              y1={sbox.y + (isMainBeat ? 2.5 : 5)}
+                              x2={sbox.x}
+                              y2={sbox.y + sbox.height - (isMainBeat ? 2.5 : 5)}
+                              stroke={
+                                isMainBeat
+                                  ? 'rgba(245, 158, 11, 0.50)'
+                                  : 'rgba(245, 158, 11, 0.25)'
+                              }
+                              strokeWidth={isMainBeat ? 0.9 : 0.65}
+                              strokeDasharray={isMainBeat ? '2.5 2' : '1.5 2'}
+                              pointerEvents="none"
+                            />
+                          );
+                        })()}
 
                         {isSyncPlayhead && (
                           <rect

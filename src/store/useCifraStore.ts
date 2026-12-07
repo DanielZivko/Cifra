@@ -1655,9 +1655,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
       const effTs = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, measureIndex);
       const maxAllowed = getAllowedSlotCountForMeasure(effTs, m.widthScale ?? 1.0);
+      const maxPossible = getAllowedSlotCountForMeasure(effTs, 4.5);
       if (m.slots.length >= maxAllowed) {
         state.showToast(
-          `Estique a barra do compasso para liberar subdivisões (atual: máx. ${maxAllowed} acordes)`,
+          maxAllowed < maxPossible
+            ? `Estique a barra do compasso para liberar subdivisões (atual: ${maxAllowed} · máx. ${maxPossible} acordes)`
+            : `Limite de subdivisão atingido para ${effTs.beats}/${effTs.beatType} (máx. ${maxPossible} acordes/compasso)`,
         );
         return;
       }
