@@ -181,11 +181,48 @@ function emitRestPrimitives(
   }
 }
 
+export interface TrailingRhythmTie {
+  x: number;
+  tieY: number;
+  isBelow: boolean;
+}
+
 export interface RenderedRhythmBox {
   x: number;
   y: number;
   width: number;
   height: number;
+  firstEventX: number;
+  firstEventTieY: number;
+  firstEventIsRest: boolean;
+  trailingTie?: TrailingRhythmTie;
+}
+
+/**
+ * Emits a smooth quadratic tie arc (ligadura) connecting (x1, y1) -> (x2, y2),
+ * scaling curvature gently with horizontal distance so both intra-bar and cross-barline ties look engraved.
+ */
+export function emitRhythmTieArc(
+  primitives: RenderPrimitive[],
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  isBelow: boolean,
+): void {
+  const safeX2 = Math.max(x1 + 5, x2);
+  const span = safeX2 - x1;
+  const arcHeight = Math.min(8.2, Math.max(4.4, span * 0.14));
+  const midX = (x1 + safeX2) / 2;
+  const midY = (y1 + y2) / 2;
+  const ctrlY = isBelow ? midY + arcHeight : midY - arcHeight;
+  primitives.push({
+    type: 'path',
+    d: `M ${x1.toFixed(2)} ${y1.toFixed(2)} Q ${midX.toFixed(2)} ${ctrlY.toFixed(2)} ${safeX2.toFixed(2)} ${y2.toFixed(2)}`,
+    stroke: RHYTHM_INK,
+    strokeWidth: 1.15,
+    lineCap: 'round',
+  });
 }
 
 /**
@@ -200,6 +237,7 @@ export function renderRhythmAnnotationPrimitives(
   maxWidth: number,
   primitives: RenderPrimitive[],
   timeSignature: TimeSignature = { beats: 4, beatType: 4 },
+  deferTrailingTie = false,
 ): RenderedRhythmBox | null {
   const events = ann.events;
   if (!events || events.length === 0) return null;
@@ -309,6 +347,9 @@ export function renderRhythmAnnotationPrimitives(
     }
   }
 
+  const tieBaseY = isBelow ? yBottom + 0.6 : yTop - 0.6;
+  let trailingTie: TrailingRhythmTie | undefined;
+
   // 2. Draw stems, whole ovals, isolated flags, rests, dots, and ties
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
@@ -401,19 +442,14 @@ export function renderRhythmAnnotationPrimitives(
 
     // Tie arc (ligadura)
     if (ev.tieToNext && !ev.isRest) {
-      const nextX = i < events.length - 1 ? xs[i + 1] : x + 10;
-      const x1 = x + 1.2;
-      const x2 = Math.max(x1 + 5, nextX - 1.2);
-      const midTieX = (x1 + x2) / 2;
-      const tieY = isBelow ? yBottom + 0.6 : yTop - 0.6;
-      const ctrlY = isBelow ? tieY + 4.4 : tieY - 4.4;
-      primitives.push({
-        type: 'path',
-        d: `M ${x1.toFixed(2)} ${tieY.toFixed(2)} Q ${midTieX.toFixed(2)} ${ctrlY.toFixed(2)} ${x2.toFixed(2)} ${tieY.toFixed(2)}`,
-        stroke: RHYTHM_INK,
-        strokeWidth: 1.05,
-        lineCap: 'round',
-      });
+      if (i < events.length - 1) {
+        emitRhythmTieArc(primitives, x + 1.0, tieBaseY, xs[i + 1] - 1.0, tieBaseY, isBelow);
+      } else {
+        trailingTie = { x, tieY: tieBaseY, isBelow };
+        if (!deferTrailingTie) {
+          emitRhythmTieArc(primitives, x + 1.0, tieBaseY, x + 10.0, tieBaseY, isBelow);
+        }
+      }
     }
   }
 
@@ -478,5 +514,9 @@ export function renderRhythmAnnotationPrimitives(
     y: yTop,
     width: totalW,
     height,
+    firstEventX: xs[0] ?? startX + padLeft,
+    firstEventTieY: tieBaseY,
+    firstEventIsRest: Boolean(events[0]?.isRest),
+    trailingTie,
   };
 }

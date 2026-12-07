@@ -1,6 +1,6 @@
 [package]
 name = "cifra"
-version = "1.0.2"
+version = "1.0.3"
 description = "Cifra — Editor Ultra-Rápido de Cifras estilo iReal Pro"
 authors = ["Daniel Zivko"]
 edition = "2021"

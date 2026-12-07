@@ -390,4 +390,65 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     expect(slashLine).toBeTruthy();
     expect(slashLine!.x1 - m0Slot1.x).toBeGreaterThanOrEqual(8);
   });
+
+  it('connects cross-barline rhythmic ties all the way to the first figure of the next measure', () => {
+    const { songs } = createDemoLibrary();
+    const ts24 = { beats: 2, beatType: 4 };
+    const tieSong = {
+      ...songs[0],
+      meta: { ...songs[0].meta, timeSignature: ts24, barsPerSystem: 4 },
+      measures: [
+        makeMeasure(['A7'], ts24, {
+          rhythmAnnotations: [
+            {
+              id: 'r1',
+              position: 'above',
+              events: [
+                { id: 'e1', duration: 'eighth' },
+                { id: 'e2', duration: 'eighth' },
+                { id: 'e3', duration: 'sixteenth' },
+                { id: 'e4', duration: 'eighth' },
+                { id: 'e5', duration: 'sixteenth', tieToNext: true },
+              ],
+            },
+          ],
+        }),
+        makeMeasure(['D7'], ts24, {
+          rhythmAnnotations: [
+            {
+              id: 'r2',
+              position: 'above',
+              events: [{ id: 'e6', duration: 'quarter' }],
+            },
+          ],
+        }),
+      ],
+    };
+
+    const scene = layoutSongScene(tieSong);
+    const m0 = scene.pages[0].measureBoxes[0];
+    const m1 = scene.pages[0].measureBoxes[1];
+    const barlineX = m0.x + m0.width;
+
+    // Find the tie quadratic arc path ("M x1 y1 Q mx cy x2 y2") crossing the barline between m0 and m1
+    const tieArcs = scene.pages[0].primitives
+      .filter((p): p is Extract<typeof p, { type: 'path' }> => p.type === 'path' && p.d.includes(' Q '))
+      .map((p) => {
+        const match = p.d.match(/^M ([\d.-]+) ([\d.-]+) Q ([\d.-]+) ([\d.-]+) ([\d.-]+) ([\d.-]+)$/);
+        return match
+          ? {
+              x1: parseFloat(match[1]),
+              y1: parseFloat(match[2]),
+              x2: parseFloat(match[5]),
+              y2: parseFloat(match[6]),
+            }
+          : null;
+      })
+      .filter((v): v is NonNullable<typeof v> => v !== null);
+
+    const crossBarTie = tieArcs.find((t) => t.x1 < barlineX && t.x2 > m1.x + 2);
+    expect(crossBarTie).toBeTruthy();
+    // Should span cleanly all the way to the first stem of measure 1 (well past the barline)
+    expect(crossBarTie!.x2 - crossBarTie!.x1).toBeGreaterThan(20);
+  });
 });

@@ -32,7 +32,11 @@ import {
   type RhythmHitBox,
   type SlotHitBox,
 } from './sceneTypes';
-import { renderRhythmAnnotationPrimitives } from './rhythmRenderer';
+import {
+  emitRhythmTieArc,
+  renderRhythmAnnotationPrimitives,
+  type RenderedRhythmBox,
+} from './rhythmRenderer';
 
 const BLACK = '#111111';
 const MUTED = '#3a3a3a';
@@ -749,6 +753,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
   }
 
   const pages: RenderPage[] = [];
+  let carryRowRhythmTies: Array<{ position: 'above' | 'below'; rStack: number }> = [];
 
   pagedRows.forEach((pageRows, pageIndex) => {
     const primitives: RenderPrimitive[] = [];
@@ -892,6 +897,14 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
       const rowPrimitivesStartIdx = primitives.length;
       const rowVoltaSpans: Array<{ volta: number; label?: string; x1: number; x2: number }> = [];
+      const rowRhythmEntries: Array<{
+        colIdx: number;
+        mIdx: number;
+        position: 'above' | 'below';
+        rStack: number;
+        barRightX: number;
+        box: RenderedRhythmBox;
+      }> = [];
       const rowVoltaObstacles: Array<{ x1: number; x2: number; y1: number; y2: number }> = [];
       const rowAboveFixedObstacles: Array<{
         x1: number;
@@ -1527,8 +1540,18 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               maxW,
               rhyPrims,
               getEffectiveTimeSignature(measures, song.meta.timeSignature, mIdx),
+              true,
             );
             if (!box) return;
+
+            rowRhythmEntries.push({
+              colIdx,
+              mIdx,
+              position: rhy.position,
+              rStack,
+              barRightX,
+              box,
+            });
 
             if (!isBelow) {
               rowVoltaObstacles.push({
@@ -1588,6 +1611,74 @@ export function layoutSongScene(song: SongDocument): RenderScene {
       if (activeVolta !== undefined) {
         flushVolta(runningX);
       }
+
+      // Draw deferred cross-barline rhythm ties ON TOP of all measure rhythm backgrounds so
+      // ties from the last note of a bar connect cleanly to the first note of the next bar!
+      if (carryRowRhythmTies.length > 0) {
+        for (const carry of carryRowRhythmTies) {
+          const firstEntry =
+            rowRhythmEntries.find(
+              (e) => e.colIdx === 0 && e.position === carry.position && e.rStack === carry.rStack,
+            ) ??
+            rowRhythmEntries.find(
+              (e) => e.colIdx === 0 && e.position === carry.position && e.rStack === 0,
+            );
+          if (firstEntry && !firstEntry.box.firstEventIsRest) {
+            const x2 = firstEntry.box.firstEventX - 1.0;
+            const y = firstEntry.box.firstEventTieY;
+            emitRhythmTieArc(primitives, x2 - 9.0, y, x2, y, carry.position === 'below');
+          }
+        }
+      }
+
+      const nextCarryRowTies: Array<{ position: 'above' | 'below'; rStack: number }> = [];
+      for (const entry of rowRhythmEntries) {
+        const tie = entry.box.trailingTie;
+        if (!tie) continue;
+
+        const isLastColInRow = entry.colIdx === row.measureIndices.length - 1;
+        if (!isLastColInRow) {
+          const nextEntry =
+            rowRhythmEntries.find(
+              (e) =>
+                e.colIdx === entry.colIdx + 1 &&
+                e.position === entry.position &&
+                e.rStack === entry.rStack,
+            ) ??
+            rowRhythmEntries.find(
+              (e) =>
+                e.colIdx === entry.colIdx + 1 &&
+                e.position === entry.position &&
+                e.rStack === 0,
+            );
+          if (nextEntry && !nextEntry.box.firstEventIsRest) {
+            emitRhythmTieArc(
+              primitives,
+              tie.x + 1.0,
+              tie.tieY,
+              nextEntry.box.firstEventX - 1.0,
+              nextEntry.box.firstEventTieY,
+              tie.isBelow,
+            );
+          } else {
+            // Next bar has no rhythm figure (or starts with rest): extend cleanly to barline
+            emitRhythmTieArc(
+              primitives,
+              tie.x + 1.0,
+              tie.tieY,
+              Math.max(tie.x + 10.0, entry.barRightX - 2.0),
+              tie.tieY,
+              tie.isBelow,
+            );
+          }
+        } else {
+          // End of system row: draw outgoing half-tie and carry into the next system row
+          const outX2 = Math.min(entry.barRightX + 4.0, Math.max(tie.x + 11.0, entry.barRightX - 1.0));
+          emitRhythmTieArc(primitives, tie.x + 1.0, tie.tieY, outX2, tie.tieY, tie.isBelow);
+          nextCarryRowTies.push({ position: entry.position, rStack: entry.rStack });
+        }
+      }
+      carryRowRhythmTies = nextCarryRowTies;
 
       // Render deferred above-staff text annotations with row-wide collision avoidance
       // against fixed symbols, To Coda, and secondary chords (including neighboring bars!)
