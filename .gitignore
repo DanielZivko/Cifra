@@ -32,3 +32,4 @@ ios/DerivedData/
 .env.local
 .vscode/
 .idea/
+release-artifacts/
