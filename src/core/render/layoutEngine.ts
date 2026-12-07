@@ -1125,29 +1125,39 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                   };
                   belowRightX -= baseTextW + 6;
                 } else {
-                  const baseGlyphW = marker === 'to-coda' ? 18 : 0;
+                  const baseGlyphW = marker === 'to-coda' ? 16 : 0;
                   const baseLeftEdge = labelRightX - baseGlyphW - baseTextW;
-                  const collidesWithLeftOrSec =
-                    (hasSecChords && baseLeftEdge < secMaxRightX + 3) ||
-                    (hasVoltaAtStart && baseLeftEdge < aboveSymbolClearX + 2);
+                  const voltaTightClearX = hasVoltaAtStart ? barX + 17 : aboveSymbolClearX;
+                  const collidesWithSec = hasSecChords && baseLeftEdge < secMaxRightX + 2;
+                  const collidesWithVolta = hasVoltaAtStart && baseLeftEdge < voltaTightClearX + 1;
+                  const collidesWithLeftOrSec = collidesWithSec || collidesWithVolta;
 
-                  const markerFontSize = collidesWithLeftOrSec
-                    ? isJumpMarker
-                      ? 13.5
-                      : 11.5
-                    : baseMarkerFontSize;
-                  const textW = estimateTextWidth(label, markerFontSize, markerFont);
-                  const glyphSize = marker === 'to-coda' ? (collidesWithLeftOrSec ? 11.5 : 14) : 0;
-                  const glyphW = marker === 'to-coda' ? (collidesWithLeftOrSec ? 14.5 : 18) : 0;
+                  // Try compact sizing first on the EXACT staff-text baseline (barTopY - 3.0) so To Coda
+                  // stays snugly anchored to its own measure instead of floating toward the row above!
+                  const compactFontSize = isJumpMarker ? 13.5 : 10.8;
+                  const compactTextW = estimateTextWidth(label, compactFontSize, markerFont);
+                  const compactGlyphSize = marker === 'to-coda' ? 11.2 : 0;
+                  const compactGlyphW = marker === 'to-coda' ? 13.5 : 0;
+                  const compactLeftEdge = labelRightX - compactGlyphW - compactTextW;
+                  const compactFitsOnBaseline =
+                    marker === 'to-coda' &&
+                    (!hasSecChords || compactLeftEdge >= secMaxRightX + 1.5) &&
+                    (!hasVoltaAtStart || compactLeftEdge >= voltaTightClearX + 1);
+
+                  const shouldLift = collidesWithLeftOrSec && !compactFitsOnBaseline;
+                  const markerFontSize = collidesWithLeftOrSec ? compactFontSize : baseMarkerFontSize;
+                  const textW = collidesWithLeftOrSec ? compactTextW : baseTextW;
+                  const glyphSize =
+                    marker === 'to-coda' ? (collidesWithLeftOrSec ? compactGlyphSize : 13.2) : 0;
+                  const glyphW =
+                    marker === 'to-coda' ? (collidesWithLeftOrSec ? compactGlyphW : 16) : 0;
                   const rightEdgeBox = labelRightX;
                   const leftEdgeBox = labelRightX - glyphW - textW;
-                  const textY = collidesWithLeftOrSec
+                  const textY = shouldLift
                     ? isJumpMarker
-                      ? barTopY - 19.5
-                      : barTopY - 17.5
-                    : isJumpMarker
-                      ? barTopY - 3
-                      : barTopY - 5.5;
+                      ? barTopY - 18.5
+                      : barTopY - 16.2
+                    : barTopY - 3.0;
                   const markerBox = {
                     x1: leftEdgeBox,
                     x2: rightEdgeBox,
@@ -1157,7 +1167,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                   rowVoltaObstacles.push(markerBox);
                   rowAboveFixedObstacles.push(markerBox);
                   if (marker === 'to-coda') {
-                    const glyphY = collidesWithLeftOrSec ? textY - 4.0 : barTopY - 11.5;
+                    const glyphY = textY - glyphSize * 0.36;
                     primitives.push(
                       ...drawCodaGlyph(labelRightX - glyphSize * 0.55, glyphY, glyphSize, BLACK),
                     );
