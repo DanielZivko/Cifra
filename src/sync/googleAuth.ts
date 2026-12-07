@@ -35,6 +35,17 @@ const SESSION_STORAGE_KEY = 'cifra_google_auth_session_v1';
 
 let inFlightRefresh: Promise<GoogleAuthSession> | null = null;
 
+function callFetch(
+  fetchImpl: typeof fetch | undefined,
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  if (!fetchImpl || fetchImpl === globalThis.fetch) {
+    return globalThis.fetch(input, init);
+  }
+  return fetchImpl(input, init);
+}
+
 function base64UrlEncode(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i += 1) {
@@ -189,7 +200,6 @@ export async function exchangeAuthCodeForTokens(params: {
   expiresAt: number;
   scope: string;
 }> {
-  const fetchFn = params.fetchImpl ?? fetch;
   const body = new URLSearchParams();
   body.set('grant_type', 'authorization_code');
   body.set('code', params.code);
@@ -200,7 +210,7 @@ export async function exchangeAuthCodeForTokens(params: {
     body.set('client_secret', params.clientSecret);
   }
 
-  const res = await fetchFn(GOOGLE_TOKEN_ENDPOINT, {
+  const res = await callFetch(params.fetchImpl, GOOGLE_TOKEN_ENDPOINT, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
@@ -225,9 +235,9 @@ export async function exchangeAuthCodeForTokens(params: {
 
 export async function fetchGoogleUserProfile(
   accessToken: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
 ): Promise<GoogleUserProfile> {
-  const res = await fetchImpl(GOOGLE_USERINFO_ENDPOINT, {
+  const res = await callFetch(fetchImpl, GOOGLE_USERINFO_ENDPOINT, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) {
@@ -252,7 +262,7 @@ export async function fetchGoogleUserProfile(
 
 export async function refreshGoogleAccessToken(
   session: GoogleAuthSession,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
 ): Promise<GoogleAuthSession> {
   if (!session.refreshToken) {
     throw new Error(
@@ -273,7 +283,7 @@ export async function refreshGoogleAccessToken(
         body.set('client_secret', creds.clientSecret);
       }
 
-      const res = await fetchImpl(GOOGLE_TOKEN_ENDPOINT, {
+      const res = await callFetch(fetchImpl, GOOGLE_TOKEN_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
@@ -655,16 +665,20 @@ export async function signInWithGoogle(): Promise<GoogleAuthSession> {
 
 export async function signOutFromGoogle(
   session: GoogleAuthSession | null,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
 ): Promise<void> {
   saveStoredGoogleSession(null);
   const tokenToRevoke = session?.refreshToken || session?.accessToken;
   if (!tokenToRevoke) return;
   try {
-    await fetchImpl(`${GOOGLE_REVOKE_ENDPOINT}?token=${encodeURIComponent(tokenToRevoke)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    });
+    await callFetch(
+      fetchImpl,
+      `${GOOGLE_REVOKE_ENDPOINT}?token=${encodeURIComponent(tokenToRevoke)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      },
+    );
   } catch {
     // Best-effort revoke; offline logout always succeeds
   }

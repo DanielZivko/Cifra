@@ -106,14 +106,21 @@ function escapeDriveQueryValue(val: string): string {
 
 export class GoogleDriveClient implements DriveSyncStorage {
   private getToken: (forceRefresh?: boolean) => Promise<string>;
-  private fetchFn: typeof fetch;
+  private fetchImpl?: typeof fetch;
 
   constructor(
     getToken: (forceRefresh?: boolean) => Promise<string>,
-    fetchImpl: typeof fetch = fetch,
+    fetchImpl?: typeof fetch,
   ) {
     this.getToken = getToken;
-    this.fetchFn = fetchImpl;
+    this.fetchImpl = fetchImpl;
+  }
+
+  private execFetch(url: string, init: RequestInit): Promise<Response> {
+    if (!this.fetchImpl || this.fetchImpl === globalThis.fetch) {
+      return globalThis.fetch(url, init);
+    }
+    return this.fetchImpl(url, init);
   }
 
   private async request(
@@ -126,7 +133,7 @@ export class GoogleDriveClient implements DriveSyncStorage {
     const headers = new Headers(init.headers);
     headers.set('Authorization', `Bearer ${token}`);
 
-    const res = await this.fetchFn(url, { ...init, headers });
+    const res = await this.execFetch(url, { ...init, headers });
 
     if (res.status === 401 && !refreshedAuth) {
       return this.request(url, init, attempt, true);
