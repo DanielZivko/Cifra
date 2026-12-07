@@ -10,6 +10,9 @@ SKIP_INSTALL="${CIFRA_SKIP_INSTALL:-0}"
 
 echo "1) Building Cifra production frontend..."
 cd "$ROOT"
+APP_VERSION=$(node -e "const p=require('./package.json'); process.stdout.write(p.version || '1.0.0')")
+APP_BUILD=$(node -e "const [a,b,c]=(require('./package.json').version||'1.0.0').split('.').map(n=>parseInt(n,10)||0); process.stdout.write(String(a*10000+b*100+c))")
+echo "   Version: v${APP_VERSION} (build ${APP_BUILD})"
 npm run build
 
 echo "2) Creating macOS .app bundle structure..."
@@ -25,7 +28,7 @@ swiftc -O \
   -o "$APP_BUNDLE/Contents/MacOS/Cifra"
 
 echo "4) Writing Info.plist & copying icon + frontend + audio tools..."
-cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
+cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -47,9 +50,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${APP_BUILD}</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
