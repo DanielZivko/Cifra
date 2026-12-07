@@ -230,6 +230,7 @@ interface CifraStoreState {
 
   // Lifecycle
   initLibrary: () => Promise<void>;
+  applySyncedLibrary: (setlists: Setlist[], songs: SongDocument[]) => void;
   getActiveSong: () => SongDocument;
 
   // Library actions
@@ -601,6 +602,39 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       } catch {
         set({ initialized: true });
       }
+    },
+
+    applySyncedLibrary: (incomingSetlists, incomingSongs) => {
+      const state = get();
+      const safeSongs =
+        incomingSongs.length > 0
+          ? incomingSongs
+          : [createNewSong(incomingSetlists[0]?.id ?? 'sl_default', 0, 'Nova Música', 'Samba')];
+      const normalizedSetlists = normalizeLibrarySetlists(incomingSetlists, safeSongs);
+      const stillHasActiveSong = safeSongs.find((s) => s.id === state.activeSongId);
+      const nextActiveSong = stillHasActiveSong ?? safeSongs[0];
+      const stillHasActiveSetlist =
+        state.activeSetlistId && normalizedSetlists.some((sl) => sl.id === state.activeSetlistId)
+          ? state.activeSetlistId
+          : null;
+
+      const maxMeasureIdx = Math.max(0, nextActiveSong.measures.length - 1);
+      const clampedMeasureIdx = Math.min(state.cursor.measureIndex, maxMeasureIdx);
+      const maxSlotIdx = Math.max(
+        0,
+        (nextActiveSong.measures[clampedMeasureIdx]?.slots.length ?? 1) - 1,
+      );
+      const clampedSlotIdx = Math.min(state.cursor.slotIndex, maxSlotIdx);
+
+      set({
+        setlists: normalizedSetlists,
+        songs: safeSongs,
+        activeSongId: nextActiveSong.id,
+        activeSetlistId: stillHasActiveSetlist,
+        cursor: { measureIndex: clampedMeasureIdx, slotIndex: clampedSlotIdx },
+        selection: null,
+        liveSuggestions: analyzePatterns(nextActiveSong.measures),
+      });
     },
 
     getActiveSong: () => {

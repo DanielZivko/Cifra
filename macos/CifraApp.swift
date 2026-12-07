@@ -12,9 +12,12 @@ final class CifraLocalServer {
     private let localAudioDir: URL
     private let importInboxFile: URL
     private let importInboxResultFile: URL
+    private let googleAuthFile: URL
     private let serverFd: Int32
     private let downloadLock = NSLock()
     private var activeDownloads: Set<String> = []
+    private let oauthLock = NSLock()
+    private var oauthResults: [String: [String: String]] = [:]
 
     init(webRoot: URL) throws {
         self.webRoot = webRoot
@@ -25,6 +28,7 @@ final class CifraLocalServer {
         self.localAudioDir = appDir.appendingPathComponent("local-audio", isDirectory: true)
         self.importInboxFile = appDir.appendingPathComponent("import-inbox.json", isDirectory: false)
         self.importInboxResultFile = appDir.appendingPathComponent("import-inbox-result.json", isDirectory: false)
+        self.googleAuthFile = appDir.appendingPathComponent("google-auth.json", isDirectory: false)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: localAudioDir, withIntermediateDirectories: true)
 
@@ -270,8 +274,117 @@ final class CifraLocalServer {
             return
         }
 
+        // 4c. Native Google OAuth 2.0 Loopback & Secure Local Token Storage
+        if path == "/api/oauth/google/start" && req.method == "POST" {
+            handleGoogleOAuthStart(fd, body: req.body)
+            return
+        }
+        if path == "/oauth/google/callback" && req.method == "GET" {
+            handleGoogleOAuthCallback(fd, queryItems: comps?.queryItems ?? [])
+            return
+        }
+        if path == "/api/oauth/google/result" && req.method == "GET" {
+            let state = comps?.queryItems?.first(where: { $0.name == "state" })?.value ?? ""
+            handleGoogleOAuthResult(fd, state: state)
+            return
+        }
+        if path == "/api/oauth/google/tokens" {
+            if req.method == "GET" {
+                if let data = try? Data(contentsOf: googleAuthFile), !data.isEmpty {
+                    sendResponse(fd, status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+                } else {
+                    sendResponse(fd, status: "204 No Content", contentType: "text/plain", body: Data())
+                }
+                return
+            }
+            if req.method == "POST" {
+                try? req.body.write(to: googleAuthFile, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: googleAuthFile.path)
+                sendJson(fd, status: "200 OK", obj: ["ok": true])
+                return
+            }
+            if req.method == "DELETE" {
+                try? FileManager.default.removeItem(at: googleAuthFile)
+                sendJson(fd, status: "200 OK", obj: ["ok": true])
+                return
+            }
+        }
+
         // 5. Static Frontend Bundle (webRoot)
         handleStaticFile(fd, path: path, method: req.method)
+    }
+
+    // MARK: - Native Google OAuth 2.0 Loopback Handlers
+    private func handleGoogleOAuthStart(_ fd: Int32, body: Data) {
+        guard
+            let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let authUrlStr = obj["authUrl"] as? String,
+            let state = obj["state"] as? String,
+            !state.isEmpty,
+            authUrlStr.hasPrefix("https://accounts.google.com/"),
+            let url = URL(string: authUrlStr)
+        else {
+            sendJson(fd, status: "400 Bad Request", obj: ["ok": false, "error": "URL OAuth inválida."])
+            return
+        }
+
+        oauthLock.lock()
+        oauthResults.removeValue(forKey: state)
+        oauthLock.unlock()
+
+        DispatchQueue.main.async {
+            NSWorkspace.shared.open(url)
+        }
+        sendJson(fd, status: "200 OK", obj: ["ok": true])
+    }
+
+    private func handleGoogleOAuthCallback(_ fd: Int32, queryItems: [URLQueryItem]) {
+        let code = queryItems.first(where: { $0.name == "code" })?.value ?? ""
+        let state = queryItems.first(where: { $0.name == "state" })?.value ?? ""
+        let error = queryItems.first(where: { $0.name == "error" })?.value ?? ""
+        let errorDescription = queryItems.first(where: { $0.name == "error_description" })?.value ?? ""
+
+        if !state.isEmpty {
+            var payload: [String: String] = ["state": state]
+            if !code.isEmpty { payload["code"] = code }
+            if !error.isEmpty { payload["error"] = error }
+            if !errorDescription.isEmpty { payload["errorDescription"] = errorDescription }
+            oauthLock.lock()
+            oauthResults[state] = payload
+            oauthLock.unlock()
+        }
+
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        let title = error.isEmpty ? "Login Google concluído!" : "Login cancelado"
+        let msg = error.isEmpty
+            ? "Você já pode fechar esta aba e voltar para o aplicativo Cifra."
+            : "O login não foi concluído. Você pode fechar esta aba."
+        let html = """
+        <!doctype html>
+        <html lang="pt-BR"><head><meta charset="utf-8"><title>Cifra — Login Google</title>
+        <style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#242424;color:#f5f5f5;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:24px}.card{background:#2f2f2f;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:28px 32px;max-width:380px}h1{margin:0 0 8px;font-size:18px;color:#fbbf24}p{margin:0;font-size:13px;color:#d4d4d4;line-height:1.5}</style>
+        </head><body><div class="card"><h1>\(title)</h1><p>\(msg)</p></div></body></html>
+        """
+        sendResponse(fd, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(html.utf8))
+    }
+
+    private func handleGoogleOAuthResult(_ fd: Int32, state: String) {
+        guard !state.isEmpty else {
+            sendResponse(fd, status: "204 No Content", contentType: "text/plain", body: Data())
+            return
+        }
+        oauthLock.lock()
+        let result = oauthResults.removeValue(forKey: state)
+        oauthLock.unlock()
+
+        if let payload = result {
+            sendJson(fd, status: "200 OK", obj: payload)
+        } else {
+            sendResponse(fd, status: "204 No Content", contentType: "text/plain", body: Data())
+        }
     }
 
     // MARK: - Static Web Files

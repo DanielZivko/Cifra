@@ -1,0 +1,823 @@
+import type { Setlist, SongDocument } from '../core/model/types';
+import { genId, normalizeLibrarySetlists } from '../core/model/defaults';
+import { parseCifraBundle, serializeSongBundle } from '../core/export/cifraBundle';
+import type {
+  PersistedSyncState,
+  SyncedEntityMeta,
+  SyncTombstone,
+} from '../store/db';
+import {
+  buildSetlistDriveFileName,
+  buildSongDriveFileName,
+  runWithConcurrency,
+  type DriveManifestEntry,
+  type DriveSyncManifest,
+  type DriveSyncStorage,
+} from './googleDriveClient';
+
+export interface SyncProgress {
+  phase: 'checking' | 'syncing' | 'finalizing';
+  done: number;
+  total: number;
+}
+
+export interface SyncConflictInfo {
+  originalSongId: string;
+  title: string;
+  conflictSongId: string;
+  conflictVersionLabel: string;
+}
+
+export interface SyncCycleInput {
+  localSongs: SongDocument[];
+  localSetlists: Setlist[];
+  syncState: PersistedSyncState;
+  storage: DriveSyncStorage;
+  accountEmail: string;
+  now?: number;
+  onProgress?: (progress: SyncProgress) => void;
+}
+
+export interface SyncCycleResult {
+  songs: SongDocument[];
+  setlists: Setlist[];
+  deletedSongIds: string[];
+  deletedSetlistIds: string[];
+  nextSyncState: PersistedSyncState;
+  uploadedCount: number;
+  downloadedCount: number;
+  deletedLocalCount: number;
+  trashedRemoteCount: number;
+  conflicts: SyncConflictInfo[];
+  changedLocal: boolean;
+  changedRemote: boolean;
+}
+
+/**
+ * Strips device-local audio blob references before hashing or uploading to Google Drive,
+ * while preserving YouTube/Spotify URLs, videoId, and beatSync maps!
+ */
+export function stripLocalOnlyAudio(song: SongDocument): SongDocument {
+  const cloned = JSON.parse(JSON.stringify(song)) as SongDocument;
+  if (cloned.audio?.sourceType === 'local') {
+    const { localAudioId: _id, localFileName: _fn, ...rest } = cloned.audio;
+    if (
+      rest.syncMap &&
+      (rest.syncMap.timestampsMs?.length > 0 || rest.syncMap.anchorUnrolledIndex > 0)
+    ) {
+      cloned.audio = { ...rest, sourceType: 'local', url: '' };
+    } else {
+      delete cloned.audio;
+    }
+  }
+  return cloned;
+}
+
+/**
+ * When downloading an updated song from Drive onto a device that already has a local MP3/WAV
+ * attached to that song, preserve the device-local audio reference unless the remote song
+ * explicitly attached a YouTube/external audio URL.
+ */
+export function preserveLocalAudioOnMerge(
+  remoteSong: SongDocument,
+  existingLocalSong?: SongDocument,
+): SongDocument {
+  const merged = JSON.parse(JSON.stringify(remoteSong)) as SongDocument;
+  const localAudio = existingLocalSong?.audio;
+  if (localAudio?.sourceType === 'local' && localAudio.localAudioId) {
+    const remoteHasExternal =
+      Boolean(merged.audio && merged.audio.sourceType !== 'local' && merged.audio.url);
+    if (!remoteHasExternal) {
+      merged.audio = {
+        ...localAudio,
+        syncMap: merged.audio?.syncMap ?? localAudio.syncMap,
+      };
+    }
+  }
+  return merged;
+}
+
+function canonicalStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalStringify(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(obj[k])}`).join(',')}}`;
+}
+
+/**
+ * Fast, synchronous, deterministic 64-bit dual-hash fingerprint over canonical JSON.
+ * Works identically across macOS/Windows/iOS/Android/Web and test environments.
+ */
+export function computeCanonicalHash(value: unknown): string {
+  const str = canonicalStringify(value);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i += 1) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `h64:${hex1}${hex2}`;
+}
+
+export function computeSongSyncHash(song: SongDocument): string {
+  const clean = stripLocalOnlyAudio(song);
+  // Ignore volatile timestamps/order when checking whether musical content actually differs
+  const { updatedAt: _u, createdAt: _c, ...content } = clean;
+  return computeCanonicalHash(content);
+}
+
+export function computeSetlistSyncHash(setlist: Setlist): string {
+  const normalized = {
+    id: setlist.id,
+    name: setlist.name,
+    order: setlist.order,
+    entries: (setlist.entries ?? []).map((e) => ({
+      songId: e.songId,
+      ...(e.targetKey ? { targetKey: e.targetKey } : {}),
+    })),
+  };
+  return computeCanonicalHash(normalized);
+}
+
+export function serializeSongForDrive(song: SongDocument): string {
+  return serializeSongBundle(stripLocalOnlyAudio(song));
+}
+
+export function parseSongFromDrive(rawText: string): SongDocument {
+  const bundle = parseCifraBundle(rawText);
+  const song = bundle.songs[0];
+  if (!song || !song.id) {
+    throw new Error('Arquivo .cifra no Google Drive está incompleto ou sem ID.');
+  }
+  return song;
+}
+
+export function serializeSetlistForDrive(setlist: Setlist): string {
+  const payload = {
+    format: 'cifra-setlist',
+    version: 1,
+    setlist: {
+      id: setlist.id,
+      name: setlist.name,
+      order: setlist.order,
+      collapsed: false,
+      entries: (setlist.entries ?? []).map((e) => ({
+        songId: e.songId,
+        ...(e.targetKey ? { targetKey: e.targetKey } : {}),
+      })),
+    },
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function parseSetlistFromDrive(rawText: string): Setlist {
+  const parsed = JSON.parse(rawText) as {
+    setlist?: Setlist;
+    id?: string;
+    name?: string;
+    order?: number;
+    entries?: Setlist['entries'];
+  };
+  const sl = parsed.setlist ?? (parsed as unknown as Setlist);
+  if (!sl || typeof sl.id !== 'string') {
+    throw new Error('Arquivo de setlist inválido no Google Drive.');
+  }
+  return {
+    id: sl.id,
+    name: sl.name || 'Setlist',
+    order: typeof sl.order === 'number' ? sl.order : 0,
+    collapsed: false,
+    entries: Array.isArray(sl.entries) ? sl.entries : [],
+  };
+}
+
+export function formatConflictVersionLabel(
+  existingVersion: string | undefined,
+  timestampMs: number,
+): string {
+  const d = new Date(timestampMs);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const base = existingVersion?.trim();
+  if (base && !/conflito\s+\d{2}\/\d{2}/i.test(base)) {
+    return `${base} (Conflito ${dd}/${mm})`;
+  }
+  return `Conflito ${dd}/${mm}`;
+}
+
+function mergeConcurrentSetlists(
+  local: Setlist,
+  remote: Setlist,
+  localUpdatedAt: number,
+  remoteUpdatedAt: number,
+  deletedSongIds: Set<string>,
+): Setlist {
+  const primary = localUpdatedAt > remoteUpdatedAt ? local : remote;
+  const secondary = localUpdatedAt > remoteUpdatedAt ? remote : local;
+
+  const seen = new Set<string>();
+  const mergedEntries: NonNullable<Setlist['entries']> = [];
+
+  for (const entry of primary.entries ?? []) {
+    if (deletedSongIds.has(entry.songId) || seen.has(entry.songId)) continue;
+    seen.add(entry.songId);
+    mergedEntries.push({ ...entry });
+  }
+  for (const entry of secondary.entries ?? []) {
+    if (deletedSongIds.has(entry.songId) || seen.has(entry.songId)) continue;
+    seen.add(entry.songId);
+    mergedEntries.push({ ...entry });
+  }
+
+  return {
+    id: primary.id,
+    name: primary.name,
+    order: primary.order,
+    collapsed: local.collapsed ?? false,
+    entries: mergedEntries,
+  };
+}
+
+/**
+ * Executes a full offline-first 3-way reconciliation cycle against `Meu Drive/Cifra`.
+ *
+ * Guarantees:
+ * - Zero data loss on concurrent offline edits (conflict copy created as independent version).
+ * - Deletions propagate cleanly via tombstones and move remote Drive files to Trash (30-day recovery).
+ * - Pristine factory demos on a brand-new device are replaced cleanly when the Drive already has data.
+ * - Idle syncs perform only 1 manifest read and 0 writes.
+ */
+export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycleResult> {
+  const now = input.now ?? Date.now();
+  const { storage, syncState, accountEmail, onProgress } = input;
+
+  onProgress?.({ phase: 'checking', done: 0, total: 1 });
+
+  // Reset folder/manifest pointers if switching Google accounts
+  const sameAccount = !syncState.accountEmail || syncState.accountEmail === accountEmail;
+  const knownLayout = sameAccount
+    ? {
+        rootFolderId: syncState.rootFolderId,
+        songsFolderId: syncState.songsFolderId,
+        setlistsFolderId: syncState.setlistsFolderId,
+      }
+    : undefined;
+
+  const layout = await storage.ensureFolderLayout(knownLayout);
+  const manifestRes = await storage.readManifest(
+    layout.rootFolderId,
+    sameAccount ? syncState.manifestFileId : undefined,
+  );
+
+  const remoteManifest: DriveSyncManifest = manifestRes?.manifest ?? {
+    schemaVersion: 1,
+    updatedAt: 0,
+    songsFolderId: layout.songsFolderId,
+    setlistsFolderId: layout.setlistsFolderId,
+    songs: {},
+    setlists: {},
+  };
+  let manifestFileId = manifestRes?.fileId;
+
+  const remoteHasActiveData =
+    Object.values(remoteManifest.songs).some((e) => !e.deletedAt) ||
+    Object.values(remoteManifest.setlists).some((e) => !e.deletedAt);
+
+  // First login on a brand-new device with untouched factory demos: adopt Drive library cleanly
+  const discardPristineDemo = Boolean(syncState.isPristineDemo && remoteHasActiveData);
+
+  const localSongsMap = new Map<string, SongDocument>();
+  if (!discardPristineDemo) {
+    for (const s of input.localSongs) {
+      localSongsMap.set(s.id, s);
+    }
+  }
+
+  const localSetlistsMap = new Map<string, Setlist>();
+  if (!discardPristineDemo) {
+    for (const sl of normalizeLibrarySetlists(input.localSetlists, input.localSongs)) {
+      localSetlistsMap.set(sl.id, sl);
+    }
+  }
+
+  const baseSongs: Record<string, SyncedEntityMeta> = sameAccount ? syncState.syncedSongs : {};
+  const baseSetlists: Record<string, SyncedEntityMeta> = sameAccount
+    ? syncState.syncedSetlists
+    : {};
+  const localTombstones: Record<string, SyncTombstone> = sameAccount ? syncState.tombstones : {};
+
+  const nextManifestSongs: Record<string, DriveManifestEntry> = { ...remoteManifest.songs };
+  const nextManifestSetlists: Record<string, DriveManifestEntry> = { ...remoteManifest.setlists };
+  const nextSyncedSongs: Record<string, SyncedEntityMeta> = {};
+  const nextSyncedSetlists: Record<string, SyncedEntityMeta> = {};
+
+  const finalSongsMap = new Map<string, SongDocument>(localSongsMap);
+  const finalSetlistsMap = new Map<string, Setlist>(localSetlistsMap);
+
+  const deletedSongIds = new Set<string>();
+  const deletedSetlistIds = new Set<string>();
+  const conflicts: SyncConflictInfo[] = [];
+
+  let uploadedCount = 0;
+  let downloadedCount = 0;
+  let deletedLocalCount = 0;
+  let trashedRemoteCount = 0;
+  let changedLocal = discardPristineDemo;
+  let changedRemote = !manifestRes;
+
+  if (discardPristineDemo) {
+    for (const s of input.localSongs) deletedSongIds.add(s.id);
+    for (const sl of input.localSetlists) deletedSetlistIds.add(sl.id);
+  }
+
+  // ---- 1. Plan Song Actions ----
+  type SongAction =
+    | { kind: 'noop'; id: string; remote: DriveManifestEntry }
+    | { kind: 'upload'; id: string; song: SongDocument; existingFileId?: string }
+    | { kind: 'download'; id: string; remote: DriveManifestEntry }
+    | { kind: 'conflict'; id: string; local: SongDocument; remote: DriveManifestEntry }
+    | { kind: 'trash-remote'; id: string; deletedAt: number; remote?: DriveManifestEntry }
+    | { kind: 'delete-local'; id: string; remote: DriveManifestEntry };
+
+  const allSongIds = new Set<string>([
+    ...localSongsMap.keys(),
+    ...Object.keys(remoteManifest.songs),
+    ...Object.keys(localTombstones).filter((id) => localTombstones[id].type === 'song'),
+  ]);
+
+  const songActions: SongAction[] = [];
+
+  for (const id of allSongIds) {
+    const local = localSongsMap.get(id);
+    const remote = remoteManifest.songs[id];
+    const base = baseSongs[id];
+    const localTomb = localTombstones[id]?.type === 'song' ? localTombstones[id] : undefined;
+
+    const localHash = local ? computeSongSyncHash(local) : null;
+    const remoteActive = Boolean(remote && !remote.deletedAt);
+    const remoteDeletedAt = remote?.deletedAt ?? null;
+
+    const localChanged = Boolean(local && (!base || base.contentHash !== localHash));
+    const remoteChanged = Boolean(
+      remoteActive && remote && (!base || base.contentHash !== remote.contentHash),
+    );
+
+    if (local && remoteActive && remote) {
+      if (localHash === remote.contentHash) {
+        songActions.push({ kind: 'noop', id, remote });
+      } else if (localChanged && !remoteChanged) {
+        songActions.push({ kind: 'upload', id, song: local, existingFileId: remote.driveFileId });
+      } else if (!localChanged && remoteChanged) {
+        songActions.push({ kind: 'download', id, remote });
+      } else {
+        // Both changed independently (or first merge with same ID & different content)
+        songActions.push({ kind: 'conflict', id, local, remote });
+      }
+      continue;
+    }
+
+    if (local && remoteDeletedAt) {
+      // Remote deleted this song. If local edited AFTER deletion, resurrect & upload; else delete local.
+      if (localChanged && (local.updatedAt ?? 0) > remoteDeletedAt) {
+        songActions.push({ kind: 'upload', id, song: local, existingFileId: remote?.driveFileId });
+      } else {
+        songActions.push({ kind: 'delete-local', id, remote: remote! });
+      }
+      continue;
+    }
+
+    if (local && !remote) {
+      songActions.push({ kind: 'upload', id, song: local });
+      continue;
+    }
+
+    if (!local && remoteActive && remote) {
+      // Missing locally: was it deleted locally (tombstone) or is it a new song from another device?
+      if (localTomb) {
+        if (remoteChanged && remote.updatedAt > localTomb.deletedAt) {
+          // Remote was updated AFTER our local deletion -> keep remote!
+          songActions.push({ kind: 'download', id, remote });
+        } else {
+          songActions.push({ kind: 'trash-remote', id, deletedAt: localTomb.deletedAt, remote });
+        }
+      } else {
+        songActions.push({ kind: 'download', id, remote });
+      }
+      continue;
+    }
+
+    if (!local && localTomb && !remote) {
+      songActions.push({ kind: 'trash-remote', id, deletedAt: localTomb.deletedAt });
+    }
+  }
+
+  // ---- 2. Plan Setlist Actions ----
+  type SetlistAction =
+    | { kind: 'noop'; id: string; remote: DriveManifestEntry }
+    | { kind: 'upload'; id: string; setlist: Setlist; existingFileId?: string }
+    | { kind: 'download'; id: string; remote: DriveManifestEntry }
+    | { kind: 'conflict'; id: string; local: Setlist; remote: DriveManifestEntry }
+    | { kind: 'trash-remote'; id: string; deletedAt: number; remote?: DriveManifestEntry }
+    | { kind: 'delete-local'; id: string; remote: DriveManifestEntry };
+
+  const allSetlistIds = new Set<string>([
+    ...localSetlistsMap.keys(),
+    ...Object.keys(remoteManifest.setlists),
+    ...Object.keys(localTombstones).filter((id) => localTombstones[id].type === 'setlist'),
+  ]);
+
+  const setlistActions: SetlistAction[] = [];
+
+  for (const id of allSetlistIds) {
+    const local = localSetlistsMap.get(id);
+    const remote = remoteManifest.setlists[id];
+    const base = baseSetlists[id];
+    const localTomb = localTombstones[id]?.type === 'setlist' ? localTombstones[id] : undefined;
+
+    const localHash = local ? computeSetlistSyncHash(local) : null;
+    const remoteActive = Boolean(remote && !remote.deletedAt);
+    const remoteDeletedAt = remote?.deletedAt ?? null;
+
+    const localChanged = Boolean(local && (!base || base.contentHash !== localHash));
+    const remoteChanged = Boolean(
+      remoteActive && remote && (!base || base.contentHash !== remote.contentHash),
+    );
+
+    if (local && remoteActive && remote) {
+      if (localHash === remote.contentHash) {
+        setlistActions.push({ kind: 'noop', id, remote });
+      } else if (localChanged && !remoteChanged) {
+        setlistActions.push({
+          kind: 'upload',
+          id,
+          setlist: local,
+          existingFileId: remote.driveFileId,
+        });
+      } else if (!localChanged && remoteChanged) {
+        setlistActions.push({ kind: 'download', id, remote });
+      } else {
+        setlistActions.push({ kind: 'conflict', id, local, remote });
+      }
+      continue;
+    }
+
+    if (local && remoteDeletedAt) {
+      setlistActions.push({ kind: 'delete-local', id, remote: remote! });
+      continue;
+    }
+
+    if (local && !remote) {
+      setlistActions.push({ kind: 'upload', id, setlist: local });
+      continue;
+    }
+
+    if (!local && remoteActive && remote) {
+      if (localTomb) {
+        if (remoteChanged && remote.updatedAt > localTomb.deletedAt) {
+          setlistActions.push({ kind: 'download', id, remote });
+        } else {
+          setlistActions.push({ kind: 'trash-remote', id, deletedAt: localTomb.deletedAt, remote });
+        }
+      } else {
+        setlistActions.push({ kind: 'download', id, remote });
+      }
+      continue;
+    }
+
+    if (!local && localTomb && !remote) {
+      setlistActions.push({ kind: 'trash-remote', id, deletedAt: localTomb.deletedAt });
+    }
+  }
+
+  const totalOps =
+    songActions.filter((a) => a.kind !== 'noop').length +
+    setlistActions.filter((a) => a.kind !== 'noop').length;
+  let completedOps = 0;
+  const tickProgress = () => {
+    completedOps += 1;
+    onProgress?.({ phase: 'syncing', done: completedOps, total: Math.max(1, totalOps) });
+  };
+
+  if (totalOps > 0) {
+    onProgress?.({ phase: 'syncing', done: 0, total: totalOps });
+  }
+
+  // ---- 3. Execute Song Actions (max 5 parallel requests) ----
+  const uploadSong = async (
+    song: SongDocument,
+    existingFileId?: string,
+  ): Promise<DriveManifestEntry> => {
+    const fileName = buildSongDriveFileName(song.meta.title, song.id);
+    const json = serializeSongForDrive(song);
+    const up = await storage.upsertJsonFile(layout.songsFolderId, existingFileId, fileName, json);
+    const entry: DriveManifestEntry = {
+      driveFileId: up.fileId,
+      fileName: up.fileName,
+      updatedAt: song.updatedAt || now,
+      contentHash: computeSongSyncHash(song),
+      deletedAt: null,
+    };
+    nextManifestSongs[song.id] = entry;
+    nextSyncedSongs[song.id] = {
+      contentHash: entry.contentHash,
+      updatedAt: entry.updatedAt,
+      driveFileId: entry.driveFileId,
+      fileName: entry.fileName,
+    };
+    uploadedCount += 1;
+    changedRemote = true;
+    return entry;
+  };
+
+  await runWithConcurrency(songActions, 5, async (action) => {
+    if (action.kind === 'noop') {
+      nextSyncedSongs[action.id] = {
+        contentHash: action.remote.contentHash,
+        updatedAt: action.remote.updatedAt,
+        driveFileId: action.remote.driveFileId,
+        fileName: action.remote.fileName,
+      };
+      return;
+    }
+
+    if (action.kind === 'upload') {
+      await uploadSong(action.song, action.existingFileId);
+      tickProgress();
+      return;
+    }
+
+    if (action.kind === 'download') {
+      const raw = await storage.downloadJsonFile(action.remote.driveFileId);
+      const remoteSong = parseSongFromDrive(raw);
+      const merged = preserveLocalAudioOnMerge(remoteSong, localSongsMap.get(action.id));
+      finalSongsMap.set(merged.id, merged);
+      deletedSongIds.delete(merged.id);
+      nextSyncedSongs[merged.id] = {
+        contentHash: computeSongSyncHash(merged),
+        updatedAt: merged.updatedAt || action.remote.updatedAt,
+        driveFileId: action.remote.driveFileId,
+        fileName: action.remote.fileName,
+      };
+      downloadedCount += 1;
+      changedLocal = true;
+      tickProgress();
+      return;
+    }
+
+    if (action.kind === 'conflict') {
+      const raw = await storage.downloadJsonFile(action.remote.driveFileId);
+      const remoteSong = parseSongFromDrive(raw);
+      const localWins = (action.local.updatedAt ?? 0) > (remoteSong.updatedAt ?? 0);
+
+      const primary = localWins
+        ? action.local
+        : preserveLocalAudioOnMerge(remoteSong, action.local);
+      const loserBase = localWins ? remoteSong : action.local;
+      const conflictVersionLabel = formatConflictVersionLabel(
+        loserBase.meta.version,
+        loserBase.updatedAt || now,
+      );
+      const conflictCopy: SongDocument = {
+        ...JSON.parse(JSON.stringify(stripLocalOnlyAudio(loserBase))),
+        id: genId('song'),
+        meta: {
+          ...loserBase.meta,
+          version: conflictVersionLabel,
+        },
+        updatedAt: now,
+      };
+
+      finalSongsMap.set(primary.id, primary);
+      finalSongsMap.set(conflictCopy.id, conflictCopy);
+      deletedSongIds.delete(primary.id);
+      changedLocal = true;
+
+      if (localWins) {
+        await uploadSong(primary, action.remote.driveFileId);
+      } else {
+        nextSyncedSongs[primary.id] = {
+          contentHash: computeSongSyncHash(primary),
+          updatedAt: primary.updatedAt || action.remote.updatedAt,
+          driveFileId: action.remote.driveFileId,
+          fileName: action.remote.fileName,
+        };
+        downloadedCount += 1;
+      }
+
+      // Upload the conflict copy too so both devices see both versions safely
+      await uploadSong(conflictCopy);
+      conflicts.push({
+        originalSongId: primary.id,
+        title: primary.meta.title || 'Sem Título',
+        conflictSongId: conflictCopy.id,
+        conflictVersionLabel,
+      });
+      tickProgress();
+      return;
+    }
+
+    if (action.kind === 'delete-local') {
+      finalSongsMap.delete(action.id);
+      deletedSongIds.add(action.id);
+      deletedLocalCount += 1;
+      changedLocal = true;
+      tickProgress();
+      return;
+    }
+
+    if (action.kind === 'trash-remote') {
+      if (action.remote?.driveFileId) {
+        await storage.trashFile(action.remote.driveFileId);
+        trashedRemoteCount += 1;
+      }
+      nextManifestSongs[action.id] = {
+        driveFileId: action.remote?.driveFileId ?? '',
+        fileName: action.remote?.fileName ?? '',
+        updatedAt: action.deletedAt,
+        contentHash: '',
+        deletedAt: action.deletedAt,
+      };
+      changedRemote = true;
+      tickProgress();
+    }
+  });
+
+  // ---- 4. Execute Setlist Actions (max 5 parallel requests) ----
+  const uploadSetlist = async (
+    setlist: Setlist,
+    existingFileId?: string,
+  ): Promise<DriveManifestEntry> => {
+    const fileName = buildSetlistDriveFileName(setlist.name, setlist.id);
+    const json = serializeSetlistForDrive(setlist);
+    const up = await storage.upsertJsonFile(
+      layout.setlistsFolderId,
+      existingFileId,
+      fileName,
+      json,
+    );
+    const entry: DriveManifestEntry = {
+      driveFileId: up.fileId,
+      fileName: up.fileName,
+      updatedAt: now,
+      contentHash: computeSetlistSyncHash(setlist),
+      deletedAt: null,
+    };
+    nextManifestSetlists[setlist.id] = entry;
+    nextSyncedSetlists[setlist.id] = {
+      contentHash: entry.contentHash,
+      updatedAt: entry.updatedAt,
+      driveFileId: entry.driveFileId,
+      fileName: entry.fileName,
+    };
+    uploadedCount += 1;
+    changedRemote = true;
+    return entry;
+  };
+
+  await runWithConcurrency(setlistActions, 5, async (action) => {
+    if (action.kind === 'noop') {
+      nextSyncedSetlists[action.id] = {
+        contentHash: action.remote.contentHash,
+        updatedAt: action.remote.updatedAt,
+        driveFileId: action.remote.driveFileId,
+        fileName: action.remote.fileName,
+      };
+      return;
+    }
+
+    if (action.kind === 'upload') {
+      await uploadSetlist(action.setlist, action.existingFileId);
+      tickProgress();
+      return;
+    }
+
+    if (action.kind === 'download') {
+      const raw = await storage.downloadJsonFile(action.remote.driveFileId);
+      const remoteSetlist = parseSetlistFromDrive(raw);
+      finalSetlistsMap.set(remoteSetlist.id, remoteSetlist);
+      deletedSetlistIds.delete(remoteSetlist.id);
+      nextSyncedSetlists[remoteSetlist.id] = {
+        contentHash: computeSetlistSyncHash(remoteSetlist),
+        updatedAt: action.remote.updatedAt,
+        driveFileId: action.remote.driveFileId,
+        fileName: action.remote.fileName,
+      };
+      downloadedCount += 1;
+      changedLocal = true;
+      tickProgress();
+      return;
+    }
+
+    if (action.kind === 'conflict') {
+      const raw = await storage.downloadJsonFile(action.remote.driveFileId);
+      const remoteSetlist = parseSetlistFromDrive(raw);
+      const localUpdated = baseSetlists[action.id]?.updatedAt ?? now;
+      const merged = mergeConcurrentSetlists(
+        action.local,
+        remoteSetlist,
+        Math.max(localUpdated, now),
+        action.remote.updatedAt,
+        deletedSongIds,
+      );
+      finalSetlistsMap.set(merged.id, merged);
+      deletedSetlistIds.delete(merged.id);
+      changedLocal = true;
+      await uploadSetlist(merged, action.remote.driveFileId);
+      tickProgress();
+      return;
+    }
+
+    if (action.kind === 'delete-local') {
+      finalSetlistsMap.delete(action.id);
+      deletedSetlistIds.add(action.id);
+      deletedLocalCount += 1;
+      changedLocal = true;
+      tickProgress();
+      return;
+    }
+
+    if (action.kind === 'trash-remote') {
+      if (action.remote?.driveFileId) {
+        await storage.trashFile(action.remote.driveFileId);
+        trashedRemoteCount += 1;
+      }
+      nextManifestSetlists[action.id] = {
+        driveFileId: action.remote?.driveFileId ?? '',
+        fileName: action.remote?.fileName ?? '',
+        updatedAt: action.deletedAt,
+        contentHash: '',
+        deletedAt: action.deletedAt,
+      };
+      changedRemote = true;
+      tickProgress();
+    }
+  });
+
+  // ---- 5. Write Manifest Only When Remote Changed ----
+  if (changedRemote) {
+    onProgress?.({ phase: 'finalizing', done: 1, total: 1 });
+    const nextManifest: DriveSyncManifest = {
+      schemaVersion: 1,
+      updatedAt: now,
+      songsFolderId: layout.songsFolderId,
+      setlistsFolderId: layout.setlistsFolderId,
+      songs: nextManifestSongs,
+      setlists: nextManifestSetlists,
+    };
+    manifestFileId = await storage.writeManifest(
+      layout.rootFolderId,
+      manifestFileId,
+      nextManifest,
+    );
+  }
+
+  const finalSongs = Array.from(finalSongsMap.values()).sort(
+    (a, b) => (a.order ?? 0) - (b.order ?? 0),
+  );
+  const finalSetlists = normalizeLibrarySetlists(
+    Array.from(finalSetlistsMap.values()).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)),
+    finalSongs,
+  );
+
+  // Prune processed tombstones so syncState stays compact
+  const nextSyncState: PersistedSyncState = {
+    key: 'google_drive_sync',
+    accountEmail,
+    rootFolderId: layout.rootFolderId,
+    songsFolderId: layout.songsFolderId,
+    setlistsFolderId: layout.setlistsFolderId,
+    manifestFileId,
+    lastSyncedAt: now,
+    syncedSongs: nextSyncedSongs,
+    syncedSetlists: nextSyncedSetlists,
+    tombstones: {},
+    isPristineDemo: false,
+  };
+
+  return {
+    songs: finalSongs,
+    setlists: finalSetlists,
+    deletedSongIds: Array.from(deletedSongIds),
+    deletedSetlistIds: Array.from(deletedSetlistIds),
+    nextSyncState,
+    uploadedCount,
+    downloadedCount,
+    deletedLocalCount,
+    trashedRemoteCount,
+    conflicts,
+    changedLocal,
+    changedRemote,
+  };
+}

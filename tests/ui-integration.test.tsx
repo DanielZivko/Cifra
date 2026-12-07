@@ -3,6 +3,7 @@ import { describe, expect, it, beforeEach } from 'vitest';
 import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import { App } from '../src/App';
 import { useCifraStore } from '../src/store/useCifraStore';
+import { useGoogleSyncStore } from '../src/sync/useGoogleSyncStore';
 import { createDemoLibrary } from '../src/core/model/defaults';
 import { layoutSongScene } from '../src/core/render/layoutEngine';
 import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
@@ -1382,5 +1383,63 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(useCifraStore.getState().songs.find((s) => s.id === marVersions[0].id)?.meta.composer).toBe(
       'Substituído',
     );
+  });
+
+  it('opens Google OAuth setup modal when unconfigured, shows connected sync status menu, and keeps local songs on logout', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('{}', { status: 200 }));
+    localStorage.clear();
+    useGoogleSyncStore.setState({
+      session: null,
+      status: 'disconnected',
+      lastSyncedAt: null,
+      rootFolderId: null,
+      pendingChanges: 0,
+      error: null,
+      progress: null,
+      lastConflicts: [],
+      setupModalOpen: false,
+    });
+
+    render(<App />);
+
+    // Clicking "Google Drive" without credentials opens the OAuth setup modal
+    fireEvent.click(screen.getByTestId('google-sync-login-btn'));
+    const setupDialog = screen.getByRole('dialog', { name: 'Configurar Google OAuth' });
+    expect(setupDialog).toBeTruthy();
+    fireEvent.click(within(setupDialog).getByLabelText('Fechar configuração Google OAuth'));
+
+    // Simulate connected Google session -> status pill & popover show account info and Meu Drive/Cifra link
+    const songCountBefore = useCifraStore.getState().songs.length;
+    act(() => {
+      useGoogleSyncStore.setState({
+        session: {
+          accessToken: 'tok_demo',
+          refreshToken: 'ref_demo',
+          expiresAt: Date.now() + 3_600_000,
+          scope: 'openid email profile https://www.googleapis.com/auth/drive.file',
+          platform: 'macos',
+          clientId: 'client_demo',
+          user: { email: 'daniel@gmail.com', name: 'Daniel Zivko' },
+        },
+        status: 'idle',
+        lastSyncedAt: Date.now(),
+        rootFolderId: 'folder_cifra_123',
+      });
+    });
+
+    fireEvent.click(screen.getByTestId('google-sync-status-btn'));
+    const menu = screen.getByRole('dialog', { name: 'Menu da conta Google Drive' });
+    expect(menu.textContent).toContain('daniel@gmail.com');
+    expect(menu.textContent).toContain('Abrir Meu Drive/Cifra');
+
+    // Disconnecting keeps every single local song untouched!
+    await act(async () => {
+      fireEvent.click(within(menu).getByRole('button', { name: /Desconectar conta/i }));
+    });
+    expect(useGoogleSyncStore.getState().session).toBeNull();
+    expect(useCifraStore.getState().songs.length).toBe(songCountBefore);
+    fetchSpy.mockRestore();
   });
 });

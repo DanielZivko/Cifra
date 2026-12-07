@@ -1,0 +1,487 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createDemoLibrary, createNewSong } from '../src/core/model/defaults';
+import type { Setlist, SongDocument } from '../src/core/model/types';
+import { createEmptySyncState, type PersistedSyncState } from '../src/store/db';
+import {
+  DRIVE_MANIFEST_FILENAME,
+  GoogleDriveClient,
+  type DriveFolderLayout,
+  type DriveSyncManifest,
+  type DriveSyncStorage,
+} from '../src/sync/googleDriveClient';
+import {
+  computeSongSyncHash,
+  parseSongFromDrive,
+  preserveLocalAudioOnMerge,
+  runDriveSyncCycle,
+  stripLocalOnlyAudio,
+} from '../src/sync/syncEngine';
+import { getValidGoogleAccessToken, type GoogleAuthSession } from '../src/sync/googleAuth';
+
+/**
+ * Complete in-memory simulation of Google Drive (`Meu Drive/Cifra`) for deterministic multi-device tests.
+ */
+class MockGoogleDriveStorage implements DriveSyncStorage {
+  private seq = 1;
+  files = new Map<
+    string,
+    { id: string; parentId: string; name: string; content: string; trashed: boolean }
+  >();
+  layout: DriveFolderLayout | null = null;
+  manifestFileId: string | undefined;
+
+  writeManifestCalls = 0;
+  upsertCalls = 0;
+  downloadCalls = 0;
+  trashCalls = 0;
+
+  async ensureFolderLayout(): Promise<DriveFolderLayout> {
+    if (!this.layout) {
+      this.layout = {
+        rootFolderId: 'folder_root_cifra',
+        songsFolderId: 'folder_songs',
+        setlistsFolderId: 'folder_setlists',
+      };
+    }
+    return this.layout;
+  }
+
+  async readManifest(): Promise<{ fileId: string; manifest: DriveSyncManifest } | null> {
+    if (!this.manifestFileId) return null;
+    const f = this.files.get(this.manifestFileId);
+    if (!f || f.trashed) return null;
+    return {
+      fileId: f.id,
+      manifest: JSON.parse(f.content) as DriveSyncManifest,
+    };
+  }
+
+  async writeManifest(
+    rootFolderId: string,
+    existingFileId: string | undefined,
+    manifest: DriveSyncManifest,
+  ): Promise<string> {
+    this.writeManifestCalls += 1;
+    const id = existingFileId || `file_manifest_${this.seq++}`;
+    this.files.set(id, {
+      id,
+      parentId: rootFolderId,
+      name: DRIVE_MANIFEST_FILENAME,
+      content: JSON.stringify(manifest),
+      trashed: false,
+    });
+    this.manifestFileId = id;
+    return id;
+  }
+
+  async upsertJsonFile(
+    parentFolderId: string,
+    existingFileId: string | undefined,
+    fileName: string,
+    jsonContent: string,
+  ): Promise<{ fileId: string; fileName: string }> {
+    this.upsertCalls += 1;
+    const id = existingFileId && this.files.has(existingFileId)
+      ? existingFileId
+      : `drive_file_${this.seq++}`;
+    this.files.set(id, {
+      id,
+      parentId: parentFolderId,
+      name: fileName,
+      content: jsonContent,
+      trashed: false,
+    });
+    return { fileId: id, fileName };
+  }
+
+  async downloadJsonFile(fileId: string): Promise<string> {
+    this.downloadCalls += 1;
+    const f = this.files.get(fileId);
+    if (!f || f.trashed) {
+      throw new Error(`Mock Drive 404: ${fileId}`);
+    }
+    return f.content;
+  }
+
+  async trashFile(fileId: string): Promise<void> {
+    this.trashCalls += 1;
+    const f = this.files.get(fileId);
+    if (f) {
+      f.trashed = true;
+    }
+  }
+}
+
+function makeSong(id: string, title: string, chord: string, updatedAt: number): SongDocument {
+  const s = createNewSong('sl_1', 0, title, 'Samba');
+  s.id = id;
+  s.updatedAt = updatedAt;
+  s.createdAt = updatedAt - 1000;
+  s.measures[0].slots[0].rawText = chord;
+  return s;
+}
+
+function makeSetlist(id: string, name: string, songIds: string[]): Setlist {
+  return {
+    id,
+    name,
+    order: 0,
+    collapsed: false,
+    entries: songIds.map((songId) => ({ songId })),
+  };
+}
+
+describe('Google Drive Sync Engine (Meu Drive/Cifra)', () => {
+  it('uploads initial library to empty Drive and performs zero writes on subsequent idle sync', async () => {
+    const drive = new MockGoogleDriveStorage();
+    const songA = makeSong('song_a', 'O Amanhã', 'A7M', 1_000);
+    songA.audio = {
+      sourceType: 'youtube',
+      url: 'https://youtu.be/dQw4w9WgXcQ',
+      videoId: 'dQw4w9WgXcQ',
+    };
+    const sl1 = makeSetlist('sl_1', 'Samba Silvanei', ['song_a']);
+
+    const first = await runDriveSyncCycle({
+      localSongs: [songA],
+      localSetlists: [sl1],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 2_000,
+    });
+
+    expect(first.uploadedCount).toBe(2); // 1 song + 1 setlist
+    expect(first.downloadedCount).toBe(0);
+    expect(first.conflicts).toHaveLength(0);
+    expect(drive.writeManifestCalls).toBe(1);
+
+    // Verify uploaded .cifra keeps YouTube URL cleanly
+    const uploadedEntry = Object.values(first.nextSyncState.syncedSongs)[0];
+    expect(uploadedEntry.fileName).toBe('O_Amanha__song_a.cifra');
+    const rawOnDrive = await drive.downloadJsonFile(uploadedEntry.driveFileId);
+    const parsedFromDrive = parseSongFromDrive(rawOnDrive);
+    expect(parsedFromDrive.audio?.sourceType).toBe('youtube');
+    expect(parsedFromDrive.audio?.videoId).toBe('dQw4w9WgXcQ');
+
+    // Second idle sync -> literally 0 uploads, 0 downloads, 0 manifest writes!
+    const prevUpserts = drive.upsertCalls;
+    const prevManifestWrites = drive.writeManifestCalls;
+    const second = await runDriveSyncCycle({
+      localSongs: first.songs,
+      localSetlists: first.setlists,
+      syncState: first.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 3_000,
+    });
+
+    expect(second.uploadedCount).toBe(0);
+    expect(second.downloadedCount).toBe(0);
+    expect(second.changedLocal).toBe(false);
+    expect(second.changedRemote).toBe(false);
+    expect(drive.upsertCalls).toBe(prevUpserts);
+    expect(drive.writeManifestCalls).toBe(prevManifestWrites);
+  });
+
+  it('replaces untouched factory demo library on a brand-new device with Drive library on first login', async () => {
+    const drive = new MockGoogleDriveStorage();
+    const realSong = makeSong('song_real', 'Trem das Onze', 'Am7', 5_000);
+    const realSetlist = makeSetlist('sl_real', 'Show Sábado', ['song_real']);
+
+    // Device 1 uploads real library
+    await runDriveSyncCycle({
+      localSongs: [realSong],
+      localSetlists: [realSetlist],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 5_000,
+    });
+
+    // Device 2 starts pristine with factory demo library
+    const demo = createDemoLibrary();
+    const pristineSyncState: PersistedSyncState = {
+      ...createEmptySyncState(),
+      isPristineDemo: true,
+    };
+
+    const dev2 = await runDriveSyncCycle({
+      localSongs: demo.songs,
+      localSetlists: demo.setlists,
+      syncState: pristineSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 6_000,
+    });
+
+    expect(dev2.songs.map((s) => s.id)).toEqual(['song_real']);
+    expect(dev2.setlists.map((sl) => sl.id)).toEqual(['sl_real']);
+    expect(dev2.deletedSongIds).toContain(demo.songs[0].id);
+    expect(dev2.nextSyncState.isPristineDemo).toBe(false);
+  });
+
+  it('cleanly merges offline edits to DIFFERENT songs across two devices without conflicts', async () => {
+    const drive = new MockGoogleDriveStorage();
+    const s1 = makeSong('song_1', 'Música 1', 'C7M', 1_000);
+    const s2 = makeSong('song_2', 'Música 2', 'G7M', 1_000);
+    const sl = makeSetlist('sl_1', 'Repertório', ['song_1', 'song_2']);
+
+    // Initial sync on Mac
+    const mac1 = await runDriveSyncCycle({
+      localSongs: [s1, s2],
+      localSetlists: [sl],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 1_000,
+    });
+
+    // Initial sync on iPad
+    const ipad1 = await runDriveSyncCycle({
+      localSongs: [],
+      localSetlists: [],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 1_100,
+    });
+
+    // Offline: Mac edits song_1, iPad edits song_2
+    const macSongs = mac1.songs.map((s) =>
+      s.id === 'song_1'
+        ? { ...JSON.parse(JSON.stringify(s)), updatedAt: 2_000 }
+        : s,
+    );
+    macSongs.find((s) => s.id === 'song_1')!.measures[0].slots[0].rawText = 'Dm7';
+
+    const ipadSongs = ipad1.songs.map((s) =>
+      s.id === 'song_2'
+        ? { ...JSON.parse(JSON.stringify(s)), updatedAt: 2_500 }
+        : s,
+    );
+    ipadSongs.find((s) => s.id === 'song_2')!.measures[0].slots[0].rawText = 'Em7';
+
+    // Mac syncs first, then iPad syncs, then Mac pulls
+    const mac2 = await runDriveSyncCycle({
+      localSongs: macSongs,
+      localSetlists: mac1.setlists,
+      syncState: mac1.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 3_000,
+    });
+    expect(mac2.conflicts).toHaveLength(0);
+
+    const ipad2 = await runDriveSyncCycle({
+      localSongs: ipadSongs,
+      localSetlists: ipad1.setlists,
+      syncState: ipad1.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 3_500,
+    });
+    expect(ipad2.conflicts).toHaveLength(0);
+    expect(ipad2.songs.find((s) => s.id === 'song_1')?.measures[0].slots[0].rawText).toBe('Dm7');
+    expect(ipad2.songs.find((s) => s.id === 'song_2')?.measures[0].slots[0].rawText).toBe('Em7');
+  });
+
+  it('preserves BOTH offline edits to the SAME song by keeping newer as primary and creating a Conflito DD/MM version', async () => {
+    const drive = new MockGoogleDriveStorage();
+    const s1 = makeSong('song_1', 'Samba pras Moças', 'D7M', 1_000);
+    const sl = makeSetlist('sl_1', 'Samba', ['song_1']);
+
+    const mac1 = await runDriveSyncCycle({
+      localSongs: [s1],
+      localSetlists: [sl],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 1_000,
+    });
+    const ipad1 = await runDriveSyncCycle({
+      localSongs: [],
+      localSetlists: [],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 1_100,
+    });
+
+    // Mac edits offline at t=10_000 (older)
+    const macEdited: SongDocument = JSON.parse(JSON.stringify(mac1.songs[0]));
+    macEdited.measures[0].slots[0].rawText = 'F7M';
+    macEdited.updatedAt = Date.UTC(2026, 11, 7, 10, 0, 0);
+
+    await runDriveSyncCycle({
+      localSongs: [macEdited],
+      localSetlists: mac1.setlists,
+      syncState: mac1.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: Date.UTC(2026, 11, 7, 10, 1, 0),
+    });
+
+    // iPad ALSO edited offline at t=12_000 (newer!)
+    const ipadEdited: SongDocument = JSON.parse(JSON.stringify(ipad1.songs[0]));
+    ipadEdited.measures[0].slots[0].rawText = 'Bb7M';
+    ipadEdited.updatedAt = Date.UTC(2026, 11, 7, 12, 0, 0);
+
+    const ipadSync = await runDriveSyncCycle({
+      localSongs: [ipadEdited],
+      localSetlists: ipad1.setlists,
+      syncState: ipad1.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: Date.UTC(2026, 11, 7, 12, 5, 0),
+    });
+
+    // Zero data loss: newer iPad edit stays primary, Mac edit becomes independent conflict version!
+    expect(ipadSync.conflicts).toHaveLength(1);
+    expect(ipadSync.conflicts[0].conflictVersionLabel).toMatch(/^Conflito \d{2}\/\d{2}$/);
+    expect(ipadSync.songs).toHaveLength(2);
+
+    const primary = ipadSync.songs.find((s) => s.id === 'song_1')!;
+    const conflictCopy = ipadSync.songs.find((s) => s.id !== 'song_1')!;
+    expect(primary.measures[0].slots[0].rawText).toBe('Bb7M');
+    expect(conflictCopy.measures[0].slots[0].rawText).toBe('F7M');
+    expect(conflictCopy.meta.version).toBe(ipadSync.conflicts[0].conflictVersionLabel);
+  });
+
+  it('propagates deletions via tombstones and moves remote file to Google Drive Trash', async () => {
+    const drive = new MockGoogleDriveStorage();
+    const s1 = makeSong('song_del', 'Para Excluir', 'C7', 1_000);
+    const s2 = makeSong('song_keep', 'Para Manter', 'G7', 1_000);
+    const sl = makeSetlist('sl_1', 'Set', ['song_del', 'song_keep']);
+
+    const mac1 = await runDriveSyncCycle({
+      localSongs: [s1, s2],
+      localSetlists: [sl],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 1_000,
+    });
+    const phone1 = await runDriveSyncCycle({
+      localSongs: [],
+      localSetlists: [],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 1_100,
+    });
+
+    // Mac deletes song_del -> records tombstone
+    const delFileId = mac1.nextSyncState.syncedSongs['song_del'].driveFileId;
+    const macStateWithTombstone: PersistedSyncState = {
+      ...mac1.nextSyncState,
+      tombstones: {
+        song_del: {
+          id: 'song_del',
+          type: 'song',
+          deletedAt: 5_000,
+          driveFileId: delFileId,
+        },
+      },
+    };
+
+    const mac2 = await runDriveSyncCycle({
+      localSongs: [s2],
+      localSetlists: [makeSetlist('sl_1', 'Set', ['song_keep'])],
+      syncState: macStateWithTombstone,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 5_100,
+    });
+
+    expect(mac2.trashedRemoteCount).toBe(1);
+    expect(drive.files.get(delFileId)?.trashed).toBe(true);
+
+    // Phone syncs -> automatically deletes song_del locally
+    const phone2 = await runDriveSyncCycle({
+      localSongs: phone1.songs,
+      localSetlists: phone1.setlists,
+      syncState: phone1.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 5_500,
+    });
+
+    expect(phone2.deletedLocalCount).toBe(1);
+    expect(phone2.songs.map((s) => s.id)).toEqual(['song_keep']);
+    expect(phone2.deletedSongIds).toContain('song_del');
+  });
+
+  it('strips local MP3 blob metadata when uploading and preserves device-local audio on incoming updates', () => {
+    const local = makeSong('song_audio', 'Com Áudio Local', 'Am7', 1_000);
+    local.audio = {
+      sourceType: 'local',
+      url: '',
+      localAudioId: 'blob_123',
+      localFileName: 'ensaio.mp3',
+    };
+
+    const stripped = stripLocalOnlyAudio(local);
+    expect(stripped.audio).toBeUndefined();
+
+    // Hashing ignores localAudioId so local audio attachments don't trigger unnecessary cloud uploads
+    const cleanCopy: SongDocument = JSON.parse(JSON.stringify(local));
+    delete cleanCopy.audio;
+    expect(computeSongSyncHash(local)).toBe(computeSongSyncHash(cleanCopy));
+
+    // Remote chord update preserves the local MP3 attachment on this device
+    const remote = makeSong('song_audio', 'Com Áudio Local', 'Dm7', 2_000);
+    const merged = preserveLocalAudioOnMerge(remote, local);
+    expect(merged.measures[0].slots[0].rawText).toBe('Dm7');
+    expect(merged.audio?.sourceType).toBe('local');
+    expect(merged.audio?.localAudioId).toBe('blob_123');
+    expect(merged.audio?.localFileName).toBe('ensaio.mp3');
+  });
+
+  it('refreshes expiring OAuth tokens automatically and retries Drive API once on HTTP 401', async () => {
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          access_token: 'fresh_token_abc',
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const expiredSession: GoogleAuthSession = {
+      accessToken: 'stale_token',
+      refreshToken: 'refresh_xyz',
+      expiresAt: Date.now() - 10_000,
+      scope: 'openid email profile https://www.googleapis.com/auth/drive.file',
+      platform: 'macos',
+      clientId: 'test-client-id',
+      user: { email: 'musico@gmail.com', name: 'Músico' },
+    };
+
+    const res = await getValidGoogleAccessToken(expiredSession, mockFetch);
+    expect(res.accessToken).toBe('fresh_token_abc');
+    expect(res.session.refreshToken).toBe('refresh_xyz');
+
+    // Verify GoogleDriveClient retries once with forceRefresh=true on 401
+    let forceRefreshCalled = false;
+    const driveFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('Unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{"files":[]}', { status: 200 }));
+
+    const client = new GoogleDriveClient(async (force) => {
+      if (force) {
+        forceRefreshCalled = true;
+        return 'refreshed_tok';
+      }
+      return 'expired_tok';
+    }, driveFetch);
+
+    // Trigger a Drive query via readManifest -> expects 1 retry & clean null result
+    const manifest = await client.readManifest('root_id');
+    expect(forceRefreshCalled).toBe(true);
+    expect(manifest).toBeNull();
+    expect(driveFetch).toHaveBeenCalledTimes(2);
+  });
+});

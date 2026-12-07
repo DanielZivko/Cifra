@@ -48,3 +48,20 @@ export async function invokeInstallAppUpdate(
 ): Promise<string> {
   return invoke<string>('install_app_update', { downloadUrl, filename });
 }
+
+export interface NativeOAuthLoopbackResult {
+  code?: string;
+  state?: string;
+  redirectUri?: string;
+  error?: string;
+}
+
+export async function invokeStartGoogleOAuthLoopback(
+  authUrlTemplate: string,
+  state: string,
+): Promise<NativeOAuthLoopbackResult> {
+  return invoke<NativeOAuthLoopbackResult>('start_google_oauth_loopback', {
+    authUrlTemplate,
+    state,
+  });
+}

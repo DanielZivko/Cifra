@@ -28,6 +28,15 @@ struct SaveExportResult {
     filename: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OAuthLoopbackResult {
+    code: Option<String>,
+    state: Option<String>,
+    redirect_uri: Option<String>,
+    error: Option<String>,
+}
+
 fn cache_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("cifra-audio-cache");
     let _ = fs::create_dir_all(&dir);
@@ -513,6 +522,155 @@ async fn install_app_update(download_url: String, filename: String) -> Result<St
     .map_err(|e| e.to_string())?
 }
 
+fn url_decode_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Ok(hi), Ok(lo)) = (
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 2]).unwrap_or(""), 16),
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i + 2..i + 3]).unwrap_or(""), 16),
+                ) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[tauri::command]
+async fn start_google_oauth_loopback(
+    auth_url_template: String,
+    state: String,
+) -> Result<OAuthLoopbackResult, String> {
+    if !auth_url_template.starts_with("https://accounts.google.com/") {
+        return Err("URL Google OAuth não permitida.".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<OAuthLoopbackResult, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Falha ao abrir porta local para OAuth: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/oauth/google/callback");
+        let encoded_placeholder = "http%3A%2F%2F127.0.0.1%2F__PORT__%2Foauth%2Fgoogle%2Fcallback";
+        let encoded_redirect = format!("http%3A%2F%2F127.0.0.1%3A{port}%2Foauth%2Fgoogle%2Fcallback");
+        let auth_url = auth_url_template
+            .replace(encoded_placeholder, &encoded_redirect)
+            .replace("http://127.0.0.1/__PORT__/oauth/google/callback", &redirect_uri);
+
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("cmd")
+                .args(["/C", "start", "", &auth_url])
+                .spawn()
+                .map_err(|e| format!("Falha ao abrir navegador padrão: {e}"))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg(&auth_url)
+                .spawn()
+                .map_err(|e| format!("Falha ao abrir navegador padrão: {e}"))?;
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            Command::new("xdg-open")
+                .arg(&auth_url)
+                .spawn()
+                .map_err(|e| format!("Falha ao abrir navegador padrão: {e}"))?;
+        }
+
+        let _ = listener.set_nonblocking(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Ok(cloned) = stream.try_clone() else {
+                        continue;
+                    };
+                    let mut reader = BufReader::new(cloned);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let raw_target = req_line.split_whitespace().nth(1).unwrap_or("");
+                    if !raw_target.starts_with("/oauth/google/callback") {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        continue;
+                    }
+
+                    let query = raw_target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                    let mut code: Option<String> = None;
+                    let mut ret_state: Option<String> = None;
+                    let mut error: Option<String> = None;
+
+                    for pair in query.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            let val = url_decode_component(v);
+                            match k {
+                                "code" => code = Some(val),
+                                "state" => ret_state = Some(val),
+                                "error" => error = Some(val),
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let html = if error.is_none() {
+                        "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Cifra</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#242424;color:#f5f5f5;font-family:sans-serif;text-align:center}.card{background:#2f2f2f;border-radius:16px;padding:28px 32px}h1{color:#fbbf24;margin:0 0 8px;font-size:18px}p{margin:0;color:#d4d4d4;font-size:13px}</style></head><body><div class=\"card\"><h1>Login Google concluído!</h1><p>Você já pode fechar esta aba e voltar para o Cifra.</p></div></body></html>"
+                    } else {
+                        "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Cifra</title></head><body><h1>Login cancelado</h1><p>Você pode fechar esta aba.</p></body></html>"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+
+                    return Ok(OAuthLoopbackResult {
+                        code,
+                        state: ret_state.or(Some(state)),
+                        redirect_uri: Some(redirect_uri),
+                        error,
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("Tempo esgotado aguardando o login Google no navegador.".to_string());
+                    }
+                    thread::sleep(Duration::from_millis(120));
+                }
+                Err(e) => {
+                    return Err(format!("Erro no servidor local de OAuth: {e}"));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 pub fn run() {
     start_audio_http_server();
 
@@ -522,6 +680,7 @@ pub fn run() {
             fetch_oembed_json,
             save_export_file,
             install_app_update,
+            start_google_oauth_loopback,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Cifra");

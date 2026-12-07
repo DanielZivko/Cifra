@@ -23,6 +23,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { UpdateCheckButton } from './UpdateCheckButton';
+import { GoogleSyncButton } from './GoogleSyncButton';
 import { AppSlider } from './CustomControls';
 import { useCifraStore } from '../../store/useCifraStore';
 import {
@@ -1094,6 +1095,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <Search className="h-3.5 w-3.5" />
           <span className="hidden xl:inline">Comandos</span>
         </button>
+        <GoogleSyncButton variant="toolbar" />
         <UpdateCheckButton variant="toolbar" />
       </div>
     </header>

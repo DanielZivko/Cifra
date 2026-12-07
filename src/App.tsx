@@ -17,6 +17,8 @@ import { PlayerDock } from './ui/components/PlayerDock';
 import { StageViewBar } from './ui/components/StageViewBar';
 import { StageMiniPlayer } from './ui/components/StageMiniPlayer';
 import { UpdateCheckButton } from './ui/components/UpdateCheckButton';
+import { GoogleOAuthSetupModal, GoogleSyncButton } from './ui/components/GoogleSyncButton';
+import { useGoogleSyncStore } from './sync/useGoogleSyncStore';
 import { SheetCanvas } from './ui/sheet/SheetCanvas';
 import {
   CommandPaletteModal,
@@ -91,6 +93,9 @@ export const App: React.FC = () => {
       if (!useCifraStore.getState().initialized) {
         await initLibrary();
       }
+      if (!cancelled) {
+        void useGoogleSyncStore.getState().hydrateAuth();
+      }
       if (cancelled || !isNativeMacApp()) return;
       try {
         const res = await fetch('/api/import-inbox', { cache: 'no-store' });
@@ -137,8 +142,10 @@ export const App: React.FC = () => {
       }
     };
     void boot();
+    const stopAutoSync = useGoogleSyncStore.getState().startAutoSyncListeners();
     return () => {
       cancelled = true;
+      stopAutoSync();
       audioRef.current?.dispose();
     };
   }, [initLibrary]);
@@ -359,9 +366,10 @@ export const App: React.FC = () => {
                 : 'rounded-2xl bg-[#303030] p-1.5 sm:p-2'
             }`}
           >
-            {/* Discreet top-right GitHub update checker */}
+            {/* Discreet top-right Google Drive sync + GitHub update checker */}
             {!stageFullscreen && (
-              <div className="absolute right-2.5 top-2.5 z-30">
+              <div className="absolute right-2.5 top-2.5 z-30 flex items-center gap-1.5">
+                <GoogleSyncButton variant="floating" />
                 <UpdateCheckButton variant="floating" />
               </div>
             )}
@@ -377,6 +385,7 @@ export const App: React.FC = () => {
 
         {!stageFullscreen && <StageMiniPlayer audioController={audioRef.current} />}
         <ImportConflictModal />
+        <GoogleOAuthSetupModal />
         {dropOverlay}
         {toastMessage && (
           <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#1e1e1e]/95 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-xl ring-1 ring-amber-400/35 backdrop-blur">
@@ -490,6 +499,7 @@ export const App: React.FC = () => {
       <PatternCompactorModal />
       <CommandPaletteModal />
       <ImportConflictModal />
+      <GoogleOAuthSetupModal />
       {dropOverlay}
 
       {/* Subtle Toast Notifications */}
