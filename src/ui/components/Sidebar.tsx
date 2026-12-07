@@ -182,9 +182,16 @@ export const Sidebar: React.FC = () => {
 
   return (
     <aside className="relative flex h-full w-[240px] shrink-0 flex-col rounded-2xl bg-[#383838] p-3.5 text-neutral-200 shadow-inner">
-      {/* Header: "Músicas" + New Song / New Setlist / Import .cifra */}
+      {/* Header: Cifra Logo + "Músicas" + New Song / New Setlist / Import .cifra */}
       <div className="mb-2.5 flex items-center justify-between">
-        <h1 className="text-[20px] font-medium tracking-wide text-neutral-100">Músicas</h1>
+        <div className="flex items-center gap-2 min-w-0">
+          <img
+            src="/logo.png"
+            alt="Cifra"
+            className="h-7 w-7 shrink-0 rounded-lg shadow-sm select-none"
+          />
+          <h1 className="text-[19px] font-medium tracking-wide text-neutral-100 truncate">Músicas</h1>
+        </div>
         <div className="flex items-center gap-1">
           <button
             type="button"
