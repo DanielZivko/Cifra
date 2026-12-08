@@ -1488,4 +1488,62 @@ describe('Cifra App UI & KeyEngine integration', () => {
     credsSpy.mockRestore();
     fetchSpy.mockRestore();
   });
+
+  it('applies Comp./linha & Largura only to selected measures, supports grouped voltas 1..6, and Alt+1..6 shortcuts', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.setCursor({ measureIndex: 0, slotIndex: 0 });
+      st.setSelectionRange({ startMeasure: 1, endMeasure: 2 });
+    });
+
+    const initialBarsPerSystem = useCifraStore.getState().getActiveSong().meta.barsPerSystem;
+    const initialGlobalWidth = useCifraStore.getState().getActiveSong().meta.measureWidthScale ?? 1.0;
+
+    // 1. Clicking a different Comp./linha while measures 1..2 are selected only changes widthScale on measures 1..2!
+    const targetBars = initialBarsPerSystem === 8 ? 4 : 8;
+    const aside = screen.getByText('Comp./linha').closest('aside')!;
+    const compBtn = within(aside).getByRole('button', { name: String(targetBars) });
+    fireEvent.click(compBtn);
+
+    const songAfterComp = useCifraStore.getState().getActiveSong();
+    expect(songAfterComp.meta.barsPerSystem).toBe(initialBarsPerSystem);
+    expect(songAfterComp.measures[0].widthScale).toBeUndefined();
+    expect(songAfterComp.measures[1].widthScale).toBeCloseTo(initialBarsPerSystem / targetBars, 2);
+    expect(songAfterComp.measures[2].widthScale).toBeCloseTo(initialBarsPerSystem / targetBars, 2);
+    expect(songAfterComp.measures[3].widthScale).toBeUndefined();
+
+    // 2. Adjusting Largura slider while measures 1..2 are selected only changes measures 1..2!
+    const widthSlider = within(aside).getByRole('slider', { name: 'Largura horizontal dos compassos' });
+    fireEvent.change(widthSlider, { target: { value: '130' } });
+    const songAfterSlider = useCifraStore.getState().getActiveSong();
+    expect(songAfterSlider.meta.measureWidthScale ?? 1.0).toBe(initialGlobalWidth);
+    expect(songAfterSlider.measures[0].widthScale).toBeUndefined();
+    expect(songAfterSlider.measures[1].widthScale).toBeCloseTo(1.3, 2);
+    expect(songAfterSlider.measures[2].widthScale).toBeCloseTo(1.3, 2);
+    expect(songAfterSlider.measures[3].widthScale).toBeUndefined();
+
+    // 3. Multi-toggle grouped voltas 1, 2, 3 and buttons 5 & 6 in Inspector
+    act(() => {
+      useCifraStore.getState().clearSelection();
+      useCifraStore.getState().setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+    for (const n of [1, 2, 3, 4, 5, 6]) {
+      expect(within(aside).getByRole('button', { name: `Casa ${n}` })).toBeTruthy();
+    }
+    fireEvent.click(within(aside).getByRole('button', { name: 'Casa 1' }));
+    fireEvent.click(within(aside).getByRole('button', { name: 'Casa 2' }));
+    fireEvent.click(within(aside).getByRole('button', { name: 'Casa 3' }));
+    expect(useCifraStore.getState().getActiveSong().measures[0].voltas).toEqual([1, 2, 3]);
+
+    // 4. Keyboard shortcuts Alt+5 and Alt+6 on measure 1
+    act(() => {
+      useCifraStore.getState().setCursor({ measureIndex: 1, slotIndex: 0 });
+    });
+    fireEvent.keyDown(window, { key: '5', code: 'Digit5', altKey: true });
+    fireEvent.keyDown(window, { key: '6', code: 'Digit6', altKey: true });
+    expect(useCifraStore.getState().getActiveSong().measures[1].voltas).toEqual([5, 6]);
+  });
 });

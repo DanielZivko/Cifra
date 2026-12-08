@@ -131,8 +131,8 @@ export const SegnoIcon: React.FC<IconProps> = ({ className = 'h-5 w-5' }) => (
   </svg>
 );
 
-/** Authentic Volta bracket (1., 2., 3., 4.) with crisp music engraving corner */
-export const VoltaIcon: React.FC<{ num: 1 | 2 | 3 | 4; className?: string }> = ({
+/** Authentic Volta bracket (1., 2., 3., 4., 5., 6.) with crisp music engraving corner */
+export const VoltaIcon: React.FC<{ num: 1 | 2 | 3 | 4 | 5 | 6; className?: string }> = ({
   num,
   className = 'h-5 w-9',
 }) => (

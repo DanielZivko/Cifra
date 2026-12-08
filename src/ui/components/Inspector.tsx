@@ -13,6 +13,7 @@ import {
   MINOR_KEY_OPTIONS,
 } from '../../core/chord/chordEngine';
 import { layoutSongScene } from '../../core/render/layoutEngine';
+import { getMeasureVoltas } from '../../core/patterns/formUnroller';
 import { getEffectiveSongBpm } from '../../core/sync/beatSyncEngine';
 import { recordTapTempoClick } from '../../core/sync/tapTempo';
 import type { ChordStyle, TimeSignature } from '../../core/model/types';
@@ -61,6 +62,7 @@ export const Inspector: React.FC = () => {
   const setPlaylistEntryKey = useCifraStore((s) => s.setPlaylistEntryKey);
   const changeTimeSignature = useCifraStore((s) => s.changeTimeSignature);
   const setMeasureTimeSignature = useCifraStore((s) => s.setMeasureTimeSignature);
+  const setMeasureWidthScales = useCifraStore((s) => s.setMeasureWidthScales);
   const resetAllMeasureWidths = useCifraStore((s) => s.resetAllMeasureWidths);
 
   // Palette actions
@@ -540,60 +542,146 @@ export const Inspector: React.FC = () => {
         </div>
 
         <div className="flex items-center justify-between">
-          <span className="text-[11.5px] text-neutral-300">Comp./linha</span>
+          <span
+            className="inline-flex items-center gap-1 text-[11.5px] text-neutral-300"
+            title={
+              selection
+                ? 'Ajusta a proporção de compassos por linha apenas nos compassos selecionados'
+                : 'Quantidade padrão de compassos por linha na partitura inteira'
+            }
+          >
+            <span>Comp./linha</span>
+            {selection && (
+              <span className="rounded bg-sky-500/20 px-1 py-[1px] text-[9px] font-semibold text-sky-300 ring-1 ring-sky-400/30">
+                Sel.
+              </span>
+            )}
+          </span>
           <div className="flex gap-1">
-            {[4, 6, 8].map((n) => (
-              <button
-                key={n}
-                type="button"
-                onClick={() => updateMeta({ barsPerSystem: n })}
-                className={`rounded-md px-2 py-0.5 text-[11.5px] font-semibold transition cursor-pointer ${
-                  song.meta.barsPerSystem === n
-                    ? 'bg-amber-400 text-neutral-950'
-                    : 'bg-[#262626] text-neutral-300 ring-1 ring-white/8 hover:bg-white/10'
-                }`}
-              >
-                {n}
-              </button>
-            ))}
+            {[4, 6, 8].map((n) => {
+              const isSelectedBarsActive = selection
+                ? (() => {
+                    const start = meterStartIdx;
+                    const end = meterEndIdx ?? meterStartIdx;
+                    const targetScale = song.meta.barsPerSystem / n;
+                    for (let i = start; i <= end; i++) {
+                      const ws = song.measures[i]?.widthScale ?? 1.0;
+                      if (Math.abs(ws - targetScale) > 0.05) return false;
+                    }
+                    return true;
+                  })()
+                : song.meta.barsPerSystem === n;
+              return (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => {
+                    if (selection) {
+                      const start = meterStartIdx;
+                      const end = meterEndIdx ?? meterStartIdx;
+                      const targetScale = song.meta.barsPerSystem / n;
+                      const updates: Array<{ measureIndex: number; widthScale: number }> = [];
+                      for (let i = start; i <= end; i++) {
+                        updates.push({ measureIndex: i, widthScale: targetScale });
+                      }
+                      setMeasureWidthScales(updates, true);
+                    } else {
+                      updateMeta({ barsPerSystem: n });
+                    }
+                  }}
+                  className={`rounded-md px-2 py-0.5 text-[11.5px] font-semibold transition cursor-pointer ${
+                    isSelectedBarsActive
+                      ? 'bg-amber-400 text-neutral-950'
+                      : 'bg-[#262626] text-neutral-300 ring-1 ring-white/8 hover:bg-white/10'
+                  }`}
+                >
+                  {n}
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        {/* Global horizontal measure width custom AppSlider */}
-        <div className="space-y-1">
-          <div className="flex items-center justify-between">
-            <span
-              className="text-[11.5px] text-neutral-300"
-              title="Largura horizontal geral dos compassos (você também pode arrastar qualquer barra na folha!)"
-            >
-              Largura
-            </span>
-            <div className="flex items-center gap-1.5">
-              <span className="font-mono text-[10.5px] text-neutral-300">
-                {Math.round((song.meta.measureWidthScale ?? 1.0) * 100)}%
-              </span>
-              {((song.meta.measureWidthScale ?? 1.0) !== 1.0 ||
-                song.measures.some((m) => m.widthScale !== undefined)) && (
-                <button
-                  type="button"
-                  onClick={resetAllMeasureWidths}
-                  title="Restaurar largura padrão de todos os compassos"
-                  className="rounded bg-[#262626] px-1.5 py-0.5 text-[10px] text-amber-300 ring-1 ring-white/10 hover:bg-white/15 cursor-pointer"
+        {/* Horizontal measure width custom AppSlider (applies only to selection when active!) */}
+        {(() => {
+          const selStart = meterStartIdx;
+          const selEnd = meterEndIdx ?? meterStartIdx;
+          const widthPct = selection
+            ? Math.round((song.measures[selStart]?.widthScale ?? 1.0) * 100)
+            : Math.round((song.meta.measureWidthScale ?? 1.0) * 100);
+          const hasCustomWidth = selection
+            ? song.measures
+                .slice(selStart, selEnd + 1)
+                .some((m) => m.widthScale !== undefined)
+            : (song.meta.measureWidthScale ?? 1.0) !== 1.0 ||
+              song.measures.some((m) => m.widthScale !== undefined);
+          return (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span
+                  className="inline-flex items-center gap-1 text-[11.5px] text-neutral-300"
+                  title={
+                    selection
+                      ? 'Largura horizontal apenas dos compassos selecionados'
+                      : 'Largura horizontal geral dos compassos (você também pode arrastar qualquer barra na folha!)'
+                  }
                 >
-                  Reset
-                </button>
-              )}
+                  <span>Largura</span>
+                  {selection && (
+                    <span className="rounded bg-sky-500/20 px-1 py-[1px] text-[9px] font-semibold text-sky-300 ring-1 ring-sky-400/30">
+                      Sel.
+                    </span>
+                  )}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-mono text-[10.5px] text-neutral-300">{widthPct}%</span>
+                  {hasCustomWidth && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selection) {
+                          const updates: Array<{ measureIndex: number; widthScale: number }> = [];
+                          for (let i = selStart; i <= selEnd; i++) {
+                            updates.push({ measureIndex: i, widthScale: 1.0 });
+                          }
+                          setMeasureWidthScales(updates, true);
+                        } else {
+                          resetAllMeasureWidths();
+                        }
+                      }}
+                      title={
+                        selection
+                          ? 'Restaurar largura padrão apenas dos compassos selecionados'
+                          : 'Restaurar largura padrão de todos os compassos'
+                      }
+                      className="rounded bg-[#262626] px-1.5 py-0.5 text-[10px] text-amber-300 ring-1 ring-white/10 hover:bg-white/15 cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+              <AppSlider
+                ariaLabel="Largura horizontal dos compassos"
+                min={selection ? 40 : 55}
+                max={selection ? 200 : 160}
+                step={5}
+                value={Math.max(selection ? 40 : 55, Math.min(selection ? 200 : 160, widthPct))}
+                onChange={(val) => {
+                  if (selection) {
+                    const updates: Array<{ measureIndex: number; widthScale: number }> = [];
+                    for (let i = selStart; i <= selEnd; i++) {
+                      updates.push({ measureIndex: i, widthScale: val / 100 });
+                    }
+                    setMeasureWidthScales(updates, true);
+                  } else {
+                    updateMeta({ measureWidthScale: val / 100 });
+                  }
+                }}
+              />
             </div>
-          </div>
-          <AppSlider
-            ariaLabel="Largura horizontal dos compassos"
-            min={55}
-            max={160}
-            step={5}
-            value={Math.round((song.meta.measureWidthScale ?? 1.0) * 100)}
-            onChange={(val) => updateMeta({ measureWidthScale: val / 100 })}
-          />
-        </div>
+          );
+        })()}
 
         <div className="flex items-center justify-between">
           <span className="text-[11.5px] text-neutral-300">Estilo</span>
@@ -979,23 +1067,23 @@ export const Inspector: React.FC = () => {
             </button>
           </div>
 
-          {/* Row 4 (4 wide cols): Volta brackets 1., 2., 3., 4. */}
-          <div className="grid grid-cols-4 gap-1.5">
-            {([1, 2, 3, 4] as const).map((v) => {
-              const active = currentMeasure?.volta === v;
+          {/* Row 4 (6 cols): Volta brackets 1., 2., 3., 4., 5., 6. — multi-toggle for grouped endings (e.g. 1. 2. 3.) */}
+          <div className="grid grid-cols-6 gap-1.5">
+            {([1, 2, 3, 4, 5, 6] as const).map((v) => {
+              const active = getMeasureVoltas(currentMeasure).includes(v);
               return (
                 <button
                   key={v}
                   type="button"
-                  title={`Casa ${v}`}
+                  title={`Casa ${v} (Atalho: Alt+${v} · selecione mais de uma para agrupar, ex: 1. 2. 3.)`}
                   aria-label={`Casa ${v}`}
                   aria-pressed={active}
                   onClick={() => setMeasureVolta(mIdx, v)}
-                  className={`${palBtn} px-1.5 ${
+                  className={`${palBtn} px-1 ${
                     active ? '!bg-amber-400 !text-neutral-950' : ''
                   }`}
                 >
-                  <VoltaIcon num={v} className="h-5 w-10" />
+                  <VoltaIcon num={v} className="h-5 w-8" />
                 </button>
               );
             })}

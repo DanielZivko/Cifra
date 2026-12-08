@@ -14,8 +14,36 @@ export interface FormRealBarStats {
   hasFormRepeats: boolean;
 }
 
+export type VoltaNum = 1 | 2 | 3 | 4 | 5 | 6;
+
 /**
- * Unrolls a chart containing repeats ({: :}), multi-bar volta brackets (1..4),
+ * Returns the sorted unique volta numbers assigned directly to a measure (1..6).
+ * Supports both legacy single `measure.volta` and grouped `measure.voltas` (e.g. [1, 2, 3]).
+ */
+export function getMeasureVoltas(
+  m: Pick<Measure, 'volta' | 'voltas'> | undefined,
+): VoltaNum[] {
+  if (!m) return [];
+  const raw = m.voltas && m.voltas.length > 0 ? m.voltas : m.volta !== undefined ? [m.volta] : [];
+  const unique = Array.from(
+    new Set(raw.filter((v): v is VoltaNum => typeof v === 'number' && v >= 1 && v <= 6)),
+  );
+  unique.sort((a, b) => a - b);
+  return unique;
+}
+
+/**
+ * Formats a measure's volta numbers for display on the sheet (e.g. [1, 2, 3] -> "1. 2. 3.").
+ * Honors explicit `customLabel` (such as '' for iReal N0) when defined.
+ */
+export function formatVoltaLabel(voltas: number[], customLabel?: string): string {
+  if (customLabel !== undefined) return customLabel;
+  if (voltas.length === 0) return '';
+  return voltas.map((v) => `${v}.`).join(' ');
+}
+
+/**
+ * Unrolls a chart containing repeats ({: :}), multi-bar and grouped volta brackets (1..6),
  * Segno (𝄋), D.S./D.C. al Coda/Fine, To Coda, Fine, and Coda into
  * the exact linear playback sequence — preserving every manual repeat structure.
  */
@@ -25,24 +53,38 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
   const steps: UnrolledStep[] = [];
   const maxSteps = Math.max(256, measures.length * 16);
 
-  // Precompute the active volta number for every measure, supporting multi-bar volta endings!
-  // E.g. Casa 1 starts at measure 4 (volta: 1), continues through measure 5 (rightBarline: 'repeat-end'),
-  // then Casa 2 starts at measure 6 (volta: 2) and continues through measure 7.
-  const effectiveVolta: Array<number | undefined> = new Array(measures.length).fill(undefined);
-  let runningVolta: number | undefined = undefined;
+  // Precompute the active volta numbers for every measure, supporting multi-bar AND grouped voltas!
+  // E.g. Casa 1. 2. 3. starts at measure 4 (voltas: [1, 2, 3]), continues through measure 5 (repeat-end),
+  // then Casa 4 starts at measure 6 (volta: 4).
+  // Special case: if a measure has BOTH a volta (e.g. Casa 2) AND leftBarline === 'repeat-start',
+  // that volta gates entry into the measure from the ENCLOSING repeat, while the measures inside
+  // the new inner repeat belong to the inner repeat body (not to the outer volta).
+  const effectiveVoltas: Array<number[] | undefined> = new Array(measures.length).fill(undefined);
+  const voltaIsOuterForInnerRepeat: boolean[] = new Array(measures.length).fill(false);
+  let runningVoltas: number[] | undefined = undefined;
   for (let i = 0; i < measures.length; i++) {
     const m = measures[i];
-    if (m.volta !== undefined) {
-      runningVolta = m.volta;
-    } else if (
-      runningVolta !== undefined &&
+    const directVoltas = getMeasureVoltas(m);
+    if (directVoltas.length > 0) {
+      effectiveVoltas[i] = directVoltas;
+      if (m.leftBarline === 'repeat-start') {
+        voltaIsOuterForInnerRepeat[i] = true;
+        // Measures following i are inside this new inner repeat, not an outer volta continuation
+        runningVoltas = undefined;
+      } else {
+        runningVoltas = directVoltas;
+      }
+      continue;
+    }
+    if (
+      runningVoltas !== undefined &&
       (m.leftBarline === 'repeat-start' ||
         m.section !== undefined ||
         (i > 0 && measures[i - 1].rightBarline === 'repeat-end'))
     ) {
-      runningVolta = undefined;
+      runningVoltas = undefined;
     }
-    effectiveVolta[i] = runningVolta;
+    effectiveVoltas[i] = runningVoltas;
   }
 
   // Track how many times each repeat-end index has already looped back
@@ -66,13 +108,22 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
     return 0;
   };
 
-  // Detect how many volta endings belong to a repeat region starting at startIdx
+  // Detect highest volta ending number belonging to a repeat region starting at startIdx
   const countVoltasAfter = (startIdx: number): number => {
     let maxVolta = 0;
     for (let j = startIdx; j < measures.length; j++) {
       const m = measures[j];
-      if (j > startIdx && m.leftBarline === 'repeat-start') break;
-      if (m.volta && m.volta > maxVolta) maxVolta = m.volta;
+      const direct = getMeasureVoltas(m);
+      if (j > startIdx && m.leftBarline === 'repeat-start') {
+        // If this repeat-start itself carries a volta (e.g. Casa 2 + |:), include it for the outer region, then stop
+        for (const v of direct) {
+          if (v > maxVolta) maxVolta = v;
+        }
+        break;
+      }
+      for (const v of direct) {
+        if (v > maxVolta) maxVolta = v;
+      }
     }
     return maxVolta;
   };
@@ -81,22 +132,44 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
 
   while (idx >= 0 && idx < measures.length && steps.length < maxSteps) {
     const m = measures[idx];
+    const measureVoltas = effectiveVoltas[idx];
 
-    // If entering a repeat-start region, ensure regionPass has an entry
+    // Check volta match BEFORE initializing an inner repeat-start on this bar!
+    // When a measure has BOTH volta and repeat-start (e.g. Casa 2 + |:), its volta is checked
+    // against the ENCLOSING repeat (before idx), not against idx itself.
+    if (measureVoltas && measureVoltas.length > 0) {
+      const voltaOwnerStart = voltaIsOuterForInnerRepeat[idx]
+        ? findRepeatStartBefore(idx - 1)
+        : findRepeatStartBefore(idx);
+      const ownerPass = regionPass.get(voltaOwnerStart) ?? 1;
+      if (!measureVoltas.includes(ownerPass)) {
+        // If we are skipping a measure that opens an inner repeat, skip the whole inner repeat body
+        if (voltaIsOuterForInnerRepeat[idx]) {
+          let skipTo = idx + 1;
+          while (skipTo < measures.length) {
+            const sm = measures[skipTo];
+            if (getMeasureVoltas(sm).length > 0 || sm.section !== undefined) break;
+            if (sm.rightBarline === 'repeat-end') {
+              skipTo += 1;
+              break;
+            }
+            skipTo += 1;
+          }
+          idx = skipTo;
+        } else {
+          idx += 1;
+        }
+        continue;
+      }
+    }
+
+    // Now that we are actually entering this measure, initialize its repeat-start pass if needed
     if (m.leftBarline === 'repeat-start' && !regionPass.has(idx)) {
       regionPass.set(idx, 1);
     }
 
-    // Determine active repeat-start region for volta skipping
     const activeStart = findRepeatStartBefore(idx);
     const currentPass = regionPass.get(activeStart) ?? 1;
-
-    // If this measure belongs to a volta bracket for a different pass, skip it cleanly
-    const measureVolta = effectiveVolta[idx];
-    if (measureVolta !== undefined && measureVolta !== currentPass) {
-      idx += 1;
-      continue;
-    }
 
     steps.push({
       unrolledIndex: steps.length,
@@ -127,7 +200,9 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
     // Handle repeat-end barline (respected on ALL passes, including D.S. and D.C. returns!)
     if (m.rightBarline === 'repeat-end') {
       const startIdx = findRepeatStartBefore(idx);
-      const maxVoltas = countVoltasAfter(startIdx);
+      const isInnerSelfRepeat = voltaIsOuterForInnerRepeat[idx] && startIdx === idx;
+      const repeatEndVoltas = isInnerSelfRepeat ? undefined : measureVoltas;
+      const maxVoltas = isInnerSelfRepeat ? 0 : countVoltasAfter(startIdx);
       const textRepeatCount = m.annotations
         .map((a) => parseRepeatCountText(a.text)?.repeatCount)
         .find((c): c is number => typeof c === 'number' && c >= 2);
@@ -135,8 +210,8 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
       const loopsSoFar = repeatLoopsDone.get(idx) ?? 0;
 
       const shouldLoop =
-        measureVolta !== undefined
-          ? currentPass < desiredTotalPasses && loopsSoFar < 1
+        repeatEndVoltas && repeatEndVoltas.length > 0
+          ? loopsSoFar < repeatEndVoltas.length
           : loopsSoFar < desiredTotalPasses - 1;
 
       if (shouldLoop) {
@@ -206,7 +281,7 @@ export function getFormRealBarStats(measures: Measure[]): FormRealBarStats {
     (m) =>
       m.leftBarline === 'repeat-start' ||
       m.rightBarline === 'repeat-end' ||
-      m.volta !== undefined ||
+      getMeasureVoltas(m).length > 0 ||
       m.repeatSymbol !== undefined ||
       (m.navMarkers && m.navMarkers.length > 0),
   );

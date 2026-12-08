@@ -451,4 +451,84 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     // Should span cleanly all the way to the first stem of measure 1 (well past the barline)
     expect(crossBarTie!.x2 - crossBarTie!.x1).toBeGreaterThan(20);
   });
+
+  it('shifts volta bracket to the right of section badge when both appear on the same measure and formats grouped voltas', () => {
+    const { songs } = createDemoLibrary();
+    const ts44 = { beats: 4, beatType: 4 };
+    const song = {
+      ...songs[0],
+      meta: { ...songs[0].meta, title: 'Teste Volta', timeSignature: ts44, barsPerSystem: 4 },
+      measures: [
+        makeMeasure(['C'], ts44, { section: 'A', volta: 1, voltas: [1, 2, 3], rightBarline: 'repeat-end' }),
+        makeMeasure(['G7'], ts44, { volta: 4 }),
+      ],
+    };
+
+    const scene = layoutSongScene(song);
+    const prims = scene.pages[0].primitives;
+    const m0 = scene.pages[0].measureBoxes[0];
+
+    // Section badge rect starts at m0.x - 1 with width 18 (right edge = m0.x + 17)
+    const badgeRect = prims.find(
+      (p): p is Extract<typeof p, { type: 'rect' }> =>
+        p.type === 'rect' && Math.abs(p.x - (m0.x - 1)) < 0.5 && p.width === 18,
+    );
+    expect(badgeRect).toBeTruthy();
+
+    // Volta text should be "1. 2. 3." and positioned cleanly to the RIGHT of the section badge!
+    const voltaText = prims.find(
+      (p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text' && p.text === '1. 2. 3.',
+    );
+    expect(voltaText).toBeTruthy();
+    expect(voltaText!.x).toBeGreaterThan(badgeRect!.x + badgeRect!.width + 2);
+  });
+
+  it('prioritizes long song titles and wraps long composer/arranger names without overlap', () => {
+    const { songs } = createDemoLibrary();
+    const ts44 = { beats: 4, beatType: 4 };
+    const longHeaderSong = {
+      ...songs[0],
+      meta: {
+        ...songs[0].meta,
+        title: 'Samba da Benção e da Saudade Sem Fim',
+        composer: 'Baden Powell de Aquino & Vinicius de Moraes & Toquinho',
+        arranger: 'Arranjo Especial Orquestra Sinfônica Brasileira',
+        timeSignature: ts44,
+        barsPerSystem: 4,
+      },
+      measures: [makeMeasure(['C'], ts44), makeMeasure(['G7'], ts44)],
+    };
+
+    const scene = layoutSongScene(longHeaderSong);
+    const texts = scene.pages[0].primitives.filter(
+      (p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text',
+    );
+    const titleNode = texts.find((t) => t.align === 'left' && t.font === 'chordSemiBold');
+    const rightNodes = texts.filter((t) => t.align === 'right');
+
+    expect(titleNode).toBeTruthy();
+    // Long composer + arranger wrapped into multiple right-aligned lines without colliding with title or measures
+    expect(rightNodes.length).toBeGreaterThanOrEqual(4);
+    const lowestHeaderY = Math.max(...rightNodes.map((n) => n.y));
+    expect(scene.pages[0].measureBoxes[0].y).toBeGreaterThan(lowestHeaderY);
+
+    // Super-long title occupying almost the entire page width -> author lines drop cleanly BELOW the title
+    const fullWidthTitleSong = {
+      ...longHeaderSong,
+      meta: {
+        ...longHeaderSong.meta,
+        title: 'Samba da Benção e da Saudade Sem Fim na Madrugada Carioca',
+      },
+    };
+    const scene2 = layoutSongScene(fullWidthTitleSong);
+    const texts2 = scene2.pages[0].primitives.filter(
+      (p): p is Extract<typeof p, { type: 'text' }> => p.type === 'text',
+    );
+    const titleNode2 = texts2.find((t) => t.align === 'left' && t.font === 'chordSemiBold');
+    const rightNodes2 = texts2.filter((t) => t.align === 'right');
+    expect(titleNode2).toBeTruthy();
+    expect(rightNodes2.length).toBeGreaterThanOrEqual(2);
+    expect(rightNodes2[0].y).toBeGreaterThan(titleNode2!.y + 8);
+    expect(scene2.pages[0].measureBoxes[0].y).toBeGreaterThan(Math.max(...rightNodes2.map((n) => n.y)));
+  });
 });

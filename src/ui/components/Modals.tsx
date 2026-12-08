@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
 import { getSongWrittenKey } from '../../core/chord/chordEngine';
+import { getMeasureVoltas } from '../../core/patterns/formUnroller';
 import {
   exportSongsToPdfBytes,
   sanitizeExportFilename,
@@ -816,24 +817,25 @@ export const MobileChordBar: React.FC = () => {
             </div>
           </div>
 
-          {/* Casas (Voltas) */}
-          <div className="grid grid-cols-4 gap-1.5">
-            {([1, 2, 3, 4] as const).map((v) => (
-              <button
-                key={v}
-                type="button"
-                aria-label={`Casa ${v}`}
-                onClick={() => {
-                  setMeasureVolta(mIdx, v);
-                  setOpenPopover(null);
-                }}
-                className={`${popBtnCls} h-8 ${
-                  currentMeasure?.volta === v ? '!bg-amber-400 !text-neutral-950' : ''
-                }`}
-              >
-                <VoltaIcon num={v} className="h-4 w-8" />
-              </button>
-            ))}
+          {/* Casas (Voltas 1..6 — multi-seleção para agrupar ex: 1. 2. 3.) */}
+          <div className="grid grid-cols-6 gap-1">
+            {([1, 2, 3, 4, 5, 6] as const).map((v) => {
+              const active = getMeasureVoltas(currentMeasure).includes(v);
+              return (
+                <button
+                  key={v}
+                  type="button"
+                  aria-label={`Casa ${v}`}
+                  aria-pressed={active}
+                  onClick={() => setMeasureVolta(mIdx, v)}
+                  className={`${popBtnCls} h-8 px-0.5 ${
+                    active ? '!bg-amber-400 !text-neutral-950' : ''
+                  }`}
+                >
+                  <VoltaIcon num={v} className="h-4 w-7" />
+                </button>
+              );
+            })}
           </div>
 
           {/* Seções */}

@@ -68,7 +68,9 @@ export interface Measure {
   leftBarline?: LeftBarline;
   rightBarline?: RightBarline;
   repeatCount?: number;
-  volta?: 1 | 2 | 3 | 4;
+  volta?: 1 | 2 | 3 | 4 | 5 | 6;
+  /** Optional grouped volta numbers (e.g. [1, 2, 3] rendered as "1. 2. 3.") */
+  voltas?: Array<1 | 2 | 3 | 4 | 5 | 6>;
   /** Optional custom volta bracket label (e.g. '' for iReal N0 or '1.-3.' for grouped endings) */
   voltaLabel?: string;
   navMarkers?: NavMarker[];

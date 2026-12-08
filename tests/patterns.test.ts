@@ -464,4 +464,44 @@ describe('patternEngine & FormUnroller', () => {
     // Exact 100% playback / MP3-sync equivalence!
     expect(buildProjectedSequence(compacted)).toEqual(beforeProj);
   });
+
+  it('unrolls grouped voltas (1. 2. 3. -> 4., and 5./6.) accurately', () => {
+    const ts44 = { beats: 4, beatType: 4 };
+    const measures = [
+      makeMeasure(['C'], ts44, { leftBarline: 'repeat-start' }),
+      makeMeasure(['Dm7'], ts44, { volta: 1, voltas: [1, 2, 3], rightBarline: 'repeat-end' }),
+      makeMeasure(['G7'], ts44, { volta: 4 }),
+      makeMeasure(['C6'], ts44),
+    ];
+
+    const steps = unrollForm(measures);
+    // Passes 1, 2, 3 play [0, 1]; pass 4 plays [0, 2, 3]
+    expect(steps.map((s) => s.measureIndex)).toEqual([0, 1, 0, 1, 0, 1, 0, 2, 3]);
+
+    // Also supports 5 and 6 grouped endings
+    const sixPass = [
+      makeMeasure(['Am7'], ts44, { leftBarline: 'repeat-start' }),
+      makeMeasure(['D7'], ts44, { volta: 1, voltas: [1, 2, 3, 4, 5], rightBarline: 'repeat-end' }),
+      makeMeasure(['G6'], ts44, { volta: 6 }),
+    ];
+    expect(unrollForm(sixPass).map((s) => s.measureIndex)).toEqual([
+      0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 2,
+    ]);
+  });
+
+  it('plays Casa 2/3/4 cleanly when the volta measure ALSO has leftBarline repeat-start', () => {
+    const ts44 = { beats: 4, beatType: 4 };
+    const measures = [
+      makeMeasure(['C'], ts44, { leftBarline: 'repeat-start' }),
+      makeMeasure(['F'], ts44, { volta: 1, rightBarline: 'repeat-end' }),
+      makeMeasure(['G7'], ts44, { volta: 2, leftBarline: 'repeat-start' }),
+      makeMeasure(['C7'], ts44, { rightBarline: 'repeat-end' }),
+      makeMeasure(['Am7'], ts44),
+    ];
+
+    const steps = unrollForm(measures);
+    // Pass 1: 0, 1 -> repeat back to 0
+    // Pass 2: 0, skip 1, enter Casa 2 (2) which starts an inner repeat [2, 3] x2, then 4!
+    expect(steps.map((s) => s.measureIndex)).toEqual([0, 1, 0, 2, 3, 2, 3, 4]);
+  });
 });

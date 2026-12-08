@@ -2,6 +2,7 @@ import type { Measure, SongDocument } from '../model/types';
 import { getEffectiveTimeSignature } from '../model/defaults';
 import { getEffectiveSongBpm } from '../sync/beatSyncEngine';
 import { formatChordForRender, type FormattedChordParts } from '../chord/chordEngine';
+import { formatVoltaLabel, getMeasureVoltas } from '../patterns/formUnroller';
 import { parseNavJumpText, parseRepeatCountText } from '../patterns/navTextParser';
 import {
   drawBreakHitArrows,
@@ -687,6 +688,61 @@ function formatNavMarkerLabel(
   }
 }
 
+function wrapTextToWidth(
+  text: string,
+  maxWidth: number,
+  fontSize: number,
+  font: FontKey,
+): string[] {
+  const cleaned = text.trim();
+  if (!cleaned) return [];
+  if (maxWidth <= 20 || estimateTextWidth(cleaned, fontSize, font) <= maxWidth) {
+    return [cleaned];
+  }
+  const words = cleaned.split(/\s+/);
+  const lines: string[] = [];
+  let current = '';
+
+  const pushOversizedWord = (word: string) => {
+    let chunk = '';
+    for (const ch of word) {
+      const next = chunk + ch;
+      if (chunk && estimateTextWidth(next, fontSize, font) > maxWidth) {
+        lines.push(chunk);
+        chunk = ch;
+      } else {
+        chunk = next;
+      }
+    }
+    if (chunk) current = chunk;
+  };
+
+  for (const word of words) {
+    if (!current) {
+      if (estimateTextWidth(word, fontSize, font) <= maxWidth) {
+        current = word;
+      } else {
+        pushOversizedWord(word);
+      }
+    } else {
+      const candidate = `${current} ${word}`;
+      if (estimateTextWidth(candidate, fontSize, font) <= maxWidth) {
+        current = candidate;
+      } else {
+        lines.push(current);
+        current = '';
+        if (estimateTextWidth(word, fontSize, font) <= maxWidth) {
+          current = word;
+        } else {
+          pushOversizedWord(word);
+        }
+      }
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
 /**
  * SINGLE UNIFIED LAYOUT ENGINE
  * Generates an exact vector RenderScene in 9:16 portrait page points (594 x 1056 pt).
@@ -705,7 +761,114 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
   const { rows, nominalBarWidth } = groupIntoSystems(song, gridWidth);
 
-  const headerHeight = 64;
+  // Precompute Page 0 header layout so title always has priority and long composer/arranger
+  // names wrap cleanly without ever colliding with the title or the first musical system!
+  const titleText = meta.title.trim() || 'Sem Título';
+  let titleFontSize = 31;
+  const rawTitleWidth = estimateTextWidth(titleText, titleFontSize, 'chordSemiBold');
+  if (rawTitleWidth > contentWidth) {
+    titleFontSize = Math.max(20, Math.floor((contentWidth / rawTitleWidth) * 31));
+  }
+  const titleLines = wrapTextToWidth(titleText, contentWidth, titleFontSize, 'chordSemiBold');
+  const titleLineHeight = Math.round(titleFontSize * 1.12);
+  const titleSingleLineW =
+    titleLines.length === 1
+      ? estimateTextWidth(titleLines[0], titleFontSize, 'chordSemiBold')
+      : contentWidth;
+  const titleFirstBaselineOffset = 25;
+  const titleBottomOffset =
+    titleFirstBaselineOffset + (titleLines.length - 1) * titleLineHeight;
+
+  const subtitleParts: string[] = [];
+  if (meta.genre.trim()) subtitleParts.push(meta.genre.trim());
+  const effectiveBpm = getEffectiveSongBpm(song).bpm;
+  if (effectiveBpm && effectiveBpm > 0) subtitleParts.push(`${effectiveBpm} bpm`);
+  const subtitleText = subtitleParts.length > 0 ? `(${subtitleParts.join(' · ')})` : '';
+  const subtitleWidth = subtitleText ? estimateTextWidth(subtitleText, 14, 'uiRegular') : 0;
+  const subtitleBaselineOffset = titleBottomOffset + 19;
+  const leftBottomOffset = subtitleText ? subtitleBaselineOffset + 6 : titleBottomOffset + 8;
+
+  const composerText = meta.composer.trim();
+  const arrangerText = meta.arranger.trim()
+    ? meta.arranger.trim().toLowerCase().startsWith('arr')
+      ? meta.arranger.trim()
+      : `arr. ${meta.arranger.trim()}`
+    : '';
+  const versionText = meta.version?.trim() ?? '';
+
+  const gapBetweenTitleAndRight = 14;
+  const availNextToTitle = contentWidth - titleSingleLineW - gapBetweenTitleAndRight;
+  const placeRightBesideTitle = titleLines.length === 1 && availNextToTitle >= 115;
+
+  let rightMaxWidth: number;
+  let rightStartOffset: number;
+  if (placeRightBesideTitle) {
+    rightMaxWidth = availNextToTitle;
+    rightStartOffset = 15;
+  } else {
+    const availBesideSubtitle = contentWidth - subtitleWidth - 16;
+    if (subtitleText && availBesideSubtitle < 150) {
+      rightMaxWidth = contentWidth;
+      rightStartOffset = subtitleBaselineOffset + 16;
+    } else {
+      rightMaxWidth = subtitleText ? availBesideSubtitle : contentWidth;
+      rightStartOffset = subtitleBaselineOffset;
+    }
+  }
+
+  const rightHeaderLines: Array<{
+    text: string;
+    font: FontKey;
+    fontSize: number;
+    color: string;
+    yOffset: number;
+  }> = [];
+  let rightCursorOffset = rightStartOffset;
+  if (composerText) {
+    const lines = wrapTextToWidth(composerText, rightMaxWidth, 15, 'uiMedium');
+    for (const line of lines) {
+      rightHeaderLines.push({
+        text: line,
+        font: 'uiMedium',
+        fontSize: 15,
+        color: BLACK,
+        yOffset: rightCursorOffset,
+      });
+      rightCursorOffset += 16.5;
+    }
+  }
+  if (arrangerText) {
+    const lines = wrapTextToWidth(arrangerText, rightMaxWidth, 13.5, 'uiRegular');
+    for (const line of lines) {
+      rightHeaderLines.push({
+        text: line,
+        font: 'uiRegular',
+        fontSize: 13.5,
+        color: MUTED,
+        yOffset: rightCursorOffset,
+      });
+      rightCursorOffset += 15;
+    }
+  }
+  if (versionText) {
+    const lines = wrapTextToWidth(versionText, rightMaxWidth, 12.5, 'uiRegular');
+    for (const line of lines) {
+      rightHeaderLines.push({
+        text: line,
+        font: 'uiRegular',
+        fontSize: 12.5,
+        color: MUTED,
+        yOffset: rightCursorOffset,
+      });
+      rightCursorOffset += 14;
+    }
+  }
+  const rightBottomOffset =
+    rightHeaderLines.length > 0
+      ? rightHeaderLines[rightHeaderLines.length - 1].yOffset + 8
+      : 0;
+
+  const headerHeight = Math.max(64, Math.ceil(Math.max(leftBottomOffset, rightBottomOffset) + 12));
   const usableFirstPageH = PAGE_HEIGHT - marginTop - marginBottom - headerHeight;
   const usableNextPageH = PAGE_HEIGHT - marginTop - marginBottom - 26;
 
@@ -771,29 +934,25 @@ export function layoutSongScene(song: SongDocument): RenderScene {
     let cursorY = marginTop;
 
     if (pageIndex === 0) {
-      const titleText = meta.title.trim() || 'Sem Título';
-      primitives.push({
-        type: 'text',
-        x: marginLeft,
-        y: cursorY + 25,
-        text: titleText,
-        font: 'chordSemiBold',
-        fontSize: 31,
-        color: BLACK,
-        align: 'left',
+      titleLines.forEach((line, lIdx) => {
+        primitives.push({
+          type: 'text',
+          x: marginLeft,
+          y: cursorY + titleFirstBaselineOffset + lIdx * titleLineHeight,
+          text: line,
+          font: 'chordSemiBold',
+          fontSize: titleFontSize,
+          color: BLACK,
+          align: 'left',
+        });
       });
 
-      const subtitleParts: string[] = [];
-      if (meta.genre.trim()) subtitleParts.push(meta.genre.trim());
-      const effectiveBpm = getEffectiveSongBpm(song).bpm;
-      if (effectiveBpm && effectiveBpm > 0) subtitleParts.push(`${effectiveBpm} bpm`);
-
-      if (subtitleParts.length > 0) {
+      if (subtitleText) {
         primitives.push({
           type: 'text',
           x: marginLeft + 1,
-          y: cursorY + 44,
-          text: `(${subtitleParts.join(' · ')})`,
+          y: cursorY + subtitleBaselineOffset,
+          text: subtitleText,
           font: 'uiRegular',
           fontSize: 14,
           color: MUTED,
@@ -802,45 +961,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
       }
 
       const rightEdge = PAGE_WIDTH - marginRight;
-      let rightMetaY = cursorY + 15;
-      if (meta.composer.trim()) {
+      for (const rLine of rightHeaderLines) {
         primitives.push({
           type: 'text',
           x: rightEdge,
-          y: rightMetaY,
-          text: meta.composer.trim(),
-          font: 'uiMedium',
-          fontSize: 15,
-          color: BLACK,
-          align: 'right',
-        });
-        rightMetaY += 17;
-      }
-      if (meta.arranger.trim()) {
-        const arrLabel = meta.arranger.trim().toLowerCase().startsWith('arr')
-          ? meta.arranger.trim()
-          : `arr. ${meta.arranger.trim()}`;
-        primitives.push({
-          type: 'text',
-          x: rightEdge,
-          y: rightMetaY,
-          text: arrLabel,
-          font: 'uiRegular',
-          fontSize: 13.5,
-          color: MUTED,
-          align: 'right',
-        });
-        rightMetaY += 15;
-      }
-      if (meta.version?.trim()) {
-        primitives.push({
-          type: 'text',
-          x: rightEdge,
-          y: rightMetaY,
-          text: meta.version.trim(),
-          font: 'uiRegular',
-          fontSize: 12.5,
-          color: MUTED,
+          y: cursorY + rLine.yOffset,
+          text: rLine.text,
+          font: rLine.font,
+          fontSize: rLine.fontSize,
+          color: rLine.color,
           align: 'right',
         });
       }
@@ -956,12 +1085,18 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         const barRightX = barX + barWidth;
         runningX = barRightX;
 
-        if (m.volta !== undefined) {
-          if (activeVolta !== m.volta || activeVoltaLabel !== m.voltaLabel) {
+        const mVoltas = getMeasureVoltas(m);
+        const hasVolta = mVoltas.length > 0;
+        const mVoltaLabel = hasVolta ? formatVoltaLabel(mVoltas, m.voltaLabel) : undefined;
+        const sectionBadgeW = m.section ? (m.section.length > 1 ? 23 : 18) : 0;
+        const voltaOriginX = m.section ? barX + sectionBadgeW + 3.5 : barX;
+
+        if (hasVolta) {
+          if (activeVolta !== mVoltas[0] || activeVoltaLabel !== mVoltaLabel) {
             flushVolta(barX);
-            activeVolta = m.volta;
-            activeVoltaLabel = m.voltaLabel;
-            voltaStartX = barX;
+            activeVolta = mVoltas[0];
+            activeVoltaLabel = mVoltaLabel;
+            voltaStartX = voltaOriginX;
           }
         } else if (activeVolta !== undefined) {
           if (
@@ -1025,8 +1160,9 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         // Track right edge of left-side above-staff symbols (section badge, volta label, Segno/Coda)
         // so above-staff text stays on the exact same baseline and shifts cleanly to the right!
         let aboveSymbolClearX = barX;
-        if (m.volta !== undefined) {
-          aboveSymbolClearX = Math.max(aboveSymbolClearX, barX + 21);
+        const voltaLabelW = hasVolta ? estimateTextWidth(mVoltaLabel ?? '', 13, 'uiSemiBold') : 0;
+        if (hasVolta) {
+          aboveSymbolClearX = Math.max(aboveSymbolClearX, voltaOriginX + 5.5 + voltaLabelW + 4.5);
         }
 
         if (m.section) {
@@ -1083,10 +1219,10 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         if (m.navMarkers && m.navMarkers.length > 0) {
           let labelRightX = barRightX - 2;
           let belowRightX = barRightX - 2;
-          const hasVoltaAtStart = m.volta !== undefined;
+          const hasVoltaAtStart = hasVolta;
           let leftMarkerX = m.section ? barX + 29 : barX + 9;
           if (hasVoltaAtStart) {
-            leftMarkerX = Math.max(leftMarkerX, m.section ? barX + 40 : barX + 27);
+            leftMarkerX = Math.max(leftMarkerX, voltaOriginX + 5.5 + voltaLabelW + 10);
           }
           const jumpPos = m.navJumpPosition ?? 'above';
           for (const marker of m.navMarkers) {

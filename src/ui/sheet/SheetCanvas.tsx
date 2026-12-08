@@ -644,12 +644,14 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         ] ?? activeInlineBox.slots[0];
       const rawAnnX = slotTarget ? slotTarget.x : activeInlineBox.x + 4;
       let clearX = activeInlineBox.x;
-      if (m?.volta !== undefined) {
-        clearX = Math.max(clearX, activeInlineBox.x + 18.5);
-      }
       if (m?.section) {
-        const badgeW = m.section.length > 1 ? 18 : 14.5;
-        clearX = Math.max(clearX, activeInlineBox.x - 1 + badgeW + 4);
+        const badgeW = m.section.length > 1 ? 23 : 18;
+        clearX = Math.max(clearX, activeInlineBox.x - 1 + badgeW + 4.5);
+      }
+      if (m?.volta !== undefined || (m?.voltas && m.voltas.length > 0)) {
+        const voltaOrigin = m.section ? activeInlineBox.x + (m.section.length > 1 ? 23 : 18) + 3.5 : activeInlineBox.x;
+        const voltaCount = m.voltas && m.voltas.length > 0 ? m.voltas.length : 1;
+        clearX = Math.max(clearX, voltaOrigin + 18.5 + (voltaCount - 1) * 12);
       }
       if (m?.navMarkers?.includes('segno') || m?.navMarkers?.includes('coda')) {
         const leftMarkerX = m.section ? activeInlineBox.x + 24 : activeInlineBox.x + 7;
@@ -680,8 +682,12 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         ] ?? activeSecBox.slots[0];
       const rawSecX = slotTarget ? slotTarget.x : activeSecBox.x + 4;
       let clearX = activeSecBox.x;
-      if (m?.volta !== undefined) clearX = Math.max(clearX, activeSecBox.x + 18.5);
-      if (m?.section) clearX = Math.max(clearX, activeSecBox.x - 1 + (m.section.length > 1 ? 18 : 14.5) + 4);
+      if (m?.section) clearX = Math.max(clearX, activeSecBox.x - 1 + (m.section.length > 1 ? 23 : 18) + 4.5);
+      if (m?.volta !== undefined || (m?.voltas && m.voltas.length > 0)) {
+        const voltaOrigin = m.section ? activeSecBox.x + (m.section.length > 1 ? 23 : 18) + 3.5 : activeSecBox.x;
+        const voltaCount = m.voltas && m.voltas.length > 0 ? m.voltas.length : 1;
+        clearX = Math.max(clearX, voltaOrigin + 18.5 + (voltaCount - 1) * 12);
+      }
       const secX = Math.max(rawSecX, clearX);
       secLeftPct = (secX / page.width) * 100;
       secTopPct = ((activeSecBox.y - 2) / page.height) * 100;

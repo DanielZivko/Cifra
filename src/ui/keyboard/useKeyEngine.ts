@@ -13,6 +13,21 @@ const SECTION_CODE_MAP: Record<string, string> = {
   KeyV: 'V',
 };
 
+const VOLTA_CODE_MAP: Record<string, 1 | 2 | 3 | 4 | 5 | 6> = {
+  Digit1: 1,
+  Digit2: 2,
+  Digit3: 3,
+  Digit4: 4,
+  Digit5: 5,
+  Digit6: 6,
+  Numpad1: 1,
+  Numpad2: 2,
+  Numpad3: 3,
+  Numpad4: 4,
+  Numpad5: 5,
+  Numpad6: 6,
+};
+
 const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
 function isInputFocused(target: EventTarget | null): boolean {
@@ -187,13 +202,20 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         return;
       }
 
-      // Alt/Option + Letter (I, A, B, C, D, E): Section Markers + Smart Section Paste!
-      // Uses e.code to prevent macOS Option dead-keys (å, ∫, ç, ∂, ´)
+      // Alt/Option + Letter (I, A, B, C, D, E, V): Section Markers + Smart Section Paste!
+      // Alt/Option + Digit (1..6): Toggle Volta Endings (supports grouped voltas like 1. 2. 3.)!
+      // Uses e.code to prevent macOS Option dead-keys (å, ∫, ç, ∂, ´, ¡, ™, £, ¢, ∞, §)
       if (e.altKey && !mod && !e.shiftKey) {
         const secLabel = SECTION_CODE_MAP[e.code];
         if (secLabel) {
           e.preventDefault();
           store.triggerSectionMarker(secLabel);
+          return;
+        }
+        const voltaNum = VOLTA_CODE_MAP[e.code];
+        if (voltaNum) {
+          e.preventDefault();
+          store.setMeasureVolta(store.cursor.measureIndex, voltaNum);
           return;
         }
       }

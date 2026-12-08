@@ -59,8 +59,10 @@ import {
 } from '../core/patterns/patternEngine';
 import {
   getFormRealBarStats,
+  getMeasureVoltas,
   materializeLinearMeasures,
   unrollForm,
+  type VoltaNum,
 } from '../core/patterns/formUnroller';
 import {
   formatNavJumpText,
@@ -333,7 +335,7 @@ interface CifraStoreState {
   setMeasureLeftBarline: (measureIndex: number, barline: LeftBarline) => void;
   setMeasureRightBarline: (measureIndex: number, barline: RightBarline) => void;
   setMeasureRepeatEnd: (measureIndex: number, repeatCount: number | null) => void;
-  setMeasureVolta: (measureIndex: number, volta: 1 | 2 | 3 | 4 | undefined) => void;
+  setMeasureVolta: (measureIndex: number, volta: VoltaNum | undefined) => void;
   toggleMeasureNavMarker: (measureIndex: number, marker: NavMarker) => void;
   setMeasureNavJump: (
     measureIndex: number,
@@ -2510,7 +2512,29 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       commitSongChange((draft) => {
         const m = draft.measures[measureIndex];
         if (!m) return;
-        m.volta = m.volta === volta ? undefined : volta;
+        if (volta === undefined) {
+          m.volta = undefined;
+          m.voltas = undefined;
+          m.voltaLabel = undefined;
+          return;
+        }
+        const current = getMeasureVoltas(m);
+        const next: VoltaNum[] = current.includes(volta)
+          ? current.filter((v) => v !== volta)
+          : [...current, volta].sort((a, b) => a - b);
+        if (next.length === 0) {
+          m.volta = undefined;
+          m.voltas = undefined;
+          m.voltaLabel = undefined;
+        } else if (next.length === 1) {
+          m.volta = next[0];
+          m.voltas = undefined;
+          m.voltaLabel = undefined;
+        } else {
+          m.volta = next[0];
+          m.voltas = next;
+          m.voltaLabel = undefined;
+        }
       });
     },
 
