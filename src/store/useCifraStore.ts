@@ -37,8 +37,8 @@ import {
   computeKeyTransposition,
   getSongWrittenKey,
   parseKeyLabel,
-  toggleEnharmonicChord,
-  transposeChord,
+  toggleEnharmonicMeasuresInPlace,
+  transposeMeasuresInPlace,
 } from '../core/chord/chordEngine';
 import {
   parseCifraBundle,
@@ -3199,16 +3199,13 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const { semitones, preferFlat } = computeKeyTransposition(current.label, parsedTarget.label);
       commitSongChange((draft) => {
         if (semitones !== 0) {
-          for (const m of draft.measures) {
-            m.slots.forEach((s) => {
-              if (s.rawText.trim()) {
-                s.rawText = transposeChord(s.rawText, semitones, preferFlat);
-              }
-              if (s.secondaryChord?.trim()) {
-                s.secondaryChord = transposeChord(s.secondaryChord, semitones, preferFlat);
-              }
-            });
-          }
+          transposeMeasuresInPlace(
+            draft.measures,
+            0,
+            draft.measures.length - 1,
+            semitones,
+            preferFlat,
+          );
         }
         draft.meta.key = parsedTarget.label;
       });
@@ -3220,18 +3217,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       commitSongChange((draft) => {
         const start = sel ? sel.startMeasure : 0;
         const end = sel ? sel.endMeasure : draft.measures.length - 1;
-        for (let i = start; i <= end; i++) {
-          const m = draft.measures[i];
-          if (!m) continue;
-          m.slots.forEach((s) => {
-            if (s.rawText.trim()) {
-              s.rawText = transposeChord(s.rawText, semitones, preferFlat);
-            }
-            if (s.secondaryChord?.trim()) {
-              s.secondaryChord = transposeChord(s.secondaryChord, semitones, preferFlat);
-            }
-          });
-        }
+        transposeMeasuresInPlace(draft.measures, start, end, semitones, preferFlat);
         if (!sel && draft.meta.key) {
           const parsed = parseKeyLabel(draft.meta.key);
           const nextIdx = (((parsed.semitone + semitones) % 12) + 12) % 12;
@@ -3247,18 +3233,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       commitSongChange((draft) => {
         const start = sel ? sel.startMeasure : 0;
         const end = sel ? sel.endMeasure : draft.measures.length - 1;
-        for (let i = start; i <= end; i++) {
-          const m = draft.measures[i];
-          if (!m) continue;
-          m.slots.forEach((s) => {
-            if (s.rawText.trim()) {
-              s.rawText = toggleEnharmonicChord(s.rawText);
-            }
-            if (s.secondaryChord?.trim()) {
-              s.secondaryChord = toggleEnharmonicChord(s.secondaryChord);
-            }
-          });
-        }
+        toggleEnharmonicMeasuresInPlace(draft.measures, start, end);
       });
       get().showToast('Enarmonia alternada (# ↔ ♭)');
     },

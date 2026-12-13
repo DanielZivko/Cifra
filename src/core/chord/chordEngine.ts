@@ -59,6 +59,10 @@ const NOTE_TO_SEMITONE: Record<string, number> = {
 const SHARP_NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 const FLAT_NOTES = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
 
+const DIATONIC_LETTERS = ['C', 'D', 'E', 'F', 'G', 'A', 'B'] as const;
+const DIATONIC_SEMITONES = [0, 2, 4, 5, 7, 9, 11] as const;
+const AVOID_WHITE_ENHARMONICS = new Set(['E#', 'B#', 'Fb', 'Cb']);
+
 const ENHARMONIC_SWAP: Record<string, string> = {
   'C#': 'Db',
   Db: 'C#',
@@ -398,10 +402,93 @@ function transposeNoteName(
   return preferFlat ? FLAT_NOTES[target] : SHARP_NOTES[target];
 }
 
+function spellDiatonicInterval(
+  rootLetter: string,
+  targetSemitone: number,
+  degreeOffset: number,
+): string | null {
+  const rootIdx = DIATONIC_LETTERS.indexOf(rootLetter as (typeof DIATONIC_LETTERS)[number]);
+  if (rootIdx < 0) return null;
+  const targetIdx = (rootIdx + degreeOffset) % 7;
+  const targetLetter = DIATONIC_LETTERS[targetIdx];
+  const naturalSemi = DIATONIC_SEMITONES[targetIdx];
+  const diff = (targetSemitone - naturalSemi + 12) % 12;
+
+  let spelled: string | null = null;
+  if (diff === 0) spelled = targetLetter;
+  else if (diff === 1) spelled = `${targetLetter}#`;
+  else if (diff === 11) spelled = `${targetLetter}b`;
+  else return null; // Reject double-accidentals (## / bb)
+
+  // Avoid impractical white-key enharmonics (E#, B#, Fb, Cb) on lead sheets
+  if (AVOID_WHITE_ENHARMONICS.has(spelled)) return null;
+  return spelled;
+}
+
+/**
+ * Spells a transposed slash-bass note harmonically relative to the transposed chord root
+ * whenever the bass is a 3rd, 5th, or 7th of the chord (e.g. B/D# instead of B/Eb,
+ * A/C# instead of A/Db, Cm/Eb instead of Cm/D#, C/Bb instead of C/A#, B/F# instead of B/Gb).
+ * Non-chord-tone basses (2nd, 4th, 6th, etc.) fall back to the target key's `preferFlat`.
+ */
+function spellBassRelativeToChord(
+  newRoot: string,
+  quality: string,
+  bassSemitone: number,
+  preferFlat: boolean,
+): string {
+  const rootSemi = NOTE_TO_SEMITONE[newRoot];
+  const rootLetter = newRoot[0];
+  if (rootSemi === undefined || !rootLetter) {
+    return preferFlat ? FLAT_NOTES[bassSemitone] : SHARP_NOTES[bassSemitone];
+  }
+
+  const interval = (bassSemitone - rootSemi + 12) % 12;
+  const q = quality.trim();
+  const hq = classifyChordQuality(q);
+  const hasFlat5 = hq === 'half-dim' || hq === 'dim' || /(?:[b♭-]5|5[b♭-])/.test(q);
+  const hasSharp5 = /^(?:\+|aug)/i.test(q) || /[#♯+]5|5[#♯+]/.test(q);
+  const isSus = /sus/i.test(q);
+
+  let degreeOffset: number | null = null;
+
+  // 3rd of the chord (major 3rd on major/dominant; minor 3rd on minor/half-dim/dim)
+  if (interval === 4 && (hq === 'major' || hq === 'dominant') && !isSus) {
+    degreeOffset = 2;
+  } else if (interval === 3 && (hq === 'minor' || hq === 'half-dim' || hq === 'dim')) {
+    degreeOffset = 2;
+  }
+  // 5th of the chord (perfect 5th, diminished 5th on b5/ø/°, augmented 5th on +/#5)
+  else if (interval === 7 && !hasFlat5 && !hasSharp5) {
+    degreeOffset = 4;
+  } else if (interval === 6 && hasFlat5) {
+    degreeOffset = 4;
+  } else if (interval === 8 && hasSharp5) {
+    degreeOffset = 4;
+  }
+  // 7th of the chord (minor 7th or major 7th)
+  else if (interval === 10 || interval === 11) {
+    degreeOffset = 6;
+  }
+
+  if (degreeOffset !== null) {
+    const diatonic = spellDiatonicInterval(rootLetter, bassSemitone, degreeOffset);
+    if (diatonic) return diatonic;
+  }
+
+  return preferFlat ? FLAT_NOTES[bassSemitone] : SHARP_NOTES[bassSemitone];
+}
+
+export interface ChordContext {
+  root: string;
+  quality: string;
+}
+
 export function transposeChord(
   rawInput: string,
   semitones: number,
   preferFlat = false,
+  contextChord?: ChordContext,
 ): string {
   if (semitones === 0 || !rawInput.trim()) return rawInput;
   const parsed = parseChord(rawInput);
@@ -409,12 +496,22 @@ export function transposeChord(
 
   if (parsed.isEmptyRoot) {
     if (!parsed.bassRoot) return rawInput;
-    const newBass = transposeNoteName(
-      parsed.bassRoot,
-      parsed.bassAccidental ?? '',
-      semitones,
-      preferFlat,
-    );
+    const bassKey = `${parsed.bassRoot}${parsed.bassAccidental ?? ''}`;
+    const origBassSemi = NOTE_TO_SEMITONE[bassKey];
+    const newBass =
+      contextChord && origBassSemi !== undefined
+        ? spellBassRelativeToChord(
+            contextChord.root,
+            contextChord.quality,
+            (((origBassSemi + semitones) % 12) + 12) % 12,
+            preferFlat,
+          )
+        : transposeNoteName(
+            parsed.bassRoot,
+            parsed.bassAccidental ?? '',
+            semitones,
+            preferFlat,
+          );
     return `w/${newBass}`;
   }
 
@@ -422,18 +519,28 @@ export function transposeChord(
   const newRoot = transposeNoteName(parsed.root, parsed.accidental ?? '', semitones, preferFlat);
   let result = `${newRoot}${parsed.quality ?? ''}`;
   if (parsed.bassRoot) {
-    const newBass = transposeNoteName(
-      parsed.bassRoot,
-      parsed.bassAccidental ?? '',
-      semitones,
-      preferFlat,
-    );
+    const bassKey = `${parsed.bassRoot}${parsed.bassAccidental ?? ''}`;
+    const origBassSemi = NOTE_TO_SEMITONE[bassKey];
+    const newBass =
+      origBassSemi !== undefined
+        ? spellBassRelativeToChord(
+            newRoot,
+            parsed.quality ?? '',
+            (((origBassSemi + semitones) % 12) + 12) % 12,
+            preferFlat,
+          )
+        : transposeNoteName(
+            parsed.bassRoot,
+            parsed.bassAccidental ?? '',
+            semitones,
+            preferFlat,
+          );
     result += `/${newBass}`;
   }
   return result;
 }
 
-export function toggleEnharmonicChord(rawInput: string): string {
+export function toggleEnharmonicChord(rawInput: string, contextChord?: ChordContext): string {
   const parsed = parseChord(rawInput);
   if (!parsed.isChord) return rawInput;
 
@@ -444,15 +551,141 @@ export function toggleEnharmonicChord(rawInput: string): string {
 
   if (parsed.isEmptyRoot) {
     if (!parsed.bassRoot) return rawInput;
+    const bassKey = `${parsed.bassRoot}${parsed.bassAccidental ?? ''}`;
+    const bassSemi = NOTE_TO_SEMITONE[bassKey];
+    if (contextChord && bassSemi !== undefined) {
+      const swappedBass = swap(parsed.bassRoot, parsed.bassAccidental ?? '');
+      const preferSwappedFlat = swappedBass.endsWith('b');
+      return `w/${spellBassRelativeToChord(
+        contextChord.root,
+        contextChord.quality,
+        bassSemi,
+        preferSwappedFlat,
+      )}`;
+    }
     return `w/${swap(parsed.bassRoot, parsed.bassAccidental ?? '')}`;
   }
 
   if (!parsed.root) return rawInput;
-  let result = `${swap(parsed.root, parsed.accidental ?? '')}${parsed.quality ?? ''}`;
+  const newRoot = swap(parsed.root, parsed.accidental ?? '');
+  let result = `${newRoot}${parsed.quality ?? ''}`;
   if (parsed.bassRoot) {
-    result += `/${swap(parsed.bassRoot, parsed.bassAccidental ?? '')}`;
+    const bassKey = `${parsed.bassRoot}${parsed.bassAccidental ?? ''}`;
+    const bassSemi = NOTE_TO_SEMITONE[bassKey];
+    if (bassSemi !== undefined) {
+      const swappedBass = swap(parsed.bassRoot, parsed.bassAccidental ?? '');
+      const preferSwappedFlat = swappedBass.endsWith('b');
+      const newBass = spellBassRelativeToChord(
+        newRoot,
+        parsed.quality ?? '',
+        bassSemi,
+        preferSwappedFlat,
+      );
+      result += `/${newBass}`;
+    } else {
+      result += `/${swap(parsed.bassRoot, parsed.bassAccidental ?? '')}`;
+    }
   }
   return result;
+}
+
+function extractChordContext(rawInput: string): ChordContext | undefined {
+  const parsed = parseChord(rawInput);
+  if (parsed.isNoChord) return undefined;
+  if (parsed.isChord && !parsed.isEmptyRoot && parsed.root) {
+    return {
+      root: `${parsed.root}${parsed.accidental ?? ''}`,
+      quality: parsed.quality ?? '',
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Transposes a contiguous measure range in-place while tracking the sounding chord context
+ * so slash-only bass slots (e.g. `C   w/E` -> `B   w/D#`) also spell harmonically!
+ */
+export function transposeMeasuresInPlace(
+  measures: Measure[],
+  startMeasure: number,
+  endMeasure: number,
+  semitones: number,
+  preferFlat = false,
+): void {
+  if (semitones === 0) return;
+  let activeContext: ChordContext | undefined;
+
+  for (let i = startMeasure; i <= endMeasure; i++) {
+    const m = measures[i];
+    if (!m) continue;
+    for (const s of m.slots) {
+      if (s.rawText.trim()) {
+        const nextRaw = transposeChord(s.rawText, semitones, preferFlat, activeContext);
+        s.rawText = nextRaw;
+        const parsedNext = parseChord(nextRaw);
+        if (parsedNext.isNoChord) {
+          activeContext = undefined;
+        } else if (parsedNext.isChord && !parsedNext.isEmptyRoot && parsedNext.root) {
+          activeContext = extractChordContext(nextRaw);
+        }
+      }
+      if (s.secondaryChord?.trim()) {
+        s.secondaryChord = transposeChord(s.secondaryChord, semitones, preferFlat, activeContext);
+      }
+    }
+  }
+}
+
+/**
+ * Toggles enharmonic spelling (# <-> b) across a contiguous measure range in-place while
+ * keeping chord-tone slash basses (3rd, 5th, 7th) harmonically consistent (e.g. B/D#, A/C#).
+ */
+export function toggleEnharmonicMeasuresInPlace(
+  measures: Measure[],
+  startMeasure: number,
+  endMeasure: number,
+): void {
+  let activeContext: ChordContext | undefined;
+
+  // Seed context from preceding chord before startMeasure so toggling enharmonic
+  // on a selected measure starting with a slash-only bass (e.g. `w/Eb`) respects the sounding chord
+  for (let i = startMeasure - 1; i >= 0 && !activeContext; i--) {
+    const prevM = measures[i];
+    if (!prevM) continue;
+    for (let sIdx = prevM.slots.length - 1; sIdx >= 0; sIdx--) {
+      const txt = prevM.slots[sIdx].rawText.trim();
+      if (!txt) continue;
+      const p = parseChord(txt);
+      if (p.isNoChord) {
+        i = -1;
+        break;
+      }
+      if (p.isChord && !p.isEmptyRoot && p.root) {
+        activeContext = extractChordContext(txt);
+        break;
+      }
+    }
+  }
+
+  for (let i = startMeasure; i <= endMeasure; i++) {
+    const m = measures[i];
+    if (!m) continue;
+    for (const s of m.slots) {
+      if (s.rawText.trim()) {
+        const nextRaw = toggleEnharmonicChord(s.rawText, activeContext);
+        s.rawText = nextRaw;
+        const parsedNext = parseChord(nextRaw);
+        if (parsedNext.isNoChord) {
+          activeContext = undefined;
+        } else if (parsedNext.isChord && !parsedNext.isEmptyRoot && parsedNext.root) {
+          activeContext = extractChordContext(nextRaw);
+        }
+      }
+      if (s.secondaryChord?.trim()) {
+        s.secondaryChord = toggleEnharmonicChord(s.secondaryChord, activeContext);
+      }
+    }
+  }
 }
 
 export function chordFingerprint(rawInput: string): string {
@@ -778,6 +1011,8 @@ export function transposeSongForView(
   preferFlat = false,
 ): SongDocument {
   if (semitones === 0) return song;
+  let activeContext: ChordContext | undefined;
+
   return {
     ...song,
     measures: song.measures.map((m) => ({
@@ -786,12 +1021,26 @@ export function transposeSongForView(
         const hasMain = s.rawText.trim().length > 0;
         const hasSec = Boolean(s.secondaryChord?.trim());
         if (!hasMain && !hasSec) return s;
+
+        const nextRaw = hasMain
+          ? transposeChord(s.rawText, semitones, preferFlat, activeContext)
+          : s.rawText;
+        if (hasMain) {
+          const parsedNext = parseChord(nextRaw);
+          if (parsedNext.isNoChord) {
+            activeContext = undefined;
+          } else if (parsedNext.isChord && !parsedNext.isEmptyRoot && parsedNext.root) {
+            activeContext = extractChordContext(nextRaw);
+          }
+        }
+        const nextSec = hasSec
+          ? transposeChord(s.secondaryChord!, semitones, preferFlat, activeContext)
+          : s.secondaryChord;
+
         return {
           ...s,
-          rawText: hasMain ? transposeChord(s.rawText, semitones, preferFlat) : s.rawText,
-          secondaryChord: hasSec
-            ? transposeChord(s.secondaryChord!, semitones, preferFlat)
-            : s.secondaryChord,
+          rawText: nextRaw,
+          secondaryChord: nextSec,
         };
       }),
     })),

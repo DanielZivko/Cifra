@@ -7,7 +7,9 @@ import {
   getSongWrittenKey,
   parseChord,
   toggleEnharmonicChord,
+  toggleEnharmonicMeasuresInPlace,
   transposeChord,
+  transposeMeasuresInPlace,
 } from '../src/core/chord/chordEngine';
 import { createEmptyMeasure, createNewSong, makeMeasure } from '../src/core/model/defaults';
 
@@ -229,6 +231,76 @@ describe('chordEngine', () => {
       bassRoot: 'F',
       bassAccidental: '♯',
     });
+  });
+
+  it('spells transposed slash basses harmonically by 3rd, 5th, or 7th interval relative to chord root (never B/Eb or A/Db)', () => {
+    // Major 3rd in flat-preferring keys (e.g. Gb / Db / F major): must spell B/D#, A/C#, E/G#, D/F#, F#/A#
+    expect(transposeChord('C/E', -1, true)).toBe('B/D#');
+    expect(transposeChord('C7/E', -1, true)).toBe('B7/D#');
+    expect(transposeChord('Bb/D', -1, true)).toBe('A/C#');
+    expect(transposeChord('F/A', -1, true)).toBe('E/G#');
+    expect(transposeChord('Eb7/G', -1, true)).toBe('D7/F#');
+    expect(transposeChord('G/B', -1, false)).toBe('F#/A#');
+
+    // Minor 3rd even in sharp-preferring keys: must spell Cm/Eb, Fm/Ab, Gm/Bb, Bbm/Db
+    expect(transposeChord('Bm/D', 1, false)).toBe('Cm/Eb');
+    expect(transposeChord('Em/G', 1, false)).toBe('Fm/Ab');
+    expect(transposeChord('F#m/A', 1, false)).toBe('Gm/Bb');
+    expect(transposeChord('Am/C', 1, true)).toBe('Bbm/Db');
+
+    // 5th (perfect, diminished on ø/b5, augmented on +/#5)
+    expect(transposeChord('C/G', -1, true)).toBe('B/F#');
+    expect(transposeChord('C/G', 1, true)).toBe('Db/Ab');
+    expect(transposeChord('Bø/F', 1, false)).toBe('Cø/Gb');
+    expect(transposeChord('B+/G', 1, true)).toBe('C+/G#');
+
+    // 7th (major 7th descending clichés in flat keys, minor 7th in sharp keys)
+    expect(transposeChord('Bbm/A', -1, true)).toBe('Am/G#');
+    expect(transposeChord('Ebm/D', -1, true)).toBe('Dm/C#');
+    expect(transposeChord('Abm/G', -1, true)).toBe('Gm/F#');
+    expect(transposeChord('B/A', 1, false)).toBe('C/Bb');
+    expect(transposeChord('E7/D', 1, false)).toBe('F7/Eb');
+    expect(transposeChord('A7/G', 1, true)).toBe('Bb7/Ab');
+    expect(transposeChord('A7/G', 1, false)).toBe('A#7/G#');
+
+    // Impractical white-key enharmonics (E#, B#, Fb, Cb) fall back cleanly to natural notes
+    expect(transposeChord('C/E', 1, false)).toBe('C#/F');
+    expect(transposeChord('G/B', 1, false)).toBe('G#/C');
+
+    // Non-chord-tone bass (e.g. 2nd/4th) follows key's preferFlat normally
+    expect(transposeChord('C/D', 1, true)).toBe('Db/Eb');
+    expect(transposeChord('C/D', 1, false)).toBe('C#/D#');
+
+    // Manual input without transposition (semitones = 0) or direct rendering is never altered
+    expect(transposeChord('B/Eb', 0, true)).toBe('B/Eb');
+    expect(formatChordForRender('A/Db', 'ireal')).toMatchObject({
+      root: 'A',
+      bassRoot: 'D',
+      bassAccidental: '♭',
+    });
+
+    // toggleEnharmonicChord (Toolbar "Alternar Enarmonia") must preserve/fix 3rd/5th/7th bass spelling
+    expect(toggleEnharmonicChord('B/D#')).toBe('B/D#');
+    expect(toggleEnharmonicChord('B/Eb')).toBe('B/D#');
+    expect(toggleEnharmonicChord('A/C#')).toBe('A/C#');
+    expect(toggleEnharmonicChord('A/Db')).toBe('A/C#');
+    expect(toggleEnharmonicChord('F#/A#')).toBe('Gb/Bb');
+    expect(toggleEnharmonicChord('Gb/Bb')).toBe('F#/A#');
+    expect(toggleEnharmonicChord('C/F#')).toBe('C/Gb');
+
+    // Measure-range transpose & enharmonic toggle also handle slash-only basses (w/E, w/D)
+    const ts44 = { beats: 4, beatType: 4 };
+    const prog = [
+      makeMeasure(['C', 'w/E'], ts44),
+      makeMeasure(['Bb', 'w/D'], ts44),
+      makeMeasure(['F#', 'B/D#'], ts44),
+    ];
+    transposeMeasuresInPlace(prog, 0, 1, -1, true);
+    expect(prog[0].slots.slice(0, 2).map((s) => s.rawText)).toEqual(['B', 'w/D#']);
+    expect(prog[1].slots.slice(0, 2).map((s) => s.rawText)).toEqual(['A', 'w/C#']);
+
+    toggleEnharmonicMeasuresInPlace(prog, 2, 2);
+    expect(prog[2].slots.slice(0, 2).map((s) => s.rawText)).toEqual(['Gb', 'B/D#']);
   });
 
   it('never throws on arbitrary Unicode or symbols', () => {
