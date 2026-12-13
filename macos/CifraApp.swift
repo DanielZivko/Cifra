@@ -175,8 +175,11 @@ final class CifraLocalServer {
 
     private func handleClient(_ fd: Int32) {
         defer { Darwin.close(fd) }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 15, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         guard let req = readAllRequest(fd) else { return }
         if req.method == "OPTIONS" {
@@ -1001,6 +1004,7 @@ final class CifraAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKN
     var server: CifraLocalServer!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
         NSApp.setActivationPolicy(.regular)
 
         let webRoot: URL
@@ -1068,6 +1072,11 @@ final class CifraAppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKN
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return true
+    }
+
+    // Automatically recover if macOS WKWebView's WebContent process terminates under media/RAM pressure
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.reload()
     }
 
     // Native macOS file picker for Local Audio (MP3/WAV) & Import MusicXML!

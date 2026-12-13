@@ -36,6 +36,8 @@ export interface SyncCycleInput {
   accountEmail: string;
   now?: number;
   onProgress?: (progress: SyncProgress) => void;
+  /** When true, keep Drive audio file references (`driveAudioFileId`, etc.) during hashing & upload */
+  includeDriveAudioRefs?: boolean;
 }
 
 export interface SyncCycleResult {
@@ -56,12 +58,46 @@ export interface SyncCycleResult {
 /**
  * Strips device-local audio blob references before hashing or uploading to Google Drive,
  * while preserving YouTube/Spotify URLs, videoId, and beatSync maps!
+ *
+ * When `includeDriveAudioRefs` is true (opt-in audio sync enabled), preserves `driveAudio*`
+ * references (and `localFileName` when backed by Drive) so other devices can download the
+ * synced audio on demand.
  */
-export function stripLocalOnlyAudio(song: SongDocument): SongDocument {
+export function stripLocalOnlyAudio(
+  song: SongDocument,
+  includeDriveAudioRefs = false,
+): SongDocument {
+  if (!song.audio) return song;
+  const hasDriveFields = Boolean(
+    song.audio.driveAudioFileId ||
+      song.audio.driveAudioFileName ||
+      song.audio.driveAudioMimeType ||
+      song.audio.driveAudioSizeBytes !== undefined,
+  );
+  if (song.audio.sourceType !== 'local' && (includeDriveAudioRefs || !hasDriveFields)) {
+    return song;
+  }
+
   const cloned = JSON.parse(JSON.stringify(song)) as SongDocument;
-  if (cloned.audio?.sourceType === 'local') {
-    const { localAudioId: _id, localFileName: _fn, ...rest } = cloned.audio;
-    if (
+  if (!cloned.audio) return cloned;
+
+  if (!includeDriveAudioRefs) {
+    delete cloned.audio.driveAudioFileId;
+    delete cloned.audio.driveAudioFileName;
+    delete cloned.audio.driveAudioMimeType;
+    delete cloned.audio.driveAudioSizeBytes;
+  }
+
+  if (cloned.audio.sourceType === 'local') {
+    const { localAudioId: _id, localFileName, ...rest } = cloned.audio;
+    if (includeDriveAudioRefs && rest.driveAudioFileId) {
+      cloned.audio = {
+        ...rest,
+        sourceType: 'local',
+        url: localFileName || rest.driveAudioFileName || '',
+        ...(localFileName ? { localFileName } : {}),
+      };
+    } else if (
       rest.syncMap &&
       (rest.syncMap.timestampsMs?.length > 0 || rest.syncMap.anchorUnrolledIndex > 0)
     ) {
@@ -76,7 +112,7 @@ export function stripLocalOnlyAudio(song: SongDocument): SongDocument {
 /**
  * When downloading an updated song from Drive onto a device that already has a local MP3/WAV
  * attached to that song, preserve the device-local audio reference unless the remote song
- * explicitly attached a YouTube/external audio URL.
+ * explicitly attached a YouTube/external audio URL or a newer Drive audio file.
  */
 export function preserveLocalAudioOnMerge(
   remoteSong: SongDocument,
@@ -87,9 +123,22 @@ export function preserveLocalAudioOnMerge(
   if (localAudio?.sourceType === 'local' && localAudio.localAudioId) {
     const remoteHasExternal =
       Boolean(merged.audio && merged.audio.sourceType !== 'local' && merged.audio.url);
-    if (!remoteHasExternal) {
+    const remoteHasDifferentDriveAudio = Boolean(
+      merged.audio?.driveAudioFileId &&
+        localAudio.driveAudioFileId &&
+        merged.audio.driveAudioFileId !== localAudio.driveAudioFileId,
+    );
+    if (!remoteHasExternal && !remoteHasDifferentDriveAudio) {
       merged.audio = {
         ...localAudio,
+        ...(merged.audio?.driveAudioFileId
+          ? {
+              driveAudioFileId: merged.audio.driveAudioFileId,
+              driveAudioFileName: merged.audio.driveAudioFileName,
+              driveAudioMimeType: merged.audio.driveAudioMimeType,
+              driveAudioSizeBytes: merged.audio.driveAudioSizeBytes,
+            }
+          : {}),
         syncMap: merged.audio?.syncMap ?? localAudio.syncMap,
       };
     }
@@ -131,8 +180,11 @@ export function computeCanonicalHash(value: unknown): string {
   return `h64:${hex1}${hex2}`;
 }
 
-export function computeSongSyncHash(song: SongDocument): string {
-  const clean = stripLocalOnlyAudio(song);
+export function computeSongSyncHash(
+  song: SongDocument,
+  includeDriveAudioRefs = false,
+): string {
+  const clean = stripLocalOnlyAudio(song, includeDriveAudioRefs);
   // Ignore volatile timestamps/order when checking whether musical content actually differs
   const { updatedAt: _u, createdAt: _c, ...content } = clean;
   return computeCanonicalHash(content);
@@ -151,8 +203,11 @@ export function computeSetlistSyncHash(setlist: Setlist): string {
   return computeCanonicalHash(normalized);
 }
 
-export function serializeSongForDrive(song: SongDocument): string {
-  return serializeSongBundle(stripLocalOnlyAudio(song));
+export function serializeSongForDrive(
+  song: SongDocument,
+  includeDriveAudioRefs = false,
+): string {
+  return serializeSongBundle(stripLocalOnlyAudio(song, includeDriveAudioRefs));
 }
 
 export function parseSongFromDrive(rawText: string): SongDocument {
@@ -322,6 +377,7 @@ function mergeConcurrentSetlists(
 export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycleResult> {
   const now = input.now ?? Date.now();
   const { storage, syncState, accountEmail, onProgress } = input;
+  const includeDriveAudioRefs = Boolean(input.includeDriveAudioRefs);
 
   onProgress?.({ phase: 'checking', done: 0, total: 1 });
 
@@ -428,7 +484,7 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     const base = baseSongs[id];
     const localTomb = localTombstones[id]?.type === 'song' ? localTombstones[id] : undefined;
 
-    const localHash = local ? computeSongSyncHash(local) : null;
+    const localHash = local ? computeSongSyncHash(local, includeDriveAudioRefs) : null;
     const remoteActive = Boolean(remote && !remote.deletedAt);
     const remoteDeletedAt = remote?.deletedAt ?? null;
 
@@ -583,13 +639,13 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     existingFileId?: string,
   ): Promise<DriveManifestEntry> => {
     const fileName = buildSongDriveFileName(song.meta.title, song.id);
-    const json = serializeSongForDrive(song);
+    const json = serializeSongForDrive(song, includeDriveAudioRefs);
     const up = await storage.upsertJsonFile(layout.songsFolderId, existingFileId, fileName, json);
     const entry: DriveManifestEntry = {
       driveFileId: up.fileId,
       fileName: up.fileName,
       updatedAt: song.updatedAt || now,
-      contentHash: computeSongSyncHash(song),
+      contentHash: computeSongSyncHash(song, includeDriveAudioRefs),
       deletedAt: null,
     };
     nextManifestSongs[song.id] = entry;
@@ -628,7 +684,7 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
       finalSongsMap.set(merged.id, merged);
       deletedSongIds.delete(merged.id);
       nextSyncedSongs[merged.id] = {
-        contentHash: computeSongSyncHash(merged),
+        contentHash: computeSongSyncHash(merged, includeDriveAudioRefs),
         updatedAt: merged.updatedAt || action.remote.updatedAt,
         driveFileId: action.remote.driveFileId,
         fileName: action.remote.fileName,
@@ -653,7 +709,7 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
         loserBase.updatedAt || now,
       );
       const conflictCopy: SongDocument = {
-        ...JSON.parse(JSON.stringify(stripLocalOnlyAudio(loserBase))),
+        ...JSON.parse(JSON.stringify(stripLocalOnlyAudio(loserBase, includeDriveAudioRefs))),
         id: genId('song'),
         meta: {
           ...loserBase.meta,
@@ -671,7 +727,7 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
         await uploadSong(primary, action.remote.driveFileId);
       } else {
         nextSyncedSongs[primary.id] = {
-          contentHash: computeSongSyncHash(primary),
+          contentHash: computeSongSyncHash(primary, includeDriveAudioRefs),
           updatedAt: primary.updatedAt || action.remote.updatedAt,
           driveFileId: action.remote.driveFileId,
           fileName: action.remote.fileName,

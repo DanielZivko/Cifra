@@ -1,5 +1,17 @@
 import { useEffect, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { invokeDownloadYouTubeMp3, isTauriDesktop } from '../platform/tauriBridge';
+
+export function isYouTubeMp3DownloadSupported(): boolean {
+  try {
+    if (Capacitor.isNativePlatform()) {
+      return false;
+    }
+  } catch {
+    // Non-Capacitor environment
+  }
+  return true;
+}
 
 export type YtCacheState = 'idle' | 'downloading' | 'cached' | 'error';
 
@@ -58,6 +70,14 @@ export function ensureYouTubeMp3Cached(videoId: string): Promise<YtCacheResult> 
   const running = inFlightDownloads.get(videoId);
   if (running) {
     return running;
+  }
+
+  if (!isYouTubeMp3DownloadSupported()) {
+    const errMsg =
+      'Download direto de MP3 do YouTube não está disponível no Android/iOS. Vincule um arquivo MP3/WAV local (pasta) ou sincronize o áudio pelo Google Drive.';
+    cacheEntries.set(videoId, { status: 'error', error: errMsg });
+    notifyListeners();
+    return Promise.resolve({ ok: false, error: errMsg });
   }
 
   cacheEntries.set(videoId, { status: 'downloading' });

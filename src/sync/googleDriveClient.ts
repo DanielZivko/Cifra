@@ -6,7 +6,15 @@ import {
 export const DRIVE_ROOT_FOLDER_NAME = 'Cifra';
 export const DRIVE_SONGS_FOLDER_NAME = 'songs';
 export const DRIVE_SETLISTS_FOLDER_NAME = 'setlists';
+export const DRIVE_AUDIO_FOLDER_NAME = 'Audio';
 export const DRIVE_MANIFEST_FILENAME = 'sync-manifest.json';
+
+export interface DriveBinaryFileInfo {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  mimeType: string;
+}
 
 export interface DriveManifestEntry {
   driveFileId: string;
@@ -50,6 +58,20 @@ export interface DriveSyncStorage {
   ): Promise<{ fileId: string; fileName: string }>;
   downloadJsonFile(fileId: string): Promise<string>;
   trashFile(fileId: string): Promise<void>;
+  ensureAudioFolder?(rootFolderId: string, knownAudioFolderId?: string): Promise<string>;
+  findFileInFolderByName?(
+    parentFolderId: string,
+    fileName: string,
+  ): Promise<DriveBinaryFileInfo | null>;
+  listFilesInFolder?(parentFolderId: string): Promise<DriveBinaryFileInfo[]>;
+  upsertBinaryFile?(
+    parentFolderId: string,
+    existingFileId: string | undefined,
+    fileName: string,
+    mimeType: string,
+    bytes: ArrayBuffer,
+  ): Promise<DriveBinaryFileInfo>;
+  downloadBinaryFile?(fileId: string): Promise<ArrayBuffer>;
 }
 
 export class DriveApiError extends Error {
@@ -107,20 +129,65 @@ function escapeDriveQueryValue(val: string): string {
 export class GoogleDriveClient implements DriveSyncStorage {
   private getToken: (forceRefresh?: boolean) => Promise<string>;
   private fetchImpl?: typeof fetch;
+  private signal?: AbortSignal;
+  private requestTimeoutMs: number;
 
   constructor(
     getToken: (forceRefresh?: boolean) => Promise<string>,
     fetchImpl?: typeof fetch,
+    options?: { signal?: AbortSignal; requestTimeoutMs?: number },
   ) {
     this.getToken = getToken;
     this.fetchImpl = fetchImpl;
+    this.signal = options?.signal;
+    this.requestTimeoutMs = options?.requestTimeoutMs ?? 25_000;
   }
 
-  private execFetch(url: string, init: RequestInit): Promise<Response> {
-    if (!this.fetchImpl || this.fetchImpl === globalThis.fetch) {
-      return globalThis.fetch(url, init);
+  private async execFetch(
+    url: string,
+    init: RequestInit,
+    timeoutOverrideMs?: number,
+  ): Promise<Response> {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timedOut = false;
+
+    const onExternalAbort = () => {
+      controller?.abort();
+    };
+    if (this.signal) {
+      if (this.signal.aborted) {
+        throw new Error('Sincronização cancelada.');
+      }
+      this.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    return this.fetchImpl(url, init);
+
+    const effectiveTimeoutMs = timeoutOverrideMs ?? this.requestTimeoutMs;
+    const timeoutId =
+      controller && effectiveTimeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, effectiveTimeoutMs)
+        : null;
+
+    const nextInit: RequestInit = controller ? { ...init, signal: controller.signal } : init;
+    try {
+      if (!this.fetchImpl || this.fetchImpl === globalThis.fetch) {
+        return await globalThis.fetch(url, nextInit);
+      }
+      return await this.fetchImpl(url, nextInit);
+    } catch (err) {
+      if (timedOut) {
+        throw new Error('Tempo esgotado ao comunicar com o Google Drive. Tente novamente.');
+      }
+      if (this.signal?.aborted) {
+        throw new Error('Sincronização cancelada.');
+      }
+      throw err;
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      this.signal?.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   private async request(
@@ -128,6 +195,7 @@ export class GoogleDriveClient implements DriveSyncStorage {
     init: RequestInit = {},
     attempt = 0,
     refreshedAuth = false,
+    timeoutOverrideMs?: number,
   ): Promise<Response> {
     const token = await this.getToken(refreshedAuth);
     const headers = new Headers(init.headers);
@@ -137,20 +205,24 @@ export class GoogleDriveClient implements DriveSyncStorage {
       headers.set('Cache-Control', 'no-cache, no-store');
     }
 
-    const res = await this.execFetch(url, {
-      ...init,
-      headers,
-      cache: 'no-store',
-    });
+    const res = await this.execFetch(
+      url,
+      {
+        ...init,
+        headers,
+        cache: 'no-store',
+      },
+      timeoutOverrideMs,
+    );
 
     if (res.status === 401 && !refreshedAuth) {
-      return this.request(url, init, attempt, true);
+      return this.request(url, init, attempt, true, timeoutOverrideMs);
     }
 
     if ((res.status === 429 || res.status >= 500) && attempt < 3) {
       const delayMs = 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 180);
       await new Promise((r) => setTimeout(r, delayMs));
-      return this.request(url, init, attempt + 1, refreshedAuth);
+      return this.request(url, init, attempt + 1, refreshedAuth, timeoutOverrideMs);
     }
 
     if (!res.ok) {
@@ -393,5 +465,162 @@ export class GoogleDriveClient implements DriveSyncStorage {
       }
       throw err;
     }
+  }
+
+  async ensureAudioFolder(rootFolderId: string, knownAudioFolderId?: string): Promise<string> {
+    return this.ensureFolder(DRIVE_AUDIO_FOLDER_NAME, rootFolderId, knownAudioFolderId);
+  }
+
+  async findFileInFolderByName(
+    parentFolderId: string,
+    fileName: string,
+  ): Promise<DriveBinaryFileInfo | null> {
+    const q = [
+      `name = '${escapeDriveQueryValue(fileName)}'`,
+      `'${escapeDriveQueryValue(parentFolderId)}' in parents`,
+      `trashed = false`,
+    ].join(' and ');
+    const params = new URLSearchParams({
+      q,
+      spaces: 'drive',
+      fields: 'files(id,name,size,mimeType,modifiedTime)',
+      orderBy: 'modifiedTime desc',
+      pageSize: '5',
+    });
+    const res = await this.request(`${GOOGLE_DRIVE_API_BASE}/files?${params.toString()}`);
+    const data = (await res.json()) as {
+      files?: Array<{ id: string; name?: string; size?: string; mimeType?: string }>;
+    };
+    const match = data.files?.[0];
+    if (!match?.id) return null;
+    return {
+      id: match.id,
+      name: match.name ?? fileName,
+      sizeBytes: Number(match.size ?? 0) || 0,
+      mimeType: match.mimeType ?? 'application/octet-stream',
+    };
+  }
+
+  async listFilesInFolder(parentFolderId: string): Promise<DriveBinaryFileInfo[]> {
+    const out: DriveBinaryFileInfo[] = [];
+    let pageToken: string | undefined;
+    do {
+      const q = [`'${escapeDriveQueryValue(parentFolderId)}' in parents`, `trashed = false`].join(
+        ' and ',
+      );
+      const params = new URLSearchParams({
+        q,
+        spaces: 'drive',
+        fields: 'nextPageToken,files(id,name,size,mimeType)',
+        pageSize: '200',
+      });
+      if (pageToken) params.set('pageToken', pageToken);
+      const res = await this.request(`${GOOGLE_DRIVE_API_BASE}/files?${params.toString()}`);
+      const data = (await res.json()) as {
+        nextPageToken?: string;
+        files?: Array<{ id: string; name?: string; size?: string; mimeType?: string }>;
+      };
+      for (const f of data.files ?? []) {
+        if (!f.id) continue;
+        out.push({
+          id: f.id,
+          name: f.name ?? '',
+          sizeBytes: Number(f.size ?? 0) || 0,
+          mimeType: f.mimeType ?? 'application/octet-stream',
+        });
+      }
+      pageToken = data.nextPageToken;
+    } while (pageToken);
+    return out;
+  }
+
+  async upsertBinaryFile(
+    parentFolderId: string,
+    existingFileId: string | undefined,
+    fileName: string,
+    mimeType: string,
+    bytes: ArrayBuffer,
+  ): Promise<DriveBinaryFileInfo> {
+    const boundary = `cifra_audio_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const safeMime = mimeType || 'audio/mpeg';
+
+    const sendMultipartBinary = async (
+      method: 'POST' | 'PATCH',
+      url: string,
+      metadata: Record<string, unknown>,
+    ): Promise<DriveBinaryFileInfo> => {
+      const preamble =
+        `--${boundary}\r\n` +
+        `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+        `${JSON.stringify(metadata)}\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Type: ${safeMime}\r\n\r\n`;
+      const epilogue = `\r\n--${boundary}--`;
+      const body = new Blob([preamble, bytes, epilogue]);
+
+      const res = await this.request(
+        url,
+        {
+          method,
+          headers: {
+            'Content-Type': `multipart/related; boundary=${boundary}`,
+          },
+          body,
+        },
+        0,
+        false,
+        120_000,
+      );
+      const data = (await res.json()) as {
+        id?: string;
+        name?: string;
+        size?: string;
+        mimeType?: string;
+      };
+      if (!data.id) {
+        throw new DriveApiError(500, `Google Drive não retornou ID ao enviar "${fileName}".`);
+      }
+      return {
+        id: data.id,
+        name: data.name ?? fileName,
+        sizeBytes: Number(data.size ?? bytes.byteLength) || bytes.byteLength,
+        mimeType: data.mimeType ?? safeMime,
+      };
+    };
+
+    if (existingFileId) {
+      try {
+        return await sendMultipartBinary(
+          'PATCH',
+          `${GOOGLE_DRIVE_UPLOAD_BASE}/files/${encodeURIComponent(existingFileId)}?uploadType=multipart&fields=id,name,size,mimeType`,
+          { name: fileName, trashed: false },
+        );
+      } catch (err) {
+        if (!(err instanceof DriveApiError && err.status === 404)) {
+          throw err;
+        }
+      }
+    }
+
+    return sendMultipartBinary(
+      'POST',
+      `${GOOGLE_DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,size,mimeType`,
+      {
+        name: fileName,
+        parents: [parentFolderId],
+        mimeType: safeMime,
+      },
+    );
+  }
+
+  async downloadBinaryFile(fileId: string): Promise<ArrayBuffer> {
+    const res = await this.request(
+      `${GOOGLE_DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
+      {},
+      0,
+      false,
+      120_000,
+    );
+    return res.arrayBuffer();
   }
 }

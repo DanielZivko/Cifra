@@ -1,6 +1,22 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, ListMusic, Minus, PenLine, Plus, RotateCcw } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Highlighter,
+  ListMusic,
+  Minus,
+  PenLine,
+  Plus,
+  RotateCcw,
+} from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
+import { useSettingsStore } from '../../store/useSettingsStore';
+import {
+  FORM_HIGHLIGHT_GROUP_ITEMS,
+  FORM_HIGHLIGHT_SWATCHES,
+  getFormHighlightSwatch,
+} from '../../core/render/formHighlight';
 import { getSongWrittenKey, KEY_OPTIONS } from '../../core/chord/chordEngine';
 import { getSetlistEntries } from '../../core/model/defaults';
 import { getEffectiveSongBpm } from '../../core/sync/beatSyncEngine';
@@ -32,6 +48,32 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   const setStageTranspose = useCifraStore((s) => s.setStageTranspose);
   const stepActiveSongInSetlist = useCifraStore((s) => s.stepActiveSongInSetlist);
   const toggleFocusMode = useCifraStore((s) => s.toggleFocusMode);
+
+  const formHighlightColor = useSettingsStore((s) => s.formHighlightColor);
+  const formHighlightGroups = useSettingsStore((s) => s.formHighlightGroups);
+  const setFormHighlightColor = useSettingsStore((s) => s.setFormHighlightColor);
+  const toggleFormHighlightGroup = useSettingsStore((s) => s.toggleFormHighlightGroup);
+  const activeSwatch = getFormHighlightSwatch(formHighlightColor);
+  const [highlightMenuOpen, setHighlightMenuOpen] = useState(false);
+  const highlightMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!highlightMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (highlightMenuRef.current && !highlightMenuRef.current.contains(e.target as Node)) {
+        setHighlightMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHighlightMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [highlightMenuOpen]);
 
   const song = useMemo(
     () => songs.find((s) => s.id === activeSongId) ?? songs[0],
@@ -238,17 +280,149 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
           </button>
         </div>
 
-        {/* Right: Switch to Editor Mode */}
-        <button
-          type="button"
-          title="Abrir modo Editor (Esc)"
-          aria-label="Abrir modo Editor"
-          onClick={toggleFocusMode}
-          className="flex h-8 items-center gap-1.5 rounded-xl bg-amber-400 px-3 text-xs font-semibold text-neutral-950 hover:bg-amber-300 transition"
-        >
-          <PenLine className="h-3.5 w-3.5" />
-          <span>Editor</span>
-        </button>
+        {/* Right: Form-Symbol Highlighter (icon-only) + Switch to Editor Mode */}
+        <div className="flex items-center gap-1.5">
+          <div ref={highlightMenuRef} className="relative">
+            <button
+              type="button"
+              data-testid="stage-form-highlight-btn"
+              title={
+                activeSwatch
+                  ? `Destacar símbolos de forma (${activeSwatch.label})`
+                  : 'Destacar símbolos de forma'
+              }
+              aria-label="Destacar símbolos de forma"
+              aria-expanded={highlightMenuOpen}
+              aria-haspopup="dialog"
+              onClick={(e) => {
+                e.stopPropagation();
+                setHighlightMenuOpen((o) => !o);
+              }}
+              className={`flex h-8 w-8 items-center justify-center rounded-xl transition cursor-pointer ${
+                activeSwatch
+                  ? activeSwatch.activeButtonClass
+                  : 'bg-[#232323] text-neutral-200 hover:bg-[#424242] hover:text-white'
+              }`}
+            >
+              <Highlighter className="h-4 w-4" />
+            </button>
+
+            {highlightMenuOpen && (
+              <div
+                role="dialog"
+                aria-label="Cor do marca-texto de forma"
+                data-testid="stage-form-highlight-popover"
+                onClick={(e) => e.stopPropagation()}
+                className="absolute right-0 top-[calc(100%+8px)] z-50 w-60 rounded-xl bg-[#252525] p-2 shadow-2xl ring-1 ring-white/15 space-y-2"
+              >
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between px-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Cor do marca-texto
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="form-highlight-opt-off"
+                      onClick={() => {
+                        setFormHighlightColor(null);
+                      }}
+                      className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition cursor-pointer ${
+                        formHighlightColor === null
+                          ? 'bg-white/15 text-white'
+                          : 'text-neutral-400 hover:bg-white/10 hover:text-neutral-100'
+                      }`}
+                    >
+                      Desligado
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1">
+                    {FORM_HIGHLIGHT_SWATCHES.map((swatch) => {
+                      const selected = formHighlightColor === swatch.id;
+                      return (
+                        <button
+                          key={swatch.id}
+                          type="button"
+                          data-testid={`form-highlight-opt-${swatch.id}`}
+                          onClick={() => {
+                            setFormHighlightColor(swatch.id);
+                          }}
+                          className={`flex min-h-[32px] [@media(hover:none)]:min-h-[40px] items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-xs transition cursor-pointer ${
+                            selected
+                              ? 'bg-white/15 font-semibold text-white ring-1 ring-amber-400/50'
+                              : 'bg-[#2f2f2f] text-neutral-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="h-3.5 w-3.5 rounded-full ring-1 ring-black/25 shrink-0"
+                              style={{ backgroundColor: swatch.swatch }}
+                            />
+                            <span className="truncate">{swatch.label}</span>
+                          </span>
+                          {selected && <Check className="h-3 w-3 text-amber-300 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="border-t border-white/10 pt-2 space-y-1">
+                  <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                    Itens destacados
+                  </div>
+                  {FORM_HIGHLIGHT_GROUP_ITEMS.map((grp) => {
+                    const checked = formHighlightGroups[grp.id];
+                    return (
+                      <button
+                        key={grp.id}
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={checked}
+                        data-testid={`form-highlight-group-${grp.id}`}
+                        onClick={() => toggleFormHighlightGroup(grp.id)}
+                        className={`flex w-full min-h-[36px] [@media(hover:none)]:min-h-[44px] items-start gap-2 rounded-lg px-2 py-1.5 text-left transition cursor-pointer ${
+                          checked
+                            ? 'bg-white/8 text-neutral-100 hover:bg-white/12'
+                            : 'text-neutral-500 hover:bg-white/5 hover:text-neutral-300'
+                        }`}
+                      >
+                        <span
+                          className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
+                            checked
+                              ? 'border-amber-400 bg-amber-400 text-neutral-950'
+                              : 'border-neutral-600 bg-transparent'
+                          }`}
+                        >
+                          {checked && <Check className="h-3 w-3 stroke-[3]" />}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-xs font-medium leading-tight">
+                            {grp.label}
+                          </span>
+                          <span className="block text-[10px] leading-snug text-neutral-400">
+                            {grp.hint}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            title="Abrir modo Editor (Esc)"
+            aria-label="Abrir modo Editor"
+            onClick={toggleFocusMode}
+            className="flex h-8 items-center gap-1.5 rounded-xl bg-amber-400 px-3 text-xs font-semibold text-neutral-950 hover:bg-amber-300 transition"
+          >
+            <PenLine className="h-3.5 w-3.5" />
+            <span>Editor</span>
+          </button>
+        </div>
       </div>
     </header>
   );

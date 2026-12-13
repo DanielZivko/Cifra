@@ -18,6 +18,7 @@ import { StageViewBar } from './ui/components/StageViewBar';
 import { StageMiniPlayer } from './ui/components/StageMiniPlayer';
 import { UpdateCheckButton } from './ui/components/UpdateCheckButton';
 import { GoogleOAuthSetupModal, GoogleSyncButton } from './ui/components/GoogleSyncButton';
+import { SettingsModal } from './ui/components/SettingsModal';
 import { useGoogleSyncStore } from './sync/useGoogleSyncStore';
 import { SheetCanvas } from './ui/sheet/SheetCanvas';
 import {
@@ -301,8 +302,8 @@ export const App: React.FC = () => {
         data-fullscreen={stageFullscreen ? 'true' : 'false'}
         className={`relative flex h-[100dvh] w-screen flex-col overflow-hidden select-none ${
           stageFullscreen
-            ? 'gap-0 bg-[#1e1e1e] p-0.5'
-            : 'gap-2 sm:gap-3 bg-[#262626] p-2 sm:p-3'
+            ? 'gap-0 bg-[#1e1e1e] safe-area-fullscreen'
+            : 'gap-2 sm:gap-3 bg-[#262626] safe-area-screen'
         }`}
       >
         {!stageFullscreen && (
@@ -323,7 +324,7 @@ export const App: React.FC = () => {
                 className="absolute inset-0 bg-black/60 backdrop-blur-[1px] md:hidden"
                 onClick={() => setStageSidebarOpen(false)}
               />
-              <div className="relative z-10 flex h-full max-w-[84vw] p-2 md:max-w-none md:p-0">
+              <div className="relative z-10 flex h-full max-w-[84vw] safe-area-drawer-left md:max-w-none md:p-0">
                 <Sidebar />
                 <button
                   type="button"
@@ -386,6 +387,7 @@ export const App: React.FC = () => {
         {!stageFullscreen && <StageMiniPlayer audioController={audioRef.current} />}
         <ImportConflictModal />
         <GoogleOAuthSetupModal />
+        <SettingsModal />
         {dropOverlay}
         {toastMessage && (
           <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#1e1e1e]/95 px-4 py-1.5 text-xs font-medium text-amber-200 shadow-xl ring-1 ring-amber-400/35 backdrop-blur">
@@ -397,7 +399,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="flex h-[100dvh] w-screen flex-col gap-2 sm:gap-3 bg-[#545454] p-2 sm:p-3 overflow-hidden select-none">
+    <div className="flex h-[100dvh] w-screen flex-col gap-2 sm:gap-3 bg-[#545454] safe-area-screen overflow-hidden select-none">
       {/* Main 3-column workspace (desktop) / collapsible slide-over drawers (mobile/Android) */}
       <div className="flex min-h-0 flex-1 gap-3">
         {/* Left Sidebar: Músicas / Setlists (Desktop) */}
@@ -414,7 +416,7 @@ export const App: React.FC = () => {
             onOpenMobileInspector={() => setMobileDrawer('inspector')}
           />
 
-          <main className="relative flex-1 overflow-auto rounded-2xl bg-[#383838] p-1.5 sm:p-2 shadow-inner">
+          <main className="relative flex-1 overflow-auto [overflow-anchor:none] rounded-2xl bg-[#383838] p-1.5 sm:p-2 shadow-inner">
             <SheetCanvas audioController={audioRef.current} />
           </main>
         </div>
@@ -435,24 +437,24 @@ export const App: React.FC = () => {
             onClick={() => setMobileDrawer(null)}
           />
           {mobileDrawer === 'sidebar' ? (
-            <div className="relative z-10 flex h-full max-w-[86vw] p-2">
-              <Sidebar />
+            <div className="relative z-10 flex h-full max-w-[86vw] safe-area-drawer-left">
+              <Sidebar resizable={false} />
               <button
                 type="button"
                 aria-label="Fechar painel lateral"
                 onClick={() => setMobileDrawer(null)}
-                className="ml-1.5 mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15"
+                className="ml-1.5 mt-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
           ) : (
-            <div className="relative z-10 ml-auto flex h-full max-w-[90vw] p-2">
+            <div className="relative z-10 ml-auto flex h-full max-w-[90vw] safe-area-drawer-right">
               <button
                 type="button"
                 aria-label="Fechar inspetor"
                 onClick={() => setMobileDrawer(null)}
-                className="mr-1.5 mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15"
+                className="mr-1.5 mt-1 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -500,6 +502,7 @@ export const App: React.FC = () => {
       <CommandPaletteModal />
       <ImportConflictModal />
       <GoogleOAuthSetupModal />
+      <SettingsModal />
       {dropOverlay}
 
       {/* Subtle Toast Notifications */}

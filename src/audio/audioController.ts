@@ -131,36 +131,33 @@ export function encodeAudioBufferToWavBlob(buffer: AudioBuffer): Blob {
   return new Blob([arrayBuffer], { type: 'audio/wav' });
 }
 
-async function decodeBytesToSampleAccurateWav(
+async function decodeBytesToAudioBuffer(
   rawBytes: ArrayBuffer,
-): Promise<{ wavUrl: string; buffer: AudioBuffer } | null> {
-  if (typeof window === 'undefined') return null;
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtx) return null;
-
-  let ctx: AudioContext | null = null;
+  ctx: AudioContext | null,
+): Promise<AudioBuffer | null> {
+  if (!ctx) return null;
   try {
-    ctx = new AudioCtx();
     // Copy buffer so decodeAudioData can safely detach it
     const decoded = await ctx.decodeAudioData(rawBytes.slice(0));
-    // Skip in-memory WAV expansion for ultra-long (>25 min) recordings to keep RAM modest
+    // Skip in-memory buffer playback for ultra-long (>25 min) recordings to keep RAM modest
     if (decoded.duration > 1500) return null;
-    const wavBlob = encodeAudioBufferToWavBlob(decoded);
-    return { wavUrl: URL.createObjectURL(wavBlob), buffer: decoded };
+    return decoded;
   } catch {
     return null;
-  } finally {
-    if (ctx) {
-      void ctx.close().catch(() => {});
-    }
   }
 }
 
 /**
- * Unified Audio Controller bridging YouTube IFrame API & Local HTML5 Audio
- * with sample-accurate PCM WAV decoding (zero pause/seek drift!) and smooth 60fps playhead sync.
+ * Unified Audio Controller bridging Pure Web Audio API playback (AudioBufferSourceNode at 1.0x/0st
+ * + WsolaPitchShifter for variable speed / pitch transposition), Local HTML5 fallback (>25min),
+ * and YouTube IFrame API.
+ *
+ * Why Pure Web Audio instead of blob: WAV in HTMLAudioElement?
+ * On macOS WKWebView, AVFoundation's WAVEAudioFile::ReadBytes reads blob: URLs over IPC back to
+ * WebContent's main thread while holding a MediaToolbox mutex, which deadlocks against
+ * RemoteAudioSession::tryToSetActiveInternal sync IPC on play/pause! Pure Web Audio bypasses
+ * AVFoundation/MediaToolbox completely while delivering 0.00ms pause/seek/loop precision and
+ * cutting RAM in half (no redundant 50MB WAV Blob copy).
  */
 export class CifraAudioController {
   private mode: 'none' | 'youtube' | 'local' = 'none';
@@ -170,16 +167,18 @@ export class CifraAudioController {
   private standbyAudio: HTMLAudioElement | null = null;
   private localObjectUrl: string | null = null;
   private decodedBuffer: AudioBuffer | null = null;
+  private bufferPosMs = 0;
 
-  // Sample-accurate Web Audio gapless A-B loop engine (used at 1.0x speed for 0.00ms gap!)
+  // Sample-accurate Web Audio buffer engine (used at 1.0x speed & 0st pitch — native CoreAudio!)
   private waCtx: AudioContext | null = null;
   private waSource: AudioBufferSourceNode | null = null;
   private waStartCtxTime = 0;
   private waStartOffsetSec = 0;
+  private waIsLooping = false;
   private waLoopStartSec = 0;
   private waLoopEndSec = 0;
 
-  // Real-time WSOLA pitch-shifted playback engine (active when pitchSemitones !== 0 in Stage Mode)
+  // Real-time WSOLA engine (active for pitch transposition AND/OR variable playback speed 0.25x..2x)
   private pitchSemitones = 0;
   private pitchNode: ScriptProcessorNode | null = null;
   private pitchShifter: WsolaPitchShifter | null = null;
@@ -222,22 +221,11 @@ export class CifraAudioController {
   }
 
   public setLoop(loopA: number | null, loopB: number | null): void {
-    const prevActive = this.hasActiveLoop();
     this.loopA = loopA;
     this.loopB = loopB;
     const nextActive = this.hasActiveLoop();
 
-    // Keep standby deck pre-cued at loopA for zero-stutter variable-speed handoff
-    if (nextActive && this.standbyAudio && this.loopA !== null) {
-      this.standbyAudio.playbackRate = this.playbackRate;
-      try {
-        this.standbyAudio.currentTime = this.loopA / 1000;
-      } catch {
-        // ignore if not loaded yet
-      }
-    }
-
-    // Keep active pitch-shifted loop bounds updated seamlessly
+    // Keep active WSOLA loop bounds updated seamlessly
     if (this.pitchActive && this.pitchShifter && this.decodedBuffer) {
       if (nextActive && this.loopA !== null && this.loopB !== null) {
         const sr = this.decodedBuffer.sampleRate;
@@ -248,14 +236,28 @@ export class CifraAudioController {
       return;
     }
 
-    // Seamlessly transition into or out of sample-accurate Web Audio gapless loop while playing
-    if (this.mode === 'local' && this.isPlaying) {
-      const curMs = this.getCurrentTimeMs();
-      if (nextActive && this.shouldUseWebAudioGaplessLoop()) {
-        this.startWebAudioGaplessLoop(curMs);
-      } else if (prevActive && this.waSource) {
-        this.stopWebAudioLoop(true, curMs);
+    // Pure Web Audio buffer playback: restart source seamlessly with updated loop bounds
+    if (this.mode === 'local' && this.decodedBuffer && this.waSource) {
+      this.startWebAudioBufferPlayback(this.getCurrentTimeMs());
+      return;
+    }
+
+    // Fallback HTMLAudioElement path (ultra-long >25min tracks)
+    if (nextActive && this.mode === 'local' && this.localAudio && this.localObjectUrl && !this.standbyAudio) {
+      this.standbyAudio = this.createDeckElement(this.localObjectUrl);
+    }
+    if (nextActive && this.standbyAudio && this.loopA !== null) {
+      this.standbyAudio.playbackRate = this.playbackRate;
+      try {
+        this.standbyAudio.currentTime = this.loopA / 1000;
+      } catch {
+        // ignore if not loaded yet
       }
+    }
+    if (this.mode === 'local' && this.isCurrentlyPlaying()) {
+      this.syncLoopTimer();
+    } else if (!nextActive) {
+      this.stopLoopTimer();
     }
   }
 
@@ -263,21 +265,19 @@ export class CifraAudioController {
     return this.loopA !== null && this.loopB !== null && this.loopB > this.loopA + 200;
   }
 
-  private shouldUsePitchEngine(): boolean {
+  private shouldUseWsolaEngine(): boolean {
     return (
       this.mode === 'local' &&
       this.decodedBuffer !== null &&
-      Math.abs(this.pitchSemitones) > 0.001
+      (Math.abs(this.pitchSemitones) > 0.001 || Math.abs(this.playbackRate - 1.0) > 0.001)
     );
   }
 
-  private shouldUseWebAudioGaplessLoop(): boolean {
+  private shouldUseWebAudioBuffer(): boolean {
     return (
       this.mode === 'local' &&
-      this.hasActiveLoop() &&
       this.decodedBuffer !== null &&
-      Math.abs(this.playbackRate - 1.0) < 0.001 &&
-      Math.abs(this.pitchSemitones) <= 0.001
+      !this.shouldUseWsolaEngine()
     );
   }
 
@@ -296,7 +296,8 @@ export class CifraAudioController {
     if (this.mode !== 'local' || !this.decodedBuffer) return;
 
     if (prevActivePitch && this.pitchShifter) {
-      if (clamped === 0) {
+      if (!this.shouldUseWsolaEngine()) {
+        // Pitch back to 0 and speed is 1.0x -> hand off to native AudioBufferSourceNode
         this.stopPitchShiftedPlayback(wasPlaying, curMs);
       } else {
         const rateScale = this.waCtx ? this.decodedBuffer.sampleRate / this.waCtx.sampleRate : 1;
@@ -306,7 +307,7 @@ export class CifraAudioController {
       return;
     }
 
-    if (wasPlaying && clamped !== 0) {
+    if (wasPlaying && this.shouldUseWsolaEngine()) {
       this.startPitchShiftedPlayback(curMs);
     }
   }
@@ -314,6 +315,7 @@ export class CifraAudioController {
   private isCurrentlyPlaying(): boolean {
     if (this.pitchActive) return true;
     if (this.waSource !== null) return true;
+    if (this.mode === 'local' && this.decodedBuffer !== null) return false;
     if (this.mode === 'local' && this.localAudio) return !this.localAudio.paused;
     return this.isPlaying;
   }
@@ -351,8 +353,12 @@ export class CifraAudioController {
         (this.loopB / 1000) * buf.sampleRate,
       );
     }
-    const clampedMs = Math.max(0, this.durationMs > 0 ? Math.min(this.durationMs, fromMs) : fromMs);
-    shifter.seekSample((clampedMs / 1000) * buf.sampleRate);
+    let startMs = Math.max(0, this.durationMs > 0 ? Math.min(this.durationMs, fromMs) : fromMs);
+    if (!this.hasActiveLoop() && this.durationMs > 0 && startMs >= this.durationMs - 25) {
+      startMs = 0;
+    }
+    this.bufferPosMs = startMs;
+    shifter.seekSample((startMs / 1000) * buf.sampleRate);
 
     const node = ctx.createScriptProcessor(2048, 0, 2);
     node.onaudioprocess = (ev) => {
@@ -363,7 +369,9 @@ export class CifraAudioController {
       const res = shifter.renderBlock(outL, outR);
       if (res.finished) {
         this.stopPitchNodeOnly();
+        this.stopClockLoop();
         this.isPlaying = false;
+        this.bufferPosMs = this.durationMs;
         this.lastEmittedMs = this.durationMs;
         if (this.localAudio) {
           try {
@@ -383,7 +391,7 @@ export class CifraAudioController {
     this.pitchActive = true;
     this.isPlaying = true;
     this.callbacks.onPlayStateChange(true);
-    if (this.rafId === null) this.startClockLoop();
+    this.startClockLoop();
   }
 
   private stopPitchNodeOnly(): void {
@@ -402,6 +410,7 @@ export class CifraAudioController {
 
   private stopPitchShiftedPlayback(resumeNormal: boolean, handoffMs?: number): void {
     const posMs = handoffMs ?? this.getCurrentTimeMs();
+    this.bufferPosMs = posMs;
     this.stopPitchNodeOnly();
     if (this.localAudio) {
       this.localAudio.playbackRate = this.playbackRate;
@@ -413,10 +422,10 @@ export class CifraAudioController {
       }
     }
     if (resumeNormal) {
-      if (this.shouldUseWebAudioGaplessLoop()) {
-        this.startWebAudioGaplessLoop(posMs);
+      if (this.shouldUseWebAudioBuffer()) {
+        this.startWebAudioBufferPlayback(posMs);
       } else if (this.localAudio) {
-        void this.localAudio.play();
+        this.safePlayAudioElement(this.localAudio);
       }
     }
   }
@@ -432,12 +441,18 @@ export class CifraAudioController {
     return this.waCtx;
   }
 
-  private startWebAudioGaplessLoop(fromMs: number): void {
-    if (!this.decodedBuffer || this.loopA === null || this.loopB === null) return;
+  /**
+   * Native sample-accurate Web Audio playback via AudioBufferSourceNode (1.0x speed, 0st pitch).
+   * Handles both normal linear playback and 0.00ms gapless A-B loops directly on CoreAudio
+   * without touching HTMLAudioElement / AVFoundation / MediaToolbox!
+   */
+  private startWebAudioBufferPlayback(fromMs: number): void {
+    if (!this.decodedBuffer) return;
     const ctx = this.ensureWebAudioContext();
     if (!ctx) return;
 
     this.stopWebAudioNodeOnly();
+    this.stopPitchNodeOnly();
     if (this.localAudio && !this.localAudio.paused) {
       this.localAudio.pause();
     }
@@ -449,58 +464,71 @@ export class CifraAudioController {
       void ctx.resume().catch(() => {});
     }
 
-    const loopStartSec = Math.max(0, this.loopA / 1000);
-    const loopEndSec = Math.min(this.decodedBuffer.duration, this.loopB / 1000);
-    if (loopEndSec <= loopStartSec + 0.05) return;
+    const buf = this.decodedBuffer;
+    const looping = this.hasActiveLoop() && this.loopA !== null && this.loopB !== null;
+    let loopStartSec = 0;
+    let loopEndSec = buf.duration;
+    let startSec = Math.max(0, Math.min(buf.duration, fromMs / 1000));
 
-    let startSec = Math.max(0, fromMs / 1000);
-    if (startSec < loopStartSec || startSec >= loopEndSec) {
-      startSec = loopStartSec;
+    if (looping && this.loopA !== null && this.loopB !== null) {
+      loopStartSec = Math.max(0, this.loopA / 1000);
+      loopEndSec = Math.min(buf.duration, this.loopB / 1000);
+      if (loopEndSec > loopStartSec + 0.05) {
+        if (startSec < loopStartSec || startSec >= loopEndSec) {
+          startSec = loopStartSec;
+        }
+      }
+    } else if (startSec >= buf.duration - 0.025) {
+      startSec = 0;
     }
 
+    const useLoop = looping && loopEndSec > loopStartSec + 0.05;
     const src = ctx.createBufferSource();
-    src.buffer = this.decodedBuffer;
-    src.loop = true;
-    src.loopStart = loopStartSec;
-    src.loopEnd = loopEndSec;
+    src.buffer = buf;
+    if (useLoop) {
+      src.loop = true;
+      src.loopStart = loopStartSec;
+      src.loopEnd = loopEndSec;
+    } else {
+      src.loop = false;
+      src.onended = () => {
+        if (this.waSource !== src) return;
+        this.waSource = null;
+        this.waIsLooping = false;
+        this.isPlaying = false;
+        this.bufferPosMs = this.durationMs;
+        this.lastEmittedMs = this.durationMs;
+        this.stopClockLoop();
+        this.callbacks.onTimeUpdate(this.durationMs, this.durationMs);
+        this.callbacks.onPlayStateChange(false);
+      };
+    }
     src.connect(ctx.destination);
     src.start(0, startSec);
 
     this.waSource = src;
     this.waStartCtxTime = ctx.currentTime;
     this.waStartOffsetSec = startSec;
+    this.waIsLooping = useLoop;
     this.waLoopStartSec = loopStartSec;
     this.waLoopEndSec = loopEndSec;
+    this.bufferPosMs = startSec * 1000;
     this.isPlaying = true;
     this.callbacks.onPlayStateChange(true);
-    if (this.rafId === null) this.startClockLoop();
+    this.startClockLoop();
   }
 
   private stopWebAudioNodeOnly(): void {
     if (this.waSource) {
+      const src = this.waSource;
+      this.waSource = null;
+      this.waIsLooping = false;
       try {
-        this.waSource.stop();
-        this.waSource.disconnect();
+        src.onended = null;
+        src.stop();
+        src.disconnect();
       } catch {
         // already stopped
-      }
-      this.waSource = null;
-    }
-  }
-
-  private stopWebAudioLoop(resumeHtmlAudio: boolean, handoffMs?: number): void {
-    const posMs = handoffMs ?? this.getCurrentTimeMs();
-    this.stopWebAudioNodeOnly();
-    if (this.localAudio) {
-      this.localAudio.playbackRate = this.playbackRate;
-      (this.localAudio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
-      try {
-        this.localAudio.currentTime = Math.max(0, posMs / 1000);
-      } catch {
-        // ignore
-      }
-      if (resumeHtmlAudio) {
-        void this.localAudio.play();
       }
     }
   }
@@ -593,35 +621,19 @@ export class CifraAudioController {
     });
   }
 
-  public loadLocalFile(file: File): void {
-    const isAlreadyWav =
-      file.type === 'audio/wav' ||
-      file.type === 'audio/x-wav' ||
-      file.name.toLowerCase().endsWith('.wav');
-    if (isAlreadyWav) {
-      const gen = ++this.loadGeneration;
-      const url = URL.createObjectURL(file);
-      this.attachHtmlAudioElement(url, true);
-      // Also decode WAV in background so real-time pitch shifting & gapless loops work on WAV files!
-      void (async () => {
-        try {
-          const bytes = await file.arrayBuffer();
-          if (gen !== this.loadGeneration) return;
-          const ctx = this.ensureWebAudioContext();
-          if (!ctx) return;
-          const decoded = await ctx.decodeAudioData(bytes.slice(0));
-          if (gen !== this.loadGeneration) return;
-          this.decodedBuffer = decoded;
-          if (this.isCurrentlyPlaying() && this.shouldUsePitchEngine() && !this.pitchActive) {
-            this.startPitchShiftedPlayback(this.getCurrentTimeMs());
-          }
-        } catch {
-          // ignore if decode fails
-        }
-      })();
-      return;
-    }
+  private attachDecodedAudioBuffer(buffer: AudioBuffer): void {
+    this.destroyYouTube();
+    this.stopLocal();
+    this.decodedBuffer = buffer;
+    this.mode = 'local';
+    this.durationMs = (buffer.duration || 0) * 1000;
+    this.bufferPosMs = 0;
+    this.lastEmittedMs = 0;
+    this.pendingSeekTargetMs = null;
+    this.callbacks.onReady(this.durationMs);
+  }
 
+  public loadLocalFile(file: File): void {
     const gen = ++this.loadGeneration;
     this.destroyYouTube();
     this.stopLocal();
@@ -630,22 +642,22 @@ export class CifraAudioController {
     this.pendingPlayOnLoad = false;
 
     void (async () => {
-      let decodedRes: { wavUrl: string; buffer: AudioBuffer } | null = null;
+      let decoded: AudioBuffer | null = null;
       try {
         const bytes = await file.arrayBuffer();
         if (gen !== this.loadGeneration) return;
-        decodedRes = await decodeBytesToSampleAccurateWav(bytes);
+        decoded = await decodeBytesToAudioBuffer(bytes, this.ensureWebAudioContext());
       } catch {
-        decodedRes = null;
+        decoded = null;
       }
-      if (gen !== this.loadGeneration) {
-        if (decodedRes) URL.revokeObjectURL(decodedRes.wavUrl);
-        return;
-      }
+      if (gen !== this.loadGeneration) return;
       this.decodingInProgress = false;
-      this.decodedBuffer = decodedRes?.buffer ?? null;
-      const finalUrl = decodedRes?.wavUrl ?? URL.createObjectURL(file);
-      this.attachHtmlAudioElement(finalUrl, true);
+      if (decoded) {
+        this.attachDecodedAudioBuffer(decoded);
+      } else {
+        // Fallback only for >25 min files or environments without Web Audio (e.g. jsdom tests)
+        this.attachHtmlAudioElement(URL.createObjectURL(file), true);
+      }
       if (this.pendingPlayOnLoad) {
         this.pendingPlayOnLoad = false;
         this.play();
@@ -654,9 +666,9 @@ export class CifraAudioController {
   }
 
   /**
-   * Loads an MP3/audio stream URL (e.g. our temporary YouTube MP3 cache `/api/yt-cache/file/<id>.mp3`)
-   * and decodes it in-memory to an uncompressed PCM WAV Blob for 100% sample-accurate,
-   * zero-drift pause/resume/seek in WKWebView while keeping preservesPitch=true at 0.25x..2x!
+   * Loads an MP3/audio stream URL (e.g. `/api/yt-cache/file/<id>.mp3`) and decodes it
+   * directly into a Web Audio AudioBuffer for 100% sample-accurate, zero-drift playback
+   * without touching AVFoundation/MediaToolbox or creating a 50MB WAV Blob!
    */
   public loadAudioUrl(url: string): void {
     const gen = ++this.loadGeneration;
@@ -667,26 +679,23 @@ export class CifraAudioController {
     this.pendingPlayOnLoad = false;
 
     void (async () => {
-      let decodedRes: { wavUrl: string; buffer: AudioBuffer } | null = null;
+      let decoded: AudioBuffer | null = null;
       try {
         const res = await fetch(url);
         if (res.ok) {
           const bytes = await res.arrayBuffer();
           if (gen !== this.loadGeneration) return;
-          decodedRes = await decodeBytesToSampleAccurateWav(bytes);
+          decoded = await decodeBytesToAudioBuffer(bytes, this.ensureWebAudioContext());
         }
       } catch {
-        decodedRes = null;
+        decoded = null;
       }
-      if (gen !== this.loadGeneration) {
-        if (decodedRes) URL.revokeObjectURL(decodedRes.wavUrl);
-        return;
-      }
+      if (gen !== this.loadGeneration) return;
       this.decodingInProgress = false;
-      this.decodedBuffer = decodedRes?.buffer ?? null;
-      if (decodedRes) {
-        this.attachHtmlAudioElement(decodedRes.wavUrl, true);
+      if (decoded) {
+        this.attachDecodedAudioBuffer(decoded);
       } else {
+        // Fallback directly to HTTP URL (never a synthesized blob: WAV!)
         this.attachHtmlAudioElement(url, false);
       }
       if (this.pendingPlayOnLoad) {
@@ -724,6 +733,7 @@ export class CifraAudioController {
       audio.playbackRate = this.playbackRate;
       const nowMs = this.getCurrentTimeMs();
       this.lastEmittedMs = nowMs;
+      this.startClockLoop();
       this.callbacks.onTimeUpdate(nowMs, this.durationMs);
       this.callbacks.onPlayStateChange(true);
     });
@@ -734,6 +744,7 @@ export class CifraAudioController {
       audio.playbackRate = this.playbackRate;
       const nowMs = (audio.currentTime || 0) * 1000;
       this.lastEmittedMs = nowMs;
+      this.startClockLoop();
       this.callbacks.onTimeUpdate(nowMs, this.durationMs);
       this.callbacks.onPlayStateChange(true);
     });
@@ -756,6 +767,7 @@ export class CifraAudioController {
     audio.addEventListener('pause', () => {
       if (audio !== this.localAudio || this.waSource || this.pitchActive) return;
       this.isPlaying = false;
+      this.stopClockLoop();
       const nowMs = this.getCurrentTimeMs();
       this.lastEmittedMs = nowMs;
       this.callbacks.onTimeUpdate(nowMs, this.durationMs);
@@ -765,14 +777,51 @@ export class CifraAudioController {
       if (audio !== this.localAudio || this.waSource || this.pitchActive) return;
       this.isPlaying = false;
       this.pendingSeekTargetMs = null;
+      this.stopClockLoop();
       this.callbacks.onPlayStateChange(false);
     });
     audio.addEventListener('error', () => {
       if (audio !== this.localAudio) return;
+      this.isPlaying = false;
+      this.stopClockLoop();
       this.callbacks.onError('Não foi possível decodificar o áudio.');
     });
 
     return audio;
+  }
+
+  private safePlayAudioElement(audio: HTMLAudioElement): void {
+    try {
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err: unknown) => {
+          // Ignore AbortError when pause() is triggered rapidly after play()
+          const name = err instanceof Error ? err.name : '';
+          if (name === 'AbortError') return;
+          if (audio === this.localAudio && !this.waSource && !this.pitchActive) {
+            this.isPlaying = false;
+            this.stopClockLoop();
+            this.callbacks.onPlayStateChange(false);
+          }
+        });
+      }
+    } catch {
+      if (audio === this.localAudio) {
+        this.isPlaying = false;
+        this.stopClockLoop();
+        this.callbacks.onPlayStateChange(false);
+      }
+    }
+  }
+
+  private teardownDeckElement(audio: HTMLAudioElement): void {
+    try {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    } catch {
+      // ignore in non-browser test environments
+    }
   }
 
   private attachHtmlAudioElement(url: string, isObjectUrl: boolean): void {
@@ -789,9 +838,8 @@ export class CifraAudioController {
     }
 
     this.localAudio = this.createDeckElement(url);
-    // Second pre-cued deck pointing to the exact same in-RAM WAV Blob for smooth variable-speed loops
-    this.standbyAudio = isObjectUrl ? this.createDeckElement(url) : null;
-    this.startClockLoop();
+    // Lazily allocate standby deck only if an A-B loop is already active (cuts WKWebView RAM/pipeline load in half!)
+    this.standbyAudio = isObjectUrl && this.hasActiveLoop() ? this.createDeckElement(url) : null;
   }
 
   public play(): void {
@@ -813,13 +861,17 @@ export class CifraAudioController {
       }
       this.ytPlayer.setPlaybackRate(this.playbackRate);
       this.ytPlayer.playVideo();
-    } else if (this.mode === 'local' && this.shouldUsePitchEngine()) {
+      this.startClockLoop();
+    } else if (this.shouldUseWsolaEngine()) {
       this.startPitchShiftedPlayback(this.getCurrentTimeMs());
-    } else if (this.mode === 'local' && this.shouldUseWebAudioGaplessLoop()) {
-      this.startWebAudioGaplessLoop(this.getCurrentTimeMs());
+    } else if (this.shouldUseWebAudioBuffer()) {
+      this.startWebAudioBufferPlayback(this.getCurrentTimeMs());
     } else if (this.mode === 'local' && this.localAudio) {
       this.localAudio.playbackRate = this.playbackRate;
       (this.localAudio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
+      if (this.hasActiveLoop() && this.localObjectUrl && !this.standbyAudio) {
+        this.standbyAudio = this.createDeckElement(this.localObjectUrl);
+      }
       if (this.standbyAudio && this.loopA !== null) {
         this.standbyAudio.playbackRate = this.playbackRate;
         try {
@@ -828,8 +880,9 @@ export class CifraAudioController {
           // ignore
         }
       }
-      if (this.rafId === null) this.startClockLoop();
-      void this.localAudio.play();
+      this.isPlaying = true;
+      this.startClockLoop();
+      this.safePlayAudioElement(this.localAudio);
     }
     const nowMs = this.getCurrentTimeMs();
     this.lastEmittedMs = nowMs;
@@ -839,6 +892,7 @@ export class CifraAudioController {
   public pause(): void {
     this.pendingPlayOnLoad = false;
     this.lastPollPerfMs = performance.now();
+    this.stopClockLoop();
     if (this.pitchActive) {
       const posMs = this.getCurrentTimeMs();
       this.stopPitchShiftedPlayback(false, posMs);
@@ -850,7 +904,8 @@ export class CifraAudioController {
     }
     if (this.waSource) {
       const posMs = this.getCurrentTimeMs();
-      this.stopWebAudioLoop(false, posMs);
+      this.bufferPosMs = posMs;
+      this.stopWebAudioNodeOnly();
       this.isPlaying = false;
       this.lastEmittedMs = posMs;
       this.callbacks.onTimeUpdate(posMs, this.durationMs);
@@ -867,9 +922,11 @@ export class CifraAudioController {
     } else if (this.mode === 'local' && this.localAudio) {
       this.localAudio.pause();
     }
+    this.isPlaying = false;
     const nowMs = this.getCurrentTimeMs();
     this.lastEmittedMs = nowMs;
     this.callbacks.onTimeUpdate(nowMs, this.durationMs);
+    this.callbacks.onPlayStateChange(false);
   }
 
   public togglePlayPause(): void {
@@ -882,6 +939,7 @@ export class CifraAudioController {
     this.lastPolledYtMs = clamped;
     this.lastPollPerfMs = performance.now();
     this.lastEmittedMs = clamped;
+    this.bufferPosMs = clamped;
 
     if (this.pitchActive && this.pitchShifter && this.decodedBuffer) {
       this.pitchShifter.seekSample((clamped / 1000) * this.decodedBuffer.sampleRate);
@@ -897,7 +955,12 @@ export class CifraAudioController {
     }
 
     if (this.waSource) {
-      this.startWebAudioGaplessLoop(clamped);
+      this.startWebAudioBufferPlayback(clamped);
+      this.callbacks.onTimeUpdate(clamped, this.durationMs);
+      return;
+    }
+
+    if (this.mode === 'local' && this.decodedBuffer !== null) {
       this.callbacks.onTimeUpdate(clamped, this.durationMs);
       return;
     }
@@ -917,23 +980,34 @@ export class CifraAudioController {
   }
 
   public setPlaybackRate(rate: number): void {
-    this.playbackRate = Math.max(0.25, Math.min(2.0, rate));
+    const nextRate = Math.max(0.25, Math.min(2.0, rate));
+    if (Math.abs(nextRate - this.playbackRate) < 0.0001) return;
+    const wasPlaying = this.isCurrentlyPlaying();
+    const curMs = this.getCurrentTimeMs();
+    this.playbackRate = nextRate;
+
     if (this.mode === 'youtube' && this.ytPlayer) {
       try {
         this.ytPlayer.setPlaybackRate(this.playbackRate);
       } catch {
         // ignore unsupported rate
       }
+    } else if (this.mode === 'local' && this.decodedBuffer) {
+      if (!wasPlaying) return;
+      if (this.shouldUseWsolaEngine()) {
+        if (this.pitchActive && this.pitchShifter && this.waCtx) {
+          const rateScale = this.decodedBuffer.sampleRate / this.waCtx.sampleRate;
+          this.pitchShifter.setPlaybackRate(this.playbackRate * rateScale);
+        } else {
+          // Transition smoothly from 1.0x AudioBufferSourceNode -> WSOLA time-stretching
+          this.startPitchShiftedPlayback(curMs);
+        }
+      } else {
+        // Back to 1.0x speed & 0st pitch -> transition smoothly to native AudioBufferSourceNode
+        this.startWebAudioBufferPlayback(curMs);
+      }
     } else if (this.mode === 'local') {
-      if (this.pitchActive && this.pitchShifter && this.decodedBuffer && this.waCtx) {
-        const rateScale = this.decodedBuffer.sampleRate / this.waCtx.sampleRate;
-        this.pitchShifter.setPlaybackRate(this.playbackRate * rateScale);
-      } else if (this.waSource && !this.shouldUseWebAudioGaplessLoop()) {
-        // Switching from 1.0x gapless Web Audio to pitch-preserved variable speed
-        this.stopWebAudioLoop(true);
-      } else if (!this.waSource && this.isPlaying && this.shouldUseWebAudioGaplessLoop()) {
-        this.startWebAudioGaplessLoop(this.getCurrentTimeMs());
-      } else if (this.localAudio) {
+      if (this.localAudio) {
         this.localAudio.playbackRate = this.playbackRate;
       }
       if (this.standbyAudio) {
@@ -949,13 +1023,18 @@ export class CifraAudioController {
     if (this.waSource && this.waCtx) {
       const elapsed = Math.max(0, this.waCtx.currentTime - this.waStartCtxTime);
       const posSec = this.waStartOffsetSec + elapsed;
-      const loopLen = this.waLoopEndSec - this.waLoopStartSec;
-      if (loopLen > 0.05 && posSec >= this.waLoopEndSec) {
-        const wrapped =
-          this.waLoopStartSec + ((posSec - this.waLoopStartSec) % loopLen);
-        return wrapped * 1000;
+      if (this.waIsLooping) {
+        const loopLen = this.waLoopEndSec - this.waLoopStartSec;
+        if (loopLen > 0.05 && posSec >= this.waLoopEndSec) {
+          const wrapped =
+            this.waLoopStartSec + ((posSec - this.waLoopStartSec) % loopLen);
+          return wrapped * 1000;
+        }
       }
-      return posSec * 1000;
+      return Math.min(this.durationMs || posSec * 1000, posSec * 1000);
+    }
+    if (this.mode === 'local' && this.decodedBuffer !== null) {
+      return this.bufferPosMs;
     }
     if (this.mode === 'local' && this.localAudio) {
       if (
@@ -1010,7 +1089,7 @@ export class CifraAudioController {
       if (Math.abs((incoming.currentTime || 0) * 1000 - this.loopA) > 45) {
         incoming.currentTime = this.loopA / 1000;
       }
-      void incoming.play();
+      this.safePlayAudioElement(incoming);
       outgoing.pause();
       try {
         outgoing.currentTime = this.loopA / 1000;
@@ -1025,22 +1104,49 @@ export class CifraAudioController {
     this.seekToMs(this.loopA);
   }
 
-  private startClockLoop(): void {
-    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
-    if (this.loopTimerId !== null) clearInterval(this.loopTimerId);
+  private stopLoopTimer(): void {
+    if (this.loopTimerId !== null) {
+      clearInterval(this.loopTimerId);
+      this.loopTimerId = null;
+    }
+  }
 
-    // High-frequency 8ms boundary watcher for variable-speed dual-deck loop handoff
+  private syncLoopTimer(): void {
+    this.stopLoopTimer();
+    if (this.waSource || this.pitchActive || !this.hasActiveLoop() || this.loopB === null) {
+      return;
+    }
+    // High-frequency 8ms boundary watcher ONLY while a variable-speed A-B loop is actively playing
     this.loopTimerId = setInterval(() => {
-      if (this.waSource || this.pitchActive || !this.hasActiveLoop() || this.loopB === null) return;
+      if (this.waSource || this.pitchActive || !this.hasActiveLoop() || this.loopB === null) {
+        this.stopLoopTimer();
+        return;
+      }
       const activePlaying =
         this.mode === 'local' && this.localAudio ? !this.localAudio.paused : this.isPlaying;
-      if (!activePlaying) return;
+      if (!activePlaying) {
+        this.stopLoopTimer();
+        return;
+      }
       const t = this.getCurrentTimeMs();
       const leadMs = this.mode === 'local' && this.standbyAudio ? 18 : 0;
       if (t >= this.loopB - leadMs) {
         this.triggerSeamlessLoopWrap();
       }
     }, 8);
+  }
+
+  private stopClockLoop(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.stopLoopTimer();
+  }
+
+  private startClockLoop(): void {
+    this.stopClockLoop();
+    this.syncLoopTimer();
 
     const tick = () => {
       const t = this.getCurrentTimeMs();
@@ -1064,9 +1170,15 @@ export class CifraAudioController {
         t >= this.loopB - (this.mode === 'local' && this.standbyAudio ? 18 : 0)
       ) {
         this.triggerSeamlessLoopWrap();
-      } else if (Math.abs(t - this.lastEmittedMs) >= 16 || activePlaying) {
+      } else if (Math.abs(t - this.lastEmittedMs) >= 16) {
         this.lastEmittedMs = t;
         this.callbacks.onTimeUpdate(t, this.durationMs);
+      }
+
+      if (!activePlaying) {
+        this.rafId = null;
+        this.stopLoopTimer();
+        return;
       }
 
       this.rafId = requestAnimationFrame(tick);
@@ -1079,15 +1191,16 @@ export class CifraAudioController {
     this.stopPitchNodeOnly();
     this.stopWebAudioNodeOnly();
     this.decodedBuffer = null;
+    this.bufferPosMs = 0;
     if (this.localAudio) {
-      this.localAudio.pause();
-      this.localAudio.src = '';
+      const el = this.localAudio;
       this.localAudio = null;
+      this.teardownDeckElement(el);
     }
     if (this.standbyAudio) {
-      this.standbyAudio.pause();
-      this.standbyAudio.src = '';
+      const el = this.standbyAudio;
       this.standbyAudio = null;
+      this.teardownDeckElement(el);
     }
     if (this.localObjectUrl) {
       URL.revokeObjectURL(this.localObjectUrl);
@@ -1123,19 +1236,16 @@ export class CifraAudioController {
     this.durationMs = 0;
     this.lastEmittedMs = 0;
     this.lastPolledYtMs = 0;
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    if (this.loopTimerId !== null) {
-      clearInterval(this.loopTimerId);
-      this.loopTimerId = null;
-    }
+    this.stopClockLoop();
     this.stopLocal();
     this.destroyYouTube();
   }
 
   public dispose(): void {
     this.unload();
+    if (this.waCtx && this.waCtx.state !== 'closed') {
+      void this.waCtx.close().catch(() => {});
+    }
+    this.waCtx = null;
   }
 }

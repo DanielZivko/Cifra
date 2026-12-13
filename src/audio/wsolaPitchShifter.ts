@@ -110,11 +110,12 @@ export class WsolaPitchShifter {
     // Account for buffered output samples not yet played out so playhead stays tightly aligned
     const bufferedSourceSamples = this.outReadyCount * this.playbackRate;
     let pos = this.nominalPos - bufferedSourceSamples;
+    if (!Number.isFinite(pos)) return 0;
     if (this.loopStartSample !== null && this.loopEndSample !== null) {
       const loopLen = this.loopEndSample - this.loopStartSample;
       if (loopLen > 0) {
-        while (pos < this.loopStartSample) pos += loopLen;
-        while (pos >= this.loopEndSample) pos -= loopLen;
+        const offset = ((pos - this.loopStartSample) % loopLen + loopLen) % loopLen;
+        pos = this.loopStartSample + offset;
       }
     }
     return Math.max(0, Math.min(this.totalSamples, pos));

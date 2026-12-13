@@ -14,7 +14,7 @@ export function isSupportedAudioFile(file: Pick<File, 'name' | 'type'>): boolean
 
 export function buildLocalAudioSourceKey(song: SongDocument): string | null {
   if (song.audio?.sourceType !== 'local') return null;
-  return `local:${song.id}:${song.audio.localAudioId ?? song.audio.localFileName ?? ''}`;
+  return `local:${song.id}:${song.audio.localAudioId ?? song.audio.driveAudioFileId ?? song.audio.localFileName ?? ''}`;
 }
 
 /**

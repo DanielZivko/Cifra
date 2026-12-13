@@ -212,6 +212,25 @@ describe('chordEngine', () => {
     });
   });
 
+  it('keeps minor-major 7th chords (-maj7 / mΔ7) together in chordType across iReal and MPB styles', () => {
+    expect(formatChordForRender('G-maj7/F#', 'ireal')).toMatchObject({
+      kind: 'chord',
+      root: 'G',
+      chordType: '-Δ7',
+      extensions: '',
+      bassRoot: 'F',
+      bassAccidental: '♯',
+    });
+    expect(formatChordForRender('G-maj7/F#', 'mpb')).toMatchObject({
+      kind: 'chord',
+      root: 'G',
+      chordType: 'm7M',
+      extensions: '',
+      bassRoot: 'F',
+      bassAccidental: '♯',
+    });
+  });
+
   it('never throws on arbitrary Unicode or symbols', () => {
     for (const s of ['', ' ', '★☆', '123', 'C7(b9/#11/13)', 'breque forte!!']) {
       expect(() => parseChord(s)).not.toThrow();

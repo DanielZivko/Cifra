@@ -8,8 +8,9 @@ import {
   replaceSyncedLibraryInDb,
   saveSyncStateToDb,
 } from '../store/db';
-import type { Setlist } from '../core/model/types';
+import type { Setlist, SongDocument } from '../core/model/types';
 import { useCifraStore } from '../store/useCifraStore';
+import { useSettingsStore } from '../store/useSettingsStore';
 import {
   getValidGoogleAccessToken,
   hydrateStoredGoogleSession,
@@ -24,6 +25,15 @@ import {
   type SyncConflictInfo,
   type SyncProgress,
 } from './syncEngine';
+import {
+  downloadAllDriveAudiosOffline,
+  downloadDriveAudioForSong,
+  fetchDriveAudioUsage,
+  syncLocalAndYouTubeAudiosToDrive,
+  trashAllDriveAudioFiles,
+  type AudioDriveUsage,
+  type AudioSyncProgress,
+} from './audioDriveSync';
 
 export type GoogleSyncStatus =
   | 'disconnected'
@@ -42,21 +52,51 @@ interface GoogleSyncStoreState {
   progress: SyncProgress | null;
   lastConflicts: SyncConflictInfo[];
   setupModalOpen: boolean;
+  audioSyncProgress: AudioSyncProgress | null;
+  audioUsage: AudioDriveUsage | null;
+  audioSyncError: string | null;
 
   setSetupModalOpen: (open: boolean) => void;
   hydrateAuth: () => Promise<void>;
   login: () => Promise<void>;
   logout: () => Promise<void>;
   syncNow: (reason?: string) => Promise<void>;
+  cancelSync: () => void;
   notifyLocalMutation: () => void;
   startAutoSyncListeners: () => () => void;
+  syncAudiosNow: (options?: { silent?: boolean }) => Promise<void>;
+  downloadDriveAudioOnDemand: (song: SongDocument) => Promise<File | null>;
+  downloadAllDriveAudios: () => Promise<void>;
+  refreshDriveAudioUsage: () => Promise<void>;
+  deleteDriveAudiosAndDisable: () => Promise<void>;
 }
 
 const DEBOUNCE_MS = 3000;
+const SYNC_CYCLE_TIMEOUT_MS = 90_000;
+const DB_FLUSH_TIMEOUT_MS = 5_000;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let isSyncRunning = false;
+let isAudioSyncRunning = false;
 let syncQueued = false;
 let applyingRemoteState = false;
+let activeSyncAbortController: AbortController | null = null;
+let activeSyncGeneration = 0;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 function isNavigatorOnline(): boolean {
   if (typeof navigator === 'undefined') return true;
@@ -73,6 +113,9 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
   progress: null,
   lastConflicts: [],
   setupModalOpen: false,
+  audioSyncProgress: null,
+  audioUsage: null,
+  audioSyncError: null,
 
   setSetupModalOpen: (open) => set({ setupModalOpen: open }),
 
@@ -133,6 +176,7 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
+    get().cancelSync();
     const prevSession = get().session;
     await signOutFromGoogle(prevSession);
     await clearSyncMetadataForLogout();
@@ -149,6 +193,23 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
     useCifraStore
       .getState()
       .showToast('Conta Google desconectada. Suas cifras locais foram mantidas intactas.');
+  },
+
+  cancelSync: () => {
+    activeSyncGeneration += 1;
+    syncQueued = false;
+    if (activeSyncAbortController) {
+      activeSyncAbortController.abort();
+      activeSyncAbortController = null;
+    }
+    isSyncRunning = false;
+    const { session, status } = get();
+    if (status === 'syncing') {
+      set({
+        status: !session ? 'disconnected' : isNavigatorOnline() ? 'idle' : 'offline',
+        progress: null,
+      });
+    }
   },
 
   notifyLocalMutation: () => {
@@ -184,40 +245,74 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
       return;
     }
 
+    const gen = ++activeSyncGeneration;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeSyncAbortController = controller;
     isSyncRunning = true;
     set({ status: 'syncing', error: null, progress: { phase: 'checking', done: 0, total: 1 } });
+
+    const watchdog = setTimeout(() => {
+      if (activeSyncGeneration !== gen) return;
+      controller?.abort();
+    }, SYNC_CYCLE_TIMEOUT_MS);
 
     try {
       let activeSession = currentSession;
       const getToken = async (forceRefresh = false): Promise<string> => {
+        if (controller?.signal.aborted) {
+          throw new Error('Sincronização cancelada.');
+        }
         if (forceRefresh) {
           activeSession = await refreshGoogleAccessToken(activeSession);
-          set({ session: activeSession });
+          if (activeSyncGeneration === gen) set({ session: activeSession });
           return activeSession.accessToken;
         }
         const res = await getValidGoogleAccessToken(activeSession);
         if (res.session !== activeSession) {
           activeSession = res.session;
-          set({ session: activeSession });
+          if (activeSyncGeneration === gen) set({ session: activeSession });
         }
         return res.accessToken;
       };
 
-      await flushPendingDbWrites();
-      const driveClient = new GoogleDriveClient(getToken);
+      await withTimeout(
+        flushPendingDbWrites(),
+        DB_FLUSH_TIMEOUT_MS,
+        'Tempo esgotado aguardando gravação local.',
+      ).catch(() => {
+        // Proceed even if an older IndexedDB op was slow — never freeze sync
+      });
+
+      if (activeSyncGeneration !== gen || controller?.signal.aborted) return;
+
+      const driveClient = new GoogleDriveClient(getToken, undefined, {
+        signal: controller?.signal,
+      });
       const syncState = await loadSyncStateFromDb();
       const cifraState = useCifraStore.getState();
 
-      const result = await runDriveSyncCycle({
-        localSongs: cifraState.songs,
-        localSetlists: cifraState.setlists,
-        syncState,
-        storage: driveClient,
-        accountEmail: activeSession.user.email,
-        onProgress: (progress) => set({ progress }),
-      });
+      const result = await withTimeout(
+        runDriveSyncCycle({
+          localSongs: cifraState.songs,
+          localSetlists: cifraState.setlists,
+          syncState,
+          storage: driveClient,
+          accountEmail: activeSession.user.email,
+          includeDriveAudioRefs: useSettingsStore.getState().syncAudioWithDrive,
+          onProgress: (progress) => {
+            if (activeSyncGeneration === gen) set({ progress });
+          },
+        }),
+        SYNC_CYCLE_TIMEOUT_MS,
+        'Sincronização demorou demais e foi interrompida. Tente novamente.',
+      );
 
-      await saveSyncStateToDb(result.nextSyncState);
+      if (activeSyncGeneration !== gen || controller?.signal.aborted) return;
+
+      await saveSyncStateToDb({
+        ...result.nextSyncState,
+        audioFolderId: syncState.audioFolderId,
+      });
 
       if (result.changedLocal) {
         await replaceSyncedLibraryInDb(
@@ -233,6 +328,8 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
           applyingRemoteState = false;
         }
       }
+
+      if (activeSyncGeneration !== gen) return;
 
       set({
         status: 'idle',
@@ -256,7 +353,17 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
         if (result.deletedLocalCount > 0) parts.push(`${result.deletedLocalCount} removida(s)`);
         useCifraStore.getState().showToast(`Google Drive sincronizado (${parts.join(', ')}).`);
       }
+
+      // Detached, non-blocking background audio sync when user explicitly opted in
+      if (useSettingsStore.getState().syncAudioWithDrive && !isAudioSyncRunning) {
+        setTimeout(() => {
+          if (useSettingsStore.getState().syncAudioWithDrive && get().session && isNavigatorOnline()) {
+            void get().syncAudiosNow({ silent: true });
+          }
+        }, 400);
+      }
     } catch (err) {
+      if (activeSyncGeneration !== gen) return;
       const msg = err instanceof Error ? err.message : 'Erro ao sincronizar com Google Drive.';
       set({
         status: isNavigatorOnline() ? 'error' : 'offline',
@@ -264,13 +371,295 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
         progress: null,
       });
     } finally {
-      isSyncRunning = false;
-      if (syncQueued) {
-        syncQueued = false;
-        if (isNavigatorOnline() && get().session) {
-          void get().syncNow('queued');
+      clearTimeout(watchdog);
+      if (activeSyncGeneration === gen) {
+        if (activeSyncAbortController === controller) {
+          activeSyncAbortController = null;
+        }
+        isSyncRunning = false;
+        if (syncQueued) {
+          syncQueued = false;
+          if (isNavigatorOnline() && get().session) {
+            void get().syncNow('queued');
+          }
         }
       }
+    }
+  },
+
+  syncAudiosNow: async (options = {}) => {
+    const currentSession = get().session;
+    if (!currentSession || !isNavigatorOnline()) return;
+    if (!useSettingsStore.getState().syncAudioWithDrive) return;
+    if (isAudioSyncRunning) return;
+
+    isAudioSyncRunning = true;
+    set({ audioSyncError: null, audioSyncProgress: { mode: 'upload', done: 0, total: 1 } });
+
+    try {
+      let activeSession = currentSession;
+      const getToken = async (forceRefresh = false): Promise<string> => {
+        if (forceRefresh) {
+          activeSession = await refreshGoogleAccessToken(activeSession);
+          set({ session: activeSession });
+          return activeSession.accessToken;
+        }
+        const res = await getValidGoogleAccessToken(activeSession);
+        if (res.session !== activeSession) {
+          activeSession = res.session;
+          set({ session: activeSession });
+        }
+        return res.accessToken;
+      };
+
+      const driveClient = new GoogleDriveClient(getToken);
+      const syncState = await loadSyncStateFromDb();
+      const layout = await driveClient.ensureFolderLayout({
+        rootFolderId: syncState.rootFolderId,
+        songsFolderId: syncState.songsFolderId,
+        setlistsFolderId: syncState.setlistsFolderId,
+      });
+
+      const res = await syncLocalAndYouTubeAudiosToDrive({
+        storage: driveClient,
+        rootFolderId: layout.rootFolderId,
+        knownAudioFolderId: syncState.audioFolderId,
+        songs: useCifraStore.getState().songs,
+        onProgress: (p) => set({ audioSyncProgress: p }),
+      });
+
+      await saveSyncStateToDb({
+        ...syncState,
+        rootFolderId: layout.rootFolderId,
+        songsFolderId: layout.songsFolderId,
+        setlistsFolderId: layout.setlistsFolderId,
+        audioFolderId: res.audioFolderId,
+      });
+
+      if (res.updates.length > 0) {
+        const cifra = useCifraStore.getState();
+        for (const upd of res.updates) {
+          const song = cifra.songs.find((s) => s.id === upd.songId);
+          if (!song?.audio) continue;
+          cifra.setAudioConfig(
+            {
+              ...song.audio,
+              driveAudioFileId: upd.driveAudioFileId,
+              driveAudioFileName: upd.driveAudioFileName,
+              driveAudioMimeType: upd.driveAudioMimeType,
+              driveAudioSizeBytes: upd.driveAudioSizeBytes,
+            },
+            undefined,
+            song.id,
+          );
+        }
+      }
+
+      set({
+        audioUsage: res.usage,
+        audioSyncProgress: null,
+        audioSyncError: null,
+        rootFolderId: layout.rootFolderId,
+      });
+
+      if (!options.silent) {
+        if (res.uploadedCount > 0) {
+          useCifraStore
+            .getState()
+            .showToast(`${res.uploadedCount} áudio(s) sincronizado(s) com o Google Drive.`);
+        } else {
+          useCifraStore.getState().showToast('Todos os áudios já estão sincronizados no Google Drive.');
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao sincronizar áudios com o Google Drive.';
+      set({ audioSyncError: msg, audioSyncProgress: null });
+      if (!options.silent) {
+        useCifraStore.getState().showToast(msg);
+      }
+    } finally {
+      isAudioSyncRunning = false;
+    }
+  },
+
+  downloadDriveAudioOnDemand: async (song) => {
+    const currentSession = get().session;
+    if (!currentSession || !isNavigatorOnline() || !song.audio?.driveAudioFileId) return null;
+    try {
+      let activeSession = currentSession;
+      const getToken = async (forceRefresh = false): Promise<string> => {
+        if (forceRefresh) {
+          activeSession = await refreshGoogleAccessToken(activeSession);
+          set({ session: activeSession });
+          return activeSession.accessToken;
+        }
+        const res = await getValidGoogleAccessToken(activeSession);
+        if (res.session !== activeSession) {
+          activeSession = res.session;
+          set({ session: activeSession });
+        }
+        return res.accessToken;
+      };
+
+      const driveClient = new GoogleDriveClient(getToken);
+      return await downloadDriveAudioForSong(driveClient, song);
+    } catch {
+      return null;
+    }
+  },
+
+  downloadAllDriveAudios: async () => {
+    const currentSession = get().session;
+    if (!currentSession || !isNavigatorOnline() || isAudioSyncRunning) return;
+    isAudioSyncRunning = true;
+    set({ audioSyncError: null, audioSyncProgress: { mode: 'download', done: 0, total: 1 } });
+
+    try {
+      let activeSession = currentSession;
+      const getToken = async (forceRefresh = false): Promise<string> => {
+        if (forceRefresh) {
+          activeSession = await refreshGoogleAccessToken(activeSession);
+          set({ session: activeSession });
+          return activeSession.accessToken;
+        }
+        const res = await getValidGoogleAccessToken(activeSession);
+        if (res.session !== activeSession) {
+          activeSession = res.session;
+          set({ session: activeSession });
+        }
+        return res.accessToken;
+      };
+
+      const driveClient = new GoogleDriveClient(getToken);
+      const { downloadedCount } = await downloadAllDriveAudiosOffline(
+        driveClient,
+        useCifraStore.getState().songs,
+        (p) => set({ audioSyncProgress: p }),
+      );
+      set({ audioSyncProgress: null, audioSyncError: null });
+      useCifraStore
+        .getState()
+        .showToast(
+          downloadedCount > 0
+            ? `${downloadedCount} áudio(s) baixado(s) para uso offline.`
+            : 'Todos os áudios do Drive já estão disponíveis offline.',
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao baixar áudios do Google Drive.';
+      set({ audioSyncError: msg, audioSyncProgress: null });
+      useCifraStore.getState().showToast(msg);
+    } finally {
+      isAudioSyncRunning = false;
+    }
+  },
+
+  refreshDriveAudioUsage: async () => {
+    const currentSession = get().session;
+    if (!currentSession || !isNavigatorOnline()) return;
+    try {
+      let activeSession = currentSession;
+      const getToken = async (forceRefresh = false): Promise<string> => {
+        if (forceRefresh) {
+          activeSession = await refreshGoogleAccessToken(activeSession);
+          set({ session: activeSession });
+          return activeSession.accessToken;
+        }
+        const res = await getValidGoogleAccessToken(activeSession);
+        if (res.session !== activeSession) {
+          activeSession = res.session;
+          set({ session: activeSession });
+        }
+        return res.accessToken;
+      };
+      const driveClient = new GoogleDriveClient(getToken);
+      const syncState = await loadSyncStateFromDb();
+      const rootFolderId =
+        syncState.rootFolderId || (await driveClient.ensureFolderLayout()).rootFolderId;
+      const { audioFolderId, usage } = await fetchDriveAudioUsage(
+        driveClient,
+        rootFolderId,
+        syncState.audioFolderId,
+      );
+      if (audioFolderId && audioFolderId !== syncState.audioFolderId) {
+        await saveSyncStateToDb({ ...syncState, rootFolderId, audioFolderId });
+      }
+      set({ audioUsage: usage });
+    } catch {
+      // Non-fatal usage inspection error
+    }
+  },
+
+  deleteDriveAudiosAndDisable: async () => {
+    useSettingsStore.getState().setSyncAudioWithDrive(false);
+    const currentSession = get().session;
+    if (!currentSession || !isNavigatorOnline()) {
+      set({ audioUsage: { fileCount: 0, totalBytes: 0 } });
+      return;
+    }
+    if (isAudioSyncRunning) return;
+    isAudioSyncRunning = true;
+    set({ audioSyncError: null, audioSyncProgress: { mode: 'delete', done: 0, total: 1 } });
+
+    try {
+      let activeSession = currentSession;
+      const getToken = async (forceRefresh = false): Promise<string> => {
+        if (forceRefresh) {
+          activeSession = await refreshGoogleAccessToken(activeSession);
+          set({ session: activeSession });
+          return activeSession.accessToken;
+        }
+        const res = await getValidGoogleAccessToken(activeSession);
+        if (res.session !== activeSession) {
+          activeSession = res.session;
+          set({ session: activeSession });
+        }
+        return res.accessToken;
+      };
+      const driveClient = new GoogleDriveClient(getToken);
+      const syncState = await loadSyncStateFromDb();
+      const rootFolderId =
+        syncState.rootFolderId || (await driveClient.ensureFolderLayout()).rootFolderId;
+
+      const trashedCount = await trashAllDriveAudioFiles(
+        driveClient,
+        rootFolderId,
+        syncState.audioFolderId,
+        (p) => set({ audioSyncProgress: p }),
+      );
+
+      // Clear Drive audio refs from songs locally while keeping local audio intact
+      const cifra = useCifraStore.getState();
+      for (const song of cifra.songs) {
+        if (song.audio?.driveAudioFileId) {
+          const {
+            driveAudioFileId: _id,
+            driveAudioFileName: _fn,
+            driveAudioMimeType: _mt,
+            driveAudioSizeBytes: _sz,
+            ...rest
+          } = song.audio;
+          cifra.setAudioConfig(rest, undefined, song.id);
+        }
+      }
+
+      set({
+        audioUsage: { fileCount: 0, totalBytes: 0 },
+        audioSyncProgress: null,
+        audioSyncError: null,
+      });
+      useCifraStore
+        .getState()
+        .showToast(
+          trashedCount > 0
+            ? `${trashedCount} áudio(s) movido(s) para a Lixeira do Google Drive. Áudios locais preservados.`
+            : 'Sincronização de áudios desligada.',
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao apagar áudios do Google Drive.';
+      set({ audioSyncError: msg, audioSyncProgress: null });
+      useCifraStore.getState().showToast(msg);
+    } finally {
+      isAudioSyncRunning = false;
     }
   },
 

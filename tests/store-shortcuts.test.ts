@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import { useCifraStore } from '../src/store/useCifraStore';
-import { createDemoLibrary } from '../src/core/model/defaults';
+import { createDemoLibrary, getMeasureLineBreakState } from '../src/core/model/defaults';
 import {
   isSupportedAudioFile,
   buildLocalAudioSourceKey,
@@ -401,5 +401,103 @@ describe('Ultra-fast writing shortcuts & smart section paste in store', () => {
     expect(measures[3].timeSignature).toEqual({ beats: 3, beatType: 4 });
     expect(measures[4].timeSignature).toBeUndefined();
     expect(measures[4].slots.length).toBe(3);
+  });
+
+  it('inserts new measure AFTER the selected measure, transfers lineBreakAfter (manual & suppressed), preserves auto section breaks, and supports single-step undo/redo', () => {
+    const st = useCifraStore.getState();
+    st.addSong('setlist_1', 'Teste Inserir Compasso', 'Bossa Nova');
+    // Populate 4 measures: C, D, E, F
+    ['C', 'D', 'E', 'F'].forEach((ch, idx) => {
+      useCifraStore.getState().setSlotText(idx, 0, ch, false);
+    });
+
+    // 1. Insert in the middle (after measure 1 = "D")
+    useCifraStore.getState().setCursor({ measureIndex: 1, slotIndex: 2 });
+    useCifraStore.getState().insertMeasureAfter(1);
+    let song = useCifraStore.getState().getActiveSong();
+    expect(song.measures.slice(0, 5).map((m) => m.slots[0].rawText)).toEqual(['C', 'D', '', 'E', 'F']);
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 2, slotIndex: 0 });
+
+    // Undo / Redo works atomically in 1 step
+    useCifraStore.getState().undo();
+    expect(useCifraStore.getState().getActiveSong().measures.slice(0, 4).map((m) => m.slots[0].rawText)).toEqual([
+      'C',
+      'D',
+      'E',
+      'F',
+    ]);
+    useCifraStore.getState().redo();
+    expect(useCifraStore.getState().getActiveSong().measures.slice(0, 5).map((m) => m.slots[0].rawText)).toEqual([
+      'C',
+      'D',
+      '',
+      'E',
+      'F',
+    ]);
+    useCifraStore.getState().undo();
+
+    // 2. Insert after the LAST measure appends at the very end
+    const lastIdx = useCifraStore.getState().getActiveSong().measures.length - 1;
+    useCifraStore.getState().setSlotText(lastIdx, 0, 'G7', false);
+    useCifraStore.getState().setCursor({ measureIndex: lastIdx, slotIndex: 0 });
+    useCifraStore.getState().insertMeasureAfter(lastIdx);
+    song = useCifraStore.getState().getActiveSong();
+    expect(song.measures.length).toBe(lastIdx + 2);
+    expect(song.measures[lastIdx].slots[0].rawText).toBe('G7');
+    expect(song.measures[lastIdx + 1].slots[0].rawText).toBe('');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: lastIdx + 1, slotIndex: 0 });
+    useCifraStore.getState().undo();
+
+    // 3. Insert after a measure with MANUAL lineBreakAfter === true transfers the break to the newly inserted measure
+    useCifraStore.getState().toggleLineBreakAfter(1);
+    expect(useCifraStore.getState().getActiveSong().measures[1].lineBreakAfter).toBe(true);
+    useCifraStore.getState().insertMeasureAfter(1);
+    song = useCifraStore.getState().getActiveSong();
+    expect(song.measures[1].slots[0].rawText).toBe('D');
+    expect(song.measures[1].lineBreakAfter).toBeUndefined();
+    expect(song.measures[2].slots[0].rawText).toBe('');
+    expect(song.measures[2].lineBreakAfter).toBe(true);
+    expect(getMeasureLineBreakState(song, 1).active).toBe(false);
+    expect(getMeasureLineBreakState(song, 2).active).toBe(true);
+    // Single undo restores the original manual break on measure 1
+    useCifraStore.getState().undo();
+    song = useCifraStore.getState().getActiveSong();
+    expect(song.measures[1].lineBreakAfter).toBe(true);
+    useCifraStore.getState().toggleLineBreakAfter(1); // clean up manual break
+
+    // 4. Insert after a measure right BEFORE an automatic section break (measure 2 has section 'B')
+    useCifraStore.getState().setCursor({ measureIndex: 2, slotIndex: 0 });
+    useCifraStore.getState().triggerSectionMarker('B');
+    song = useCifraStore.getState().getActiveSong();
+    expect(getMeasureLineBreakState(song, 1)).toMatchObject({
+      active: true,
+      isAutoSectionBreak: true,
+      sectionLabel: 'B',
+    });
+    useCifraStore.getState().insertMeasureAfter(1);
+    song = useCifraStore.getState().getActiveSong();
+    // New measure at index 2 sits before section [B] (now at index 3), inheriting the automatic break naturally
+    expect(song.measures[1].lineBreakAfter).toBeUndefined();
+    expect(song.measures[2].lineBreakAfter).toBeUndefined();
+    expect(song.measures[3].section).toBe('B');
+    expect(getMeasureLineBreakState(song, 1).active).toBe(false);
+    expect(getMeasureLineBreakState(song, 2)).toMatchObject({
+      active: true,
+      isAutoSectionBreak: true,
+      sectionLabel: 'B',
+    });
+    useCifraStore.getState().undo();
+
+    // 5. Insert after a measure with SUPPRESSED automatic section break (lineBreakAfter === false before [B])
+    useCifraStore.getState().toggleLineBreakAfter(1);
+    expect(useCifraStore.getState().getActiveSong().measures[1].lineBreakAfter).toBe(false);
+    expect(getMeasureLineBreakState(useCifraStore.getState().getActiveSong(), 1).active).toBe(false);
+    useCifraStore.getState().insertMeasureAfter(1);
+    song = useCifraStore.getState().getActiveSong();
+    expect(song.measures[1].lineBreakAfter).toBeUndefined();
+    expect(song.measures[2].lineBreakAfter).toBe(false);
+    expect(song.measures[3].section).toBe('B');
+    expect(getMeasureLineBreakState(song, 2).active).toBe(false);
+    expect(getMeasureLineBreakState(song, 3).active).toBe(false);
   });
 });

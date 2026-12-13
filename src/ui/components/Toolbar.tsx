@@ -13,6 +13,7 @@ import {
   PlusSquare,
   Redo2,
   Search,
+  Settings,
   Share2,
   SlidersHorizontal,
   Sparkles,
@@ -26,6 +27,7 @@ import { UpdateCheckButton } from './UpdateCheckButton';
 import { GoogleSyncButton } from './GoogleSyncButton';
 import { AppSlider } from './CustomControls';
 import { useCifraStore } from '../../store/useCifraStore';
+import { useSettingsStore } from '../../store/useSettingsStore';
 import {
   computeKeyTransposition,
   getSongWrittenKey,
@@ -185,12 +187,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const toggleLastRhythmRest = useCifraStore((s) => s.toggleLastRhythmRest);
   const backspaceRhythmEvent = useCifraStore((s) => s.backspaceRhythmEvent);
   const setRhythmPosition = useCifraStore((s) => s.setRhythmPosition);
+  const setRhythmStartOffset = useCifraStore((s) => s.setRhythmStartOffset);
   const deleteRhythmAnnotation = useCifraStore((s) => s.deleteRhythmAnnotation);
   const copySelection = useCifraStore((s) => s.copySelection);
   const selectAllMeasures = useCifraStore((s) => s.selectAllMeasures);
   const pasteAtCursor = useCifraStore((s) => s.pasteAtCursor);
   const pasteInsertAfterSelection = useCifraStore((s) => s.pasteInsertAfterSelection);
-  const insertMeasureAt = useCifraStore((s) => s.insertMeasureAt);
+  const insertMeasureAfter = useCifraStore((s) => s.insertMeasureAfter);
   const duplicateSelection = useCifraStore((s) => s.duplicateSelection);
   const subdivideCurrentSlot = useCifraStore((s) => s.subdivideCurrentSlot);
   const clearCurrentSlot = useCifraStore((s) => s.clearCurrentSlot);
@@ -198,6 +201,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const transpose = useCifraStore((s) => s.transpose);
   const toggleEnharmonic = useCifraStore((s) => s.toggleEnharmonic);
   const setPatternModalOpen = useCifraStore((s) => s.setPatternModalOpen);
+  const setSettingsModalOpen = useSettingsStore((s) => s.setSettingsModalOpen);
   const toggleLinearView = useCifraStore((s) => s.toggleLinearView);
   const toggleFocusMode = useCifraStore((s) => s.toggleFocusMode);
   const setSheetZoom = useCifraStore((s) => s.setSheetZoom);
@@ -457,12 +461,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               )
             : activeSong.meta.timeSignature;
           const rhythmCapQ = measureCapacityInQuarterBeats(rhythmTs);
+          const rhythmStartOffsetQ = activeRhythmAnn
+            ? Math.max(0, activeRhythmAnn.startBeatOffset ?? 0)
+            : Math.max(0, rhythmEdit?.startBeatOffset ?? 0);
+          const rhythmStartBeatDisplay =
+            1 + rhythmStartOffsetQ * (Math.max(1, rhythmTs.beatType || 4) / 4);
           const rhythmUsedQ = activeRhythmAnn
             ? activeRhythmAnn.events.reduce(
                 (acc, ev) => acc + effectiveEventQuarterBeats(ev.duration, ev.dotted, rhythmCapQ),
                 0,
               )
             : 0;
+          const rhythmEndQ = rhythmStartOffsetQ + rhythmUsedQ;
+          const rhythmStepQ = 0.5 * (4 / Math.max(1, rhythmTs.beatType || 4));
           const formatQ = (v: number) =>
             Number.isInteger(v) ? String(v) : v.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
           const figBtnCls =
@@ -506,10 +517,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   <div className="mb-2 flex items-center justify-between gap-1.5">
                     <div className="flex items-center gap-1.5">
                       <span className="text-[10.5px] font-semibold uppercase tracking-wider text-neutral-300">
-                        Ritmo · C.{rhythmEdit.measureIndex + 1}
+                        Ritmo · C.{rhythmEdit.measureIndex + 1} · T.{formatQ(rhythmStartBeatDisplay)}
                       </span>
                       <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-300">
-                        {formatQ(rhythmUsedQ)}/{formatQ(rhythmCapQ)}t
+                        {formatQ(rhythmEndQ)}/{formatQ(rhythmCapQ)}t
                       </span>
                     </div>
                     <button
@@ -522,6 +533,51 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                     >
                       ×
                     </button>
+                  </div>
+
+                  {/* Start position stepper (works on any beat or subdivision inside the measure) */}
+                  <div className="mb-2 flex items-center justify-between gap-1.5 rounded-lg bg-[#232323] px-2 py-1 ring-1 ring-white/5">
+                    <span className="text-[10px] font-medium text-neutral-400">
+                      Início no compasso
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        data-testid="rhythm-start-prev-btn"
+                        title="Recuar início (-0.5 tempo · Shift para -0.25)"
+                        aria-label="Recuar início do ritmo no compasso"
+                        disabled={rhythmStartOffsetQ <= 1e-4}
+                        onClick={(e) =>
+                          setRhythmStartOffset(
+                            rhythmStartOffsetQ - (e.shiftKey ? rhythmStepQ / 2 : rhythmStepQ),
+                          )
+                        }
+                        className="flex h-5 w-6 items-center justify-center rounded bg-[#343434] text-xs font-bold text-neutral-200 hover:bg-amber-500 hover:text-neutral-950 disabled:opacity-35 transition"
+                      >
+                        −
+                      </button>
+                      <span
+                        data-testid="rhythm-start-beat-label"
+                        className="min-w-[38px] text-center font-mono text-[10.5px] font-semibold text-amber-300"
+                      >
+                        T.{formatQ(rhythmStartBeatDisplay)}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="rhythm-start-next-btn"
+                        title="Avançar início (+0.5 tempo · Shift para +0.25)"
+                        aria-label="Avançar início do ritmo no compasso"
+                        disabled={rhythmStartOffsetQ >= Math.max(0, rhythmCapQ - 0.25) - 1e-4}
+                        onClick={(e) =>
+                          setRhythmStartOffset(
+                            rhythmStartOffsetQ + (e.shiftKey ? rhythmStepQ / 2 : rhythmStepQ),
+                          )
+                        }
+                        className="flex h-5 w-6 items-center justify-center rounded bg-[#343434] text-xs font-bold text-neutral-200 hover:bg-amber-500 hover:text-neutral-950 disabled:opacity-35 transition"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
 
                   {/* 8 rhythmic figure & modifier buttons */}
@@ -819,12 +875,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           ariaLabel="Inserir compasso"
           moreAriaLabel="Opções de compassos"
           icon={<PlusSquare className="h-[15px] w-[15px]" />}
-          onPrimaryClick={() => insertMeasureAt(cursor.measureIndex)}
+          onPrimaryClick={() => insertMeasureAfter(cursor.measureIndex)}
           items={[
             {
               label: 'Inserir novo compasso',
               shortcut: 'Ctrl+Shift+=',
-              onClick: () => insertMeasureAt(cursor.measureIndex),
+              onClick: () => insertMeasureAfter(cursor.measureIndex),
             },
             { label: 'Duplicar seleção', shortcut: 'Ctrl+D', onClick: duplicateSelection },
             { label: 'Subdividir tempo', shortcut: ', / Shift+↵', onClick: subdivideCurrentSlot },
@@ -1096,6 +1152,16 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <span className="hidden xl:inline">Comandos</span>
         </button>
         <GoogleSyncButton variant="toolbar" />
+        <button
+          type="button"
+          data-testid="toolbar-settings-btn"
+          title="Configurações"
+          aria-label="Configurações"
+          onClick={() => setSettingsModalOpen(true)}
+          className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] hover:text-amber-300 transition"
+        >
+          <Settings className="h-4 w-4" />
+        </button>
         <UpdateCheckButton variant="toolbar" />
       </div>
     </header>

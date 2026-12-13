@@ -1,4 +1,10 @@
-import type { RhythmAnnotation, RhythmDuration, RhythmEvent, TimeSignature } from '../model/types';
+import type {
+  Measure,
+  RhythmAnnotation,
+  RhythmDuration,
+  RhythmEvent,
+  TimeSignature,
+} from '../model/types';
 import type { RenderPrimitive } from './sceneTypes';
 
 const RHYTHM_INK = '#222222';
@@ -11,6 +17,51 @@ export function measureCapacityInQuarterBeats(ts: TimeSignature): number {
   const beats = Math.max(1, ts.beats || 4);
   const beatType = Math.max(1, ts.beatType || 4);
   return beats * (4 / beatType);
+}
+
+/**
+ * Converts a measure's slot index into a 0-based quarter-note beat offset inside the measure.
+ * Example in 4/4: slot 0 (beat 1) -> 0, slot 1 (beat 2) -> 1, slot 2 (beat 3) -> 2, beat 2.5 -> 1.5.
+ */
+export function slotToStartBeatOffset(
+  measure: Pick<Measure, 'slots'>,
+  slotIndex: number,
+  ts: TimeSignature,
+): number {
+  const slots = measure.slots;
+  if (!slots || slots.length <= 1 || slotIndex <= 0) return 0;
+  const clampedIdx = Math.max(0, Math.min(slotIndex, slots.length - 1));
+  const capacityQ = measureCapacityInQuarterBeats(ts);
+  const beatType = Math.max(1, ts.beatType || 4);
+  const slot = slots[clampedIdx];
+  const rawOffset =
+    typeof slot?.beat === 'number' && Number.isFinite(slot.beat)
+      ? (slot.beat - 1) * (4 / beatType)
+      : (clampedIdx / slots.length) * capacityQ;
+  const snapped = Math.round(rawOffset * 16) / 16;
+  return Math.max(0, Math.min(Math.max(0, capacityQ - 0.25), snapped));
+}
+
+/**
+ * Finds the slot index inside a measure closest to a 0-based quarter-note beat offset.
+ */
+export function startBeatOffsetToSlotIndex(
+  measure: Pick<Measure, 'slots'>,
+  offsetQ: number,
+  ts: TimeSignature,
+): number {
+  const slots = measure.slots;
+  if (!slots || slots.length <= 1) return 0;
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < slots.length; i += 1) {
+    const dist = Math.abs(slotToStartBeatOffset(measure, i, ts) - offsetQ);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
 }
 
 export function rhythmDurationInBeats(duration: RhythmDuration, dotted?: boolean): number {
@@ -248,13 +299,14 @@ export function renderRhythmAnnotationPrimitives(
   const isBelow = ann.position === 'below';
 
   // Compute beat-accurate horizontal X positions proportional to each figure's true rhythmic value
-  // relative to the measure's time signature capacity!
+  // relative to the measure's time signature capacity and optional startBeatOffset!
   const capacityQ = measureCapacityInQuarterBeats(timeSignature);
+  const offsetQ = Math.max(0, ann.startBeatOffset ?? 0);
   const eventDurs = events.map((ev) =>
     effectiveEventQuarterBeats(ev.duration, ev.dotted, capacityQ),
   );
   const startBeats: number[] = [];
-  let totalBeats = 0;
+  let totalBeats = offsetQ;
   for (let i = 0; i < eventDurs.length; i++) {
     startBeats.push(totalBeats);
     totalBeats += eventDurs[i];
@@ -290,8 +342,10 @@ export function renderRhythmAnnotationPrimitives(
     }
   }
 
+  const leftMostX = Math.max(startX, (xs[0] ?? startX + padLeft) - 5);
   const rightMostX = (xs[xs.length - 1] ?? startX + padLeft) + 8;
-  const totalW = Math.max(24, Math.min(maxWidth, rightMostX - startX));
+  const boxX = offsetQ > 1e-4 ? leftMostX : startX;
+  const totalW = Math.max(20, Math.min(startX + maxWidth - boxX, rightMostX - boxX));
 
   // Beam & stem vertical geometry
   // Above: beams at TOP (yTop + 1.8), stems go DOWN to yBottom - 1.5
@@ -301,10 +355,10 @@ export function renderRhythmAnnotationPrimitives(
   const stemFarY = isBelow ? yTop + 1.5 : yBottom - 1.5;
   const halfStemFarY = isBelow ? beamY - 8.2 : beamY + 8.2;
 
-  // 1. Group beamable events (eighth & sixteenth non-rests) breaking on beat boundaries
+  // 1. Group beamable events (eighth & sixteenth non-rests) breaking on true measure beat boundaries
   const beamGroups: number[][] = [];
   let currentGroup: number[] = [];
-  let cumBeats = 0;
+  let cumBeats = offsetQ;
 
   for (let i = 0; i < events.length; i++) {
     const ev = events[i];
@@ -510,7 +564,7 @@ export function renderRhythmAnnotationPrimitives(
   }
 
   return {
-    x: startX,
+    x: boxX,
     y: yTop,
     width: totalW,
     height,

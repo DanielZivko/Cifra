@@ -43,6 +43,8 @@ export interface RhythmEvent {
 export interface RhythmAnnotation {
   id: string;
   position: 'above' | 'below';
+  /** Optional 0-based start offset in quarter-note beats inside the measure (default 0 = beat 1) */
+  startBeatOffset?: number;
   events: RhythmEvent[];
 }
 
@@ -116,6 +118,14 @@ export interface AudioLinkConfig {
   localFileName?: string;
   /** Unique ID for the persisted local audio file linked to this song */
   localAudioId?: string;
+  /** Optional Google Drive file ID for opt-in synced audio (local audio or cached YouTube MP3) */
+  driveAudioFileId?: string;
+  /** Stable filename of the synced audio file inside Google Drive (Cifra/Audio) */
+  driveAudioFileName?: string;
+  /** MIME type of the Drive-synced audio file (e.g. 'audio/mpeg') */
+  driveAudioMimeType?: string;
+  /** Byte size of the Drive-synced audio file */
+  driveAudioSizeBytes?: number;
   syncMap?: BeatSyncMap;
 }
 

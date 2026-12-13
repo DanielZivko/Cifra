@@ -17,6 +17,7 @@ import {
   saveGoogleOAuthOverride,
 } from '../../sync/googleConfig';
 import { useGoogleSyncStore } from '../../sync/useGoogleSyncStore';
+import { useSettingsStore } from '../../store/useSettingsStore';
 
 interface GoogleSyncButtonProps {
   variant?: 'toolbar' | 'floating';
@@ -87,7 +88,7 @@ export const GoogleOAuthSetupModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 safe-area-screen backdrop-blur-xs"
       onClick={() => setOpen(false)}
     >
       <div
@@ -239,6 +240,7 @@ export const GoogleSyncButton: React.FC<GoogleSyncButtonProps> = ({ variant = 't
   const login = useGoogleSyncStore((s) => s.login);
   const logout = useGoogleSyncStore((s) => s.logout);
   const syncNow = useGoogleSyncStore((s) => s.syncNow);
+  const cancelSync = useGoogleSyncStore((s) => s.cancelSync);
   const setSetupModalOpen = useGoogleSyncStore((s) => s.setSetupModalOpen);
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -404,15 +406,25 @@ export const GoogleSyncButton: React.FC<GoogleSyncButtonProps> = ({ variant = 't
             )}
 
             <div className="pt-1 flex flex-col gap-1.5">
-              <button
-                type="button"
-                disabled={status === 'syncing'}
-                onClick={() => void syncNow('manual')}
-                className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-bold text-neutral-950 hover:bg-amber-300 disabled:opacity-50 transition"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${status === 'syncing' ? 'animate-spin' : ''}`} />
-                <span>Sincronizar agora</span>
-              </button>
+              {status === 'syncing' ? (
+                <button
+                  type="button"
+                  onClick={() => cancelSync()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-400/20 px-3 py-1.5 text-xs font-semibold text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-400/30 transition"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>Cancelar sincronização</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void syncNow('manual')}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-bold text-neutral-950 hover:bg-amber-300 disabled:opacity-50 transition"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Sincronizar agora</span>
+                </button>
+              )}
 
               <a
                 href={driveFolderUrl}
@@ -423,6 +435,18 @@ export const GoogleSyncButton: React.FC<GoogleSyncButtonProps> = ({ variant = 't
                 <span>Abrir Meu Drive/Cifra</span>
                 <ExternalLink className="h-3.5 w-3.5 text-neutral-400" />
               </a>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  useSettingsStore.getState().setSettingsModalOpen(true);
+                }}
+                className="flex w-full items-center justify-between rounded-xl bg-[#343434] px-3 py-1.5 text-[11.5px] text-neutral-200 hover:bg-[#404040] transition"
+              >
+                <span>Configurações de áudio no Drive</span>
+                <Settings2 className="h-3.5 w-3.5 text-amber-300" />
+              </button>
 
               <button
                 type="button"

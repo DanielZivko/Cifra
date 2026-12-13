@@ -35,15 +35,44 @@ const SESSION_STORAGE_KEY = 'cifra_google_auth_session_v1';
 
 let inFlightRefresh: Promise<GoogleAuthSession> | null = null;
 
-function callFetch(
+const DEFAULT_AUTH_FETCH_TIMEOUT_MS = 15_000;
+
+async function callFetch(
   fetchImpl: typeof fetch | undefined,
   input: RequestInfo | URL,
   init?: RequestInit,
+  timeoutMs = DEFAULT_AUTH_FETCH_TIMEOUT_MS,
 ): Promise<Response> {
-  if (!fetchImpl || fetchImpl === globalThis.fetch) {
-    return globalThis.fetch(input, init);
+  const controller =
+    typeof AbortController !== 'undefined' && !init?.signal && timeoutMs > 0
+      ? new AbortController()
+      : null;
+  let timedOut = false;
+  const timer =
+    controller !== null
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  const finalInit: RequestInit | undefined = controller
+    ? { ...init, signal: controller.signal }
+    : init;
+
+  try {
+    if (!fetchImpl || fetchImpl === globalThis.fetch) {
+      return await globalThis.fetch(input, finalInit);
+    }
+    return await fetchImpl(input, finalInit);
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('Tempo esgotado ao autenticar com o Google. Verifique sua conexão.');
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
-  return fetchImpl(input, init);
 }
 
 function base64UrlEncode(bytes: Uint8Array): string {
@@ -136,7 +165,7 @@ export async function hydrateStoredGoogleSession(): Promise<GoogleAuthSession | 
   if (local) return local;
   if (detectSyncPlatform() === 'macos' && typeof fetch === 'function') {
     try {
-      const res = await fetch('/api/oauth/google/tokens', { cache: 'no-store' });
+      const res = await callFetch(undefined, '/api/oauth/google/tokens', { cache: 'no-store' }, 5_000);
       if (res.status === 200) {
         const parsed = (await res.json()) as Partial<GoogleAuthSession>;
         if (parsed && typeof parsed.accessToken === 'string' && parsed.user?.email) {

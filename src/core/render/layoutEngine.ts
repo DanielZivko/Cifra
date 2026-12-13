@@ -25,6 +25,7 @@ import {
   PAGE_WIDTH,
   type AnnotationHitBox,
   type FontKey,
+  type FormHighlightBox,
   type MeasureHitBox,
   type NavJumpHitBox,
   type RenderPage,
@@ -84,8 +85,52 @@ function estimateTextWidth(text: string, fontSize: number, font: FontKey): numbe
 }
 
 /**
+ * Centralized vertical typography metrics for stacked chord engraving (Barlow Condensed cap height ≈ 0.72).
+ *
+ * Fundamental invariants:
+ * 1. Top tier cap top NEVER protrudes above the root's cap height (`rootBaseY - 0.72 * rootFs`).
+ * 2. Leading minor `-` in stacked chords is optically lowered (`minorDashDropRatio`) so its stroke
+ *    aligns near the vertical center of the root (`rootBaseY - 0.36 * rootFs`) instead of floating up high.
+ * 3. Crisp vertical clearance is preserved between every tier (type / extensions / slash bass).
+ */
+const CHORD_STACK_METRICS = {
+  /** Root vertical lift when slash bass hangs below the stack */
+  bassRootLift: 0.04,
+  /** 3-tier stack: chordType + extensions + /bass (e.g. Db7(#11)/Ab, G-7(9)/F) */
+  threeTier: {
+    typeFs: 0.38,
+    typeYOffset: 0.44, // cap top = -0.714 (flush inside root cap -0.72)
+    extFs: 0.32,
+    extYOffset: 0.15, // cap top = -0.380 (0.060 clearance below type)
+    bassFs: 0.50,
+    bassYOffset: 0.27, // slash top = -0.080 (0.070 clearance below ext)
+    slashHeightRatio: 0.70,
+    minorDashDropRatio: 0.16,
+  },
+  /** 2-tier stack without bass: chordType + extensions (e.g. G7(9), G7(b9/13), GΔ#5) */
+  twoTierExt: {
+    typeFs: 0.46,
+    typeYOffset: 0.37, // cap top = -0.701 (flush inside root cap -0.72)
+    extFs: 0.38,
+    extYOffset: 0.01, // cap top = -0.284 (0.086 clearance below type)
+    minorDashDropRatio: 0.16,
+  },
+  /** 2-tier stack with slash bass: quality/ext + /bass (e.g. G-6/Bb, G-7/F, G-/F, D7/A, A7sus/E) */
+  twoTierBass: {
+    topFs: 0.46,
+    topYOffset: 0.33, // cap top = -0.661 (below root cap -0.72), bottom at root center
+    bassFs: 0.56,
+    bassYOffset: 0.18, // slash top = -0.234 (0.096 clearance below top tier)
+    slashHeightRatio: 0.74,
+    minorDashDropRatio: 0.22, // places '-' stroke center at ~-0.376 (aligned to root center -0.36!)
+  },
+} as const;
+
+/**
  * Renders a chord token string (type or extension) that may contain musical vector symbols
  * (♯, ♭, Δ, ø, °) cleanly without relying on OS font fallback.
+ * When `minorDashDropRatio > 0`, a leading minor `-` is optically lowered so it aligns toward
+ * the vertical center of the root note in stacked chord layouts.
  */
 function renderMusicalTokens(
   text: string,
@@ -94,6 +139,7 @@ function renderMusicalTokens(
   fontSize: number,
   color: string,
   font: FontKey = 'chordSemiBold',
+  minorDashDropRatio = 0,
 ): { primitives: RenderPrimitive[]; width: number } {
   const primitives: RenderPrimitive[] = [];
   let cx = startX;
@@ -115,8 +161,22 @@ function renderMusicalTokens(
     buffer = '';
   };
 
-  for (const ch of text) {
-    if (ch === '♯') {
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (i === 0 && ch === '-' && minorDashDropRatio > 0) {
+      flushBuffer();
+      primitives.push({
+        type: 'text',
+        x: cx,
+        y: baselineY + fontSize * minorDashDropRatio,
+        text: '-',
+        font,
+        fontSize,
+        color,
+        align: 'left',
+      });
+      cx += estimateCharWidth('-', fontSize, font);
+    } else if (ch === '♯') {
       flushBuffer();
       const g = drawSharpGlyph(cx, baselineY - fontSize * 0.08, fontSize * 0.78, color);
       primitives.push(...g.primitives);
@@ -402,7 +462,7 @@ function renderChordAt(
     let cx = x;
 
     // Slight upward nudge when bass hangs beneath the stack so everything stays inside the measure
-    const rootBaseY = hasBass ? baselineY - rootFs * 0.04 : baselineY;
+    const rootBaseY = hasBass ? baselineY - rootFs * CHORD_STACK_METRICS.bassRootLift : baselineY;
 
     if (parts.root) {
       primitives.push({
@@ -432,23 +492,25 @@ function renderChordAt(
     let maxRightX = cx;
 
     if (hasType && hasExt && hasBass && parts.bassRoot) {
-      // 3-tier stack matching reference: Db + [sus7 / (#11) / /Ab] with crisp breathing room!
-      const typeFs = rootFs * 0.42;
-      const extFs = rootFs * 0.34;
-      const bassFs = rootFs * 0.52;
+      // 3-tier stack: chordType (top), extensions (middle), /bass (bottom) inside root cap height
+      const m3 = CHORD_STACK_METRICS.threeTier;
+      const typeFs = rootFs * m3.typeFs;
+      const extFs = rootFs * m3.extFs;
+      const bassFs = rootFs * m3.bassFs;
 
       const tDraw = renderMusicalTokens(
         chordType,
         stackX,
-        rootBaseY - rootFs * 0.62,
+        rootBaseY - rootFs * m3.typeYOffset,
         typeFs,
         color,
         'chordSemiBold',
+        m3.minorDashDropRatio,
       );
       const eDraw = renderMusicalTokens(
         extensions,
         stackX,
-        rootBaseY - rootFs * 0.31,
+        rootBaseY - rootFs * m3.extYOffset,
         extFs,
         color,
         'chordMedium',
@@ -458,31 +520,33 @@ function renderChordAt(
         parts.bassRoot,
         parts.bassAccidental,
         bX,
-        rootBaseY + rootFs * 0.27,
+        rootBaseY + rootFs * m3.bassYOffset,
         bassFs,
         color,
-        0.74,
+        m3.slashHeightRatio,
       );
 
       primitives.push(...tDraw.primitives, ...eDraw.primitives, ...bDraw.primitives);
       maxRightX = Math.max(maxRightX, stackX + tDraw.width, stackX + eDraw.width, bX + bDraw.width);
     } else if (hasType && hasExt) {
       // 2-tier stack: chordType on top, extensions below (e.g. Dbsus7(#11), G7(b9/13))
-      const typeFs = rootFs * 0.48;
-      const extFs = rootFs * 0.38;
+      const m2e = CHORD_STACK_METRICS.twoTierExt;
+      const typeFs = rootFs * m2e.typeFs;
+      const extFs = rootFs * m2e.extFs;
 
       const tDraw = renderMusicalTokens(
         chordType,
         stackX,
-        rootBaseY - rootFs * 0.44,
+        rootBaseY - rootFs * m2e.typeYOffset,
         typeFs,
         color,
         'chordSemiBold',
+        m2e.minorDashDropRatio,
       );
       const eDraw = renderMusicalTokens(
         extensions,
         stackX,
-        rootBaseY - rootFs * 0.02,
+        rootBaseY - rootFs * m2e.extYOffset,
         extFs,
         color,
         'chordMedium',
@@ -490,28 +554,30 @@ function renderChordAt(
       primitives.push(...tDraw.primitives, ...eDraw.primitives);
       maxRightX = Math.max(maxRightX, stackX + tDraw.width, stackX + eDraw.width);
     } else if ((hasType || hasExt) && hasBass && parts.bassRoot) {
-      // 2-tier stack: quality/ext on top, /bass below (e.g. A7sus/E, E-7/D, C(add9)/E)
+      // 2-tier stack: quality/ext on top, /bass below (e.g. G-6/Bb, A7sus/E, E-7/D, C(add9)/E)
+      const m2b = CHORD_STACK_METRICS.twoTierBass;
       const topStr = hasType ? chordType : extensions;
-      const topFs = rootFs * 0.46;
-      const bassFs = rootFs * 0.56;
+      const topFs = rootFs * m2b.topFs;
+      const bassFs = rootFs * m2b.bassFs;
 
       const tDraw = renderMusicalTokens(
         topStr,
         stackX,
-        rootBaseY - rootFs * 0.46,
+        rootBaseY - rootFs * m2b.topYOffset,
         topFs,
         color,
         'chordSemiBold',
+        hasType ? m2b.minorDashDropRatio : 0,
       );
       const bX = Math.max(x + rootFs * 0.30, stackX - rootFs * 0.04);
       const bDraw = drawSlashBassAt(
         parts.bassRoot,
         parts.bassAccidental,
         bX,
-        rootBaseY + rootFs * 0.18,
+        rootBaseY + rootFs * m2b.bassYOffset,
         bassFs,
         color,
-        0.76,
+        m2b.slashHeightRatio,
       );
       primitives.push(...tDraw.primitives, ...bDraw.primitives);
       maxRightX = Math.max(maxRightX, stackX + tDraw.width, bX + bDraw.width);
@@ -921,6 +987,24 @@ export function layoutSongScene(song: SongDocument): RenderScene {
   pagedRows.forEach((pageRows, pageIndex) => {
     const primitives: RenderPrimitive[] = [];
     const measureBoxes: MeasureHitBox[] = [];
+    const formHighlights: FormHighlightBox[] = [];
+    const addFormHighlight = (
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+      kind: FormHighlightBox['kind'],
+      category: FormHighlightBox['category'],
+      seedBase: number,
+    ) => {
+      if (width <= 0 || height <= 0) return;
+      const seed =
+        ((pageIndex + 1) * 73856093) ^
+        (Math.round(x * 10) * 19349663) ^
+        (Math.round(y * 10) * 83492791) ^
+        (seedBase * 2654435761);
+      formHighlights.push({ x, y, width, height, kind, category, seed: seed >>> 0 });
+    };
 
     primitives.push({
       type: 'rect',
@@ -1032,6 +1116,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         position: 'above' | 'below';
         rStack: number;
         barRightX: number;
+        startsAtBeatOne: boolean;
         box: RenderedRhythmBox;
       }> = [];
       const rowVoltaObstacles: Array<{ x1: number; x2: number; y1: number; y2: number }> = [];
@@ -1119,9 +1204,17 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           ),
         );
 
+        if (m.leftBarline === 'repeat-start') {
+          addFormHighlight(barX - 1.5, barTopY - 1, 13.5, barBottomY - barTopY + 2, 'barline', 'repeats', mIdx * 17 + 1);
+        }
+
         primitives.push(
           ...drawRightBarline(m.rightBarline, nextM?.leftBarline, barRightX, barTopY, barBottomY),
         );
+
+        if (m.rightBarline === 'repeat-end') {
+          addFormHighlight(barRightX - 12, barTopY - 1, 13.5, barBottomY - barTopY + 2, 'barline', 'repeats', mIdx * 17 + 2);
+        }
 
         const hasRepeatTextAnn = Boolean(
           m.rightBarline === 'repeat-end' &&
@@ -1143,6 +1236,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           };
           rowVoltaObstacles.push(repBox);
           rowAboveFixedObstacles.push(repBox);
+          addFormHighlight(
+            repBox.x1,
+            repBox.y1 + 2.5,
+            repBox.x2 - repBox.x1,
+            repBox.y2 - repBox.y1 - 2.5,
+            'text',
+            'voltasAndCounts',
+            mIdx * 17 + 3,
+          );
           primitives.push(
             {
               type: 'text',
@@ -1235,6 +1337,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               };
               rowVoltaObstacles.push(segnoBox);
               rowAboveFixedObstacles.push(segnoBox);
+              addFormHighlight(
+                segnoBox.x1,
+                segnoBox.y1 + 1,
+                segnoBox.x2 - segnoBox.x1,
+                segnoBox.y2 - segnoBox.y1 - 2,
+                'symbol',
+                'nav',
+                mIdx * 17 + 4,
+              );
               primitives.push(...drawSegnoGlyph(leftMarkerX, barTopY - 13.5, 18.5, BLACK));
               aboveSymbolClearX = Math.max(aboveSymbolClearX, leftMarkerX + 13.5);
             } else if (marker === 'coda') {
@@ -1246,6 +1357,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               };
               rowVoltaObstacles.push(codaBox);
               rowAboveFixedObstacles.push(codaBox);
+              addFormHighlight(
+                codaBox.x1,
+                codaBox.y1 + 1,
+                codaBox.x2 - codaBox.x1,
+                codaBox.y2 - codaBox.y1 - 2,
+                'symbol',
+                'nav',
+                mIdx * 17 + 5,
+              );
               primitives.push(...drawCodaGlyph(leftMarkerX, barTopY - 13.5, 18.5, BLACK));
               aboveSymbolClearX = Math.max(aboveSymbolClearX, leftMarkerX + 14.5);
             } else {
@@ -1268,6 +1388,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
                 if (placeBelow) {
                   const textY = barBottomY + 17.5;
+                  addFormHighlight(
+                    belowRightX - baseTextW,
+                    textY - baseMarkerFontSize * 0.85,
+                    baseTextW,
+                    baseMarkerFontSize * 0.98,
+                    'text',
+                    'nav',
+                    mIdx * 17 + 6,
+                  );
                   primitives.push({
                     type: 'text',
                     x: belowRightX,
@@ -1330,6 +1459,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                   };
                   rowVoltaObstacles.push(markerBox);
                   rowAboveFixedObstacles.push(markerBox);
+                  addFormHighlight(
+                    markerBox.x1,
+                    markerBox.y1 + 1.5,
+                    markerBox.x2 - markerBox.x1,
+                    markerBox.y2 - markerBox.y1 - 2.0,
+                    'text',
+                    'nav',
+                    mIdx * 17 + 7,
+                  );
                   if (marker === 'to-coda') {
                     const glyphY = textY - glyphSize * 0.36;
                     primitives.push(
@@ -1593,6 +1731,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
             if (directive && trailPart.trim().length > 0) {
               const boldW = estimateTextWidth(boldPart, annFontSize, 'uiSemiBold');
+              addFormHighlight(
+                leftEdgeX,
+                annY - annFontSize * 0.85,
+                boldW,
+                annFontSize * 0.98,
+                'text',
+                navParsed ? 'nav' : 'voltasAndCounts',
+                mIdx * 17 + 8,
+              );
               primitives.push(
                 {
                   type: 'text',
@@ -1616,6 +1763,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                 },
               );
             } else if (directive) {
+              addFormHighlight(
+                leftEdgeX,
+                annY - annFontSize * 0.85,
+                textW,
+                annFontSize * 0.98,
+                'text',
+                navParsed ? 'nav' : 'voltasAndCounts',
+                mIdx * 17 + 9,
+              );
               primitives.push({
                 type: 'text',
                 x: textDrawX,
@@ -1655,18 +1811,59 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         // Tablature-style rhythmic notation (Ctrl+R · stems + beams, no noteheads, inverted when below)
         const rhythmBoxes: RhythmHitBox[] = [];
         if (m.rhythmAnnotations && m.rhythmAnnotations.length > 0) {
-          let rhyAboveIdx = 0;
-          let rhyBelowIdx = 0;
+          const aboveLanes: Array<Array<[number, number]>> = [];
+          const belowLanes: Array<Array<[number, number]>> = [];
+          const effTs = getEffectiveTimeSignature(measures, song.meta.timeSignature, mIdx);
+
+          const allocRhythmLane = (
+            lanes: Array<Array<[number, number]>>,
+            x1: number,
+            x2: number,
+          ): number => {
+            for (let laneIdx = 0; laneIdx < lanes.length; laneIdx += 1) {
+              const overlaps = lanes[laneIdx].some(([a, b]) => x1 < b + 2 && x2 > a - 2);
+              if (!overlaps) {
+                lanes[laneIdx].push([x1, x2]);
+                return laneIdx;
+              }
+            }
+            lanes.push([[x1, x2]]);
+            return lanes.length - 1;
+          };
+
           m.rhythmAnnotations.forEach((rhy) => {
             if (!rhy.events || rhy.events.length === 0) return;
             const isBelow = rhy.position === 'below';
-            const rStack = isBelow ? rhyBelowIdx++ : rhyAboveIdx++;
+            const offsetQ = Math.max(0, rhy.startBeatOffset ?? 0);
+            // When starting at beat 1 (offset 0), clear left-side above symbols (section badge, Segno).
+            // When starting mid-measure (offset > 0), anchor to innerX so beats align directly with chord cells!
+            const startX =
+              isBelow || offsetQ > 1e-4 ? innerX : Math.max(innerX, aboveSymbolClearX);
+            const maxW = Math.max(26, barRightX - startX - 2);
+
+            // Probe horizontal span first to pack non-overlapping mid-bar rhythms on the same vertical row
+            const probePrims: RenderPrimitive[] = [];
+            const probeBox = renderRhythmAnnotationPrimitives(
+              rhy,
+              startX,
+              0,
+              maxW,
+              probePrims,
+              effTs,
+              true,
+            );
+            if (!probeBox) return;
+
+            const rStack = allocRhythmLane(
+              isBelow ? belowLanes : aboveLanes,
+              probeBox.x,
+              probeBox.x + probeBox.width,
+            );
+
             // Positioned snugly next to its measure (above or below) for unambiguous visual anchoring
             const yTop = isBelow
               ? barBottomY + 0.5 + belowAnnCount * 14.5 + rStack * 17.0
               : barTopY - (hasSecChords ? 33.0 : 16.5) - aboveAnnCount * 14.0 - rStack * 17.0;
-            const startX = isBelow ? innerX : Math.max(innerX, aboveSymbolClearX);
-            const maxW = Math.max(26, barRightX - startX - 2);
 
             const rhyPrims: RenderPrimitive[] = [];
             const box = renderRhythmAnnotationPrimitives(
@@ -1675,7 +1872,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               yTop,
               maxW,
               rhyPrims,
-              getEffectiveTimeSignature(measures, song.meta.timeSignature, mIdx),
+              effTs,
               true,
             );
             if (!box) return;
@@ -1686,6 +1883,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               position: rhy.position,
               rStack,
               barRightX,
+              startsAtBeatOne: offsetQ < 1e-4,
               box,
             });
 
@@ -1754,10 +1952,18 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         for (const carry of carryRowRhythmTies) {
           const firstEntry =
             rowRhythmEntries.find(
-              (e) => e.colIdx === 0 && e.position === carry.position && e.rStack === carry.rStack,
+              (e) =>
+                e.colIdx === 0 &&
+                e.startsAtBeatOne &&
+                e.position === carry.position &&
+                e.rStack === carry.rStack,
             ) ??
             rowRhythmEntries.find(
-              (e) => e.colIdx === 0 && e.position === carry.position && e.rStack === 0,
+              (e) =>
+                e.colIdx === 0 &&
+                e.startsAtBeatOne &&
+                e.position === carry.position &&
+                e.rStack === 0,
             );
           if (firstEntry && !firstEntry.box.firstEventIsRest) {
             const x2 = firstEntry.box.firstEventX - 1.0;
@@ -1778,12 +1984,14 @@ export function layoutSongScene(song: SongDocument): RenderScene {
             rowRhythmEntries.find(
               (e) =>
                 e.colIdx === entry.colIdx + 1 &&
+                e.startsAtBeatOne &&
                 e.position === entry.position &&
                 e.rStack === entry.rStack,
             ) ??
             rowRhythmEntries.find(
               (e) =>
                 e.colIdx === entry.colIdx + 1 &&
+                e.startsAtBeatOne &&
                 e.position === entry.position &&
                 e.rStack === 0,
             );
@@ -1900,6 +2108,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
           if (directive && trailPart.trim().length > 0) {
             const boldW = estimateTextWidth(boldPart, annFontSize, 'uiSemiBold');
+            addFormHighlight(
+              leftEdgeX,
+              annY - annFontSize * 0.85,
+              boldW,
+              annFontSize * 0.98,
+              'text',
+              navParsed ? 'nav' : 'voltasAndCounts',
+              mIdx * 17 + 10,
+            );
             primitives.push(
               {
                 type: 'text',
@@ -1923,6 +2140,15 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               },
             );
           } else if (directive) {
+            addFormHighlight(
+              leftEdgeX,
+              annY - annFontSize * 0.85,
+              textW,
+              annFontSize * 0.98,
+              'text',
+              navParsed ? 'nav' : 'voltasAndCounts',
+              mIdx * 17 + 11,
+            );
             primitives.push({
               type: 'text',
               x: textDrawX,
@@ -1983,6 +2209,16 @@ export function layoutSongScene(song: SongDocument): RenderScene {
             color: BLACK,
           });
           if (voltaText.length > 0) {
+            const voltaLabelWidth = estimateTextWidth(voltaText, 13, 'uiSemiBold');
+            addFormHighlight(
+              vxStart - 1,
+              vy - 0.5,
+              Math.max(15, voltaLabelWidth + 7),
+              13.5,
+              'volta',
+              'voltasAndCounts',
+              Math.round(span.x1) * 13 + span.volta,
+            );
             voltaPrimitives.push({
               type: 'text',
               x: span.x1 + 5.0,
@@ -2052,6 +2288,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
       height: PAGE_HEIGHT,
       primitives,
       measureBoxes,
+      formHighlights,
     });
   });
 

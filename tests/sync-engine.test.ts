@@ -5,10 +5,18 @@ import { createEmptySyncState, type PersistedSyncState } from '../src/store/db';
 import {
   DRIVE_MANIFEST_FILENAME,
   GoogleDriveClient,
+  type DriveBinaryFileInfo,
   type DriveFolderLayout,
   type DriveSyncManifest,
   type DriveSyncStorage,
 } from '../src/sync/googleDriveClient';
+import {
+  buildDriveAudioFileName,
+  computeAudioBytesHash,
+  downloadDriveAudioForSong,
+  syncLocalAndYouTubeAudiosToDrive,
+  trashAllDriveAudioFiles,
+} from '../src/sync/audioDriveSync';
 import {
   computeSongSyncHash,
   parseSongFromDrive,
@@ -589,5 +597,164 @@ describe('Google Drive Sync Engine (Meu Drive/Cifra)', () => {
     });
     expect(android2.setlists[0].name).toBe('Samba Silvanei Ao Vivo');
     expect(android2.setlists[0].updatedAt).toBe(8_000);
+  });
+
+  it('aborts hung Google Drive requests via timeout so sync never gets stuck in syncing state', async () => {
+    const hangingFetch = vi.fn<typeof fetch>((_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+
+    const client = new GoogleDriveClient(async () => 'tok_123', hangingFetch, {
+      requestTimeoutMs: 40,
+    });
+
+    await expect(client.readManifest('root_1', 'man_1')).rejects.toThrow(
+      /Tempo esgotado ao comunicar com o Google Drive/i,
+    );
+  });
+
+  it('supports external AbortSignal cancellation on GoogleDriveClient', async () => {
+    const controller = new AbortController();
+    const hangingFetch = vi.fn<typeof fetch>((_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+
+    const client = new GoogleDriveClient(async () => 'tok_123', hangingFetch, {
+      signal: controller.signal,
+      requestTimeoutMs: 5_000,
+    });
+
+    const pending = client.readManifest('root_1', 'man_1');
+    setTimeout(() => controller.abort(), 15);
+    await expect(pending).rejects.toThrow(/cancelada/i);
+  });
+
+  it('opt-in Drive audio sync: preserves driveAudio refs only when enabled, deduplicates uploads, downloads on demand, and trashes on disable', async () => {
+    const songLocal = makeSong('song_drive_aud', 'Samba Gravado', 'G7', 1_000);
+    songLocal.audio = {
+      sourceType: 'local',
+      url: 'ensaio.mp3',
+      localAudioId: 'aud_local_1',
+      localFileName: 'ensaio.mp3',
+      driveAudioFileId: 'drv_aud_1',
+      driveAudioFileName: 'local__deadbeef.mp3',
+      driveAudioMimeType: 'audio/mpeg',
+      driveAudioSizeBytes: 2048,
+    };
+
+    // Default (audio sync OFF) strips both localAudioId and driveAudio* refs
+    expect(stripLocalOnlyAudio(songLocal, false).audio).toBeUndefined();
+
+    // Opt-in (audio sync ON) keeps driveAudio* refs while still stripping device-private localAudioId
+    const kept = stripLocalOnlyAudio(songLocal, true);
+    expect(kept.audio?.driveAudioFileId).toBe('drv_aud_1');
+    expect(kept.audio?.localFileName).toBe('ensaio.mp3');
+    expect(kept.audio?.localAudioId).toBeUndefined();
+
+    // Deterministic naming & byte hashing
+    const fakeMp3 = new Uint8Array(2048).fill(0x42).buffer;
+    expect(computeAudioBytesHash(fakeMp3)).toBe(computeAudioBytesHash(fakeMp3));
+
+    const ytSong = makeSong('song_yt_opt_a', 'YouTube Option A', 'Dm7', 2_000);
+    ytSong.audio = {
+      sourceType: 'youtube',
+      url: 'https://youtu.be/dQw4w9WgXcQ',
+      videoId: 'dQw4w9WgXcQ',
+    };
+    expect(buildDriveAudioFileName(ytSong, fakeMp3, 'audio/mpeg')).toBe('yt__dQw4w9WgXcQ.mp3');
+
+    // Mock binary storage + fetch for cached YouTube MP3 upload + deduplication + download + trash
+    const binFiles = new Map<string, { info: DriveBinaryFileInfo; bytes: ArrayBuffer; trashed: boolean }>();
+    let binSeq = 1;
+    const mockDrive = new MockGoogleDriveStorage() as MockGoogleDriveStorage & DriveSyncStorage;
+    mockDrive.ensureAudioFolder = async () => 'folder_audio';
+    mockDrive.listFilesInFolder = async () =>
+      Array.from(binFiles.values())
+        .filter((f) => !f.trashed)
+        .map((f) => f.info);
+    mockDrive.upsertBinaryFile = async (_parent, _existing, fileName, mimeType, bytes) => {
+      const id = `bin_${binSeq++}`;
+      const info: DriveBinaryFileInfo = { id, name: fileName, mimeType, sizeBytes: bytes.byteLength };
+      binFiles.set(id, { info, bytes, trashed: false });
+      return info;
+    };
+    mockDrive.downloadBinaryFile = async (fileId) => {
+      const f = binFiles.get(fileId);
+      if (!f || f.trashed) throw new Error('404');
+      return f.bytes;
+    };
+    const origTrash = mockDrive.trashFile.bind(mockDrive);
+    mockDrive.trashFile = async (fileId) => {
+      const b = binFiles.get(fileId);
+      if (b) {
+        b.trashed = true;
+        return;
+      }
+      return origTrash(fileId);
+    };
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      return new Response(fakeMp3, {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    }) as typeof fetch;
+
+    try {
+      // First upload -> uploads yt__dQw4w9WgXcQ.mp3
+      const res1 = await syncLocalAndYouTubeAudiosToDrive({
+        storage: mockDrive,
+        rootFolderId: 'folder_root',
+        songs: [ytSong],
+      });
+      expect(res1.uploadedCount).toBe(1);
+      expect(res1.updates[0].driveAudioFileName).toBe('yt__dQw4w9WgXcQ.mp3');
+      expect(res1.usage.fileCount).toBe(1);
+      expect(res1.usage.totalBytes).toBe(2048);
+
+      // Second song with same YouTube videoId -> reuses existing Drive file without re-uploading!
+      const ytSong2 = makeSong('song_yt_opt_a_2', 'Mesmo Vídeo', 'G7', 2_100);
+      ytSong2.audio = { sourceType: 'youtube', url: 'https://youtu.be/dQw4w9WgXcQ', videoId: 'dQw4w9WgXcQ' };
+      const res2 = await syncLocalAndYouTubeAudiosToDrive({
+        storage: mockDrive,
+        rootFolderId: 'folder_root',
+        knownAudioFolderId: res1.audioFolderId,
+        songs: [ytSong2],
+      });
+      expect(res2.uploadedCount).toBe(0);
+      expect(res2.reusedCount).toBe(1);
+      expect(res2.updates[0].driveAudioFileId).toBe(res1.updates[0].driveAudioFileId);
+
+      // Another device downloads on demand
+      const songOnAndroid: SongDocument = {
+        ...ytSong,
+        audio: {
+          ...ytSong.audio!,
+          driveAudioFileId: res1.updates[0].driveAudioFileId,
+          driveAudioFileName: res1.updates[0].driveAudioFileName,
+          driveAudioMimeType: 'audio/mpeg',
+          driveAudioSizeBytes: 2048,
+        },
+      };
+      const downloadedFile = await downloadDriveAudioForSong(mockDrive, songOnAndroid);
+      expect(downloadedFile).toBeTruthy();
+      expect(downloadedFile?.size).toBe(2048);
+
+      // Trashing all remote audio files moves them to Trash
+      const trashed = await trashAllDriveAudioFiles(mockDrive, 'folder_root', res1.audioFolderId);
+      expect(trashed).toBe(1);
+      expect(await mockDrive.listFilesInFolder('folder_audio')).toHaveLength(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

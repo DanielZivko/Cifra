@@ -531,4 +531,82 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     expect(rightNodes2[0].y).toBeGreaterThan(titleNode2!.y + 8);
     expect(scene2.pages[0].measureBoxes[0].y).toBeGreaterThan(Math.max(...rightNodes2.map((n) => n.y)));
   });
+
+  it('keeps stacked chord qualities inside root cap height and centers minor "-" optically on slash chords like G-6/Bb', () => {
+    const ts44 = { beats: 4, beatType: 4 };
+    const chords = [
+      'G-6/Bb',
+      'G-7/F',
+      'G-/F',
+      'G-7(9)/F',
+      'G-maj7/F#',
+      'D7/A',
+      'G7(9)',
+      'Db7(#11)/Ab',
+    ];
+    const baseSong = createDemoLibrary().songs[0];
+    const song = {
+      ...baseSong,
+      meta: {
+        ...baseSong.meta,
+        title: 'Stacked Alignment Matrix',
+        timeSignature: ts44,
+        barsPerSystem: 8,
+        chordStyle: 'ireal' as const,
+      },
+      measures: chords.map((c) => makeMeasure([c], ts44)),
+    };
+
+    const scene = layoutSongScene(song);
+    const page = scene.pages[0];
+
+    const flattenPrims = (prims: typeof page.primitives): typeof page.primitives => {
+      const out: typeof page.primitives = [];
+      for (const p of prims) {
+        if (p.type === 'scaleX') out.push(...flattenPrims(p.children));
+        else out.push(p);
+      }
+      return out;
+    };
+    const allPrims = flattenPrims(page.primitives);
+
+    for (let i = 0; i < chords.length; i++) {
+      const mb = page.measureBoxes[i];
+      const texts = allPrims.filter(
+        (p): p is Extract<typeof p, { type: 'text' }> =>
+          p.type === 'text' &&
+          p.x >= mb.x &&
+          p.x <= mb.x + mb.width &&
+          p.y >= mb.y - 10 &&
+          p.y <= mb.y + mb.height + 15,
+      );
+      const root = texts[0];
+      expect(root).toBeTruthy();
+      const rootCapTop = root.y - root.fontSize * 0.72;
+      const rootCenterY = root.y - root.fontSize * 0.36;
+
+      // Invariant 1: NO upper token in any stacked chord protrudes above the root's cap height
+      for (const t of texts.slice(1)) {
+        const capTop = t.y - t.fontSize * 0.72;
+        expect(capTop).toBeGreaterThanOrEqual(rootCapTop - 0.5);
+      }
+
+      // Invariant 2: For 2-tier minor slash chords (G-6/Bb, G-7/F, G-/F, G-maj7/F#),
+      // "-" sits optically near the vertical center of the root and lower than the following extension digit
+      if (chords[i] === 'G-6/Bb') {
+        const dash = texts.find((t) => t.text === '-');
+        const six = texts.find((t) => t.text === '6');
+        const bass = texts.find((t) => t.text === 'B');
+        expect(dash).toBeTruthy();
+        expect(six).toBeTruthy();
+        expect(bass).toBeTruthy();
+        // "-" baseline is lowered relative to "6" so its visual center (~y - 0.32*fs) aligns near rootCenterY
+        expect(dash!.y).toBeGreaterThan(six!.y);
+        const dashVisualCenter = dash!.y - dash!.fontSize * 0.32;
+        expect(Math.abs(dashVisualCenter - rootCenterY)).toBeLessThan(root.fontSize * 0.06);
+        // "6" sits below root cap top and cleanly above slash bass
+        expect(six!.y).toBeLessThan(bass!.y - bass!.fontSize * 0.74);
+      }
+    }
+  });
 });

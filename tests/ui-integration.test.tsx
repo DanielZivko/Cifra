@@ -3,15 +3,23 @@ import { describe, expect, it, beforeEach } from 'vitest';
 import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import { App } from '../src/App';
 import { useCifraStore } from '../src/store/useCifraStore';
+import { useSettingsStore } from '../src/store/useSettingsStore';
 import { useGoogleSyncStore } from '../src/sync/useGoogleSyncStore';
 import * as googleConfig from '../src/sync/googleConfig';
 import { createDemoLibrary } from '../src/core/model/defaults';
 import { layoutSongScene } from '../src/core/render/layoutEngine';
 import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
-import { resetYtCacheManagerForTests } from '../src/audio/ytCacheManager';
+import { Capacitor } from '@capacitor/core';
+import { CifraAudioController } from '../src/audio/audioController';
+import {
+  ensureYouTubeMp3Cached,
+  isYouTubeMp3DownloadSupported,
+  resetYtCacheManagerForTests,
+} from '../src/audio/ytCacheManager';
 
 describe('Cifra App UI & KeyEngine integration', () => {
   beforeEach(() => {
+    useSettingsStore.getState().resetSettingsForTests();
     const demo = createDemoLibrary();
     useCifraStore.setState({
       initialized: true,
@@ -743,8 +751,10 @@ describe('Cifra App UI & KeyEngine integration', () => {
   it('allows renaming setlists inline and picking playlist song keys via custom popover (no native select)', () => {
     render(<App />);
 
-    // Rename Setlist 1 inline via pencil button
-    fireEvent.click(screen.getByLabelText('Editar nome da setlist Setlist 1'));
+    // Rename Setlist 1 inline via the ⋯ setlist menu
+    fireEvent.click(screen.getByLabelText('Mais opções da setlist Setlist 1'));
+    const slMenu = screen.getByRole('menu', { name: 'Opções da setlist Setlist 1' });
+    fireEvent.click(within(slMenu).getByRole('menuitem', { name: /Renomear setlist/i }));
     const renameInput = screen.getByLabelText('Renomear setlist Setlist 1') as HTMLInputElement;
     fireEvent.change(renameInput, { target: { value: 'Roda de Samba' } });
     fireEvent.keyDown(renameInput, { key: 'Enter' });
@@ -1545,5 +1555,530 @@ describe('Cifra App UI & KeyEngine integration', () => {
     fireEvent.keyDown(window, { key: '5', code: 'Digit5', altKey: true });
     fireEvent.keyDown(window, { key: '6', code: 'Digit6', altKey: true });
     expect(useCifraStore.getState().getActiveSong().measures[1].voltas).toEqual([5, 6]);
+  });
+
+  it('preserves sheet scroll position when committing inline text edit by clicking a measure', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+
+    const main = document.querySelector('main') as HTMLElement;
+    expect(main).toBeTruthy();
+    main.scrollTop = 420;
+    main.scrollLeft = 24;
+
+    // Open inline text edit and type some text
+    act(() => {
+      useCifraStore.getState().startInlineTextEdit(0);
+    });
+    const inlineInput = screen.getByPlaceholderText('Texto na pauta...') as HTMLInputElement;
+    fireEvent.change(inlineInput, { target: { value: 'Refrão' } });
+    inlineInput.focus();
+
+    // Simulate a WebKit/browser scroll jump during blur
+    const origBlur = inlineInput.blur.bind(inlineInput);
+    inlineInput.blur = () => {
+      main.scrollTop = 0;
+      origBlur();
+    };
+
+    // Click on a measure slot to conclude editing
+    const slotRects = document.querySelectorAll('svg rect.cursor-text');
+    expect(slotRects.length).toBeGreaterThan(1);
+    fireEvent.pointerDown(slotRects[1], { button: 0, clientX: 100, clientY: 200 });
+
+    expect(useCifraStore.getState().inlineTextEdit).toBeNull();
+    expect(main.scrollTop).toBe(420);
+    expect(main.scrollLeft).toBe(24);
+    expect(useCifraStore.getState().getActiveSong().measures[0].annotations.some((a) => a.text === 'Refrão')).toBe(
+      true,
+    );
+  });
+
+  it('inserts a measure AFTER the selected measure via Toolbar button and Ctrl+Shift+= and transfers manual line break', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong('setlist_1', 'Inserir UI', 'Bossa Nova');
+      st.setSlotText(0, 0, 'Cmaj7', false);
+      st.setSlotText(1, 0, 'Dm7', false);
+      st.toggleLineBreakAfter(0);
+      st.setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+
+    // Toolbar primary button inserts after measure 0 and moves manual lineBreakAfter to measure 1
+    fireEvent.click(screen.getByLabelText('Inserir compasso'));
+    let song = useCifraStore.getState().getActiveSong();
+    expect(song.measures[0].slots[0].rawText).toBe('Cmaj7');
+    expect(song.measures[0].lineBreakAfter).toBeUndefined();
+    expect(song.measures[1].slots[0].rawText).toBe('');
+    expect(song.measures[1].lineBreakAfter).toBe(true);
+    expect(song.measures[2].slots[0].rawText).toBe('Dm7');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 1, slotIndex: 0 });
+
+    // Ctrl+Shift+= inserts after measure 1 and transfers the line break to measure 2
+    fireEvent.keyDown(window, { key: '+', code: 'Equal', ctrlKey: true, shiftKey: true });
+    song = useCifraStore.getState().getActiveSong();
+    expect(song.measures[1].lineBreakAfter).toBeUndefined();
+    expect(song.measures[2].slots[0].rawText).toBe('');
+    expect(song.measures[2].lineBreakAfter).toBe(true);
+    expect(song.measures[3].slots[0].rawText).toBe('Dm7');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 2, slotIndex: 0 });
+  });
+
+  it('returns clear fallback error without calling /api/yt-cache/download on native Capacitor platforms', async () => {
+    resetYtCacheManagerForTests();
+    const nativeSpy = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      expect(isYouTubeMp3DownloadSupported()).toBe(false);
+      const res = await ensureYouTubeMp3Cached('dQw4w9WgXcQ');
+      expect(res.ok).toBe(false);
+      expect(res.error).toMatch(/Android\/iOS/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      nativeSpy.mockRestore();
+      fetchSpy.mockRestore();
+      resetYtCacheManagerForTests();
+    }
+  });
+
+  it('supports touch-friendly setlist actions: menu rename, long-press song move up/down, and Pointer Events drag reorder', () => {
+    vi.useFakeTimers();
+    try {
+      render(<App />);
+      act(() => {
+        const st = useCifraStore.getState();
+        if (st.focusMode) st.toggleFocusMode();
+        st.addSong('setlist_1', 'Segunda Touch', 'Samba');
+        st.addSong('setlist_1', 'Terceira Touch', 'Samba');
+      });
+
+      const slBefore = useCifraStore.getState().setlists.find((s) => s.id === 'setlist_1')!;
+      const [id0, id1, id2, ...restIds] = slBefore.entries!.map((e) => e.songId);
+
+      // 1. Open Setlist action menu via ⋯ button -> rename setlist
+      fireEvent.click(screen.getByTestId('setlist-menu-btn-setlist_1'));
+      const slMenu = screen.getByRole('menu', { name: /Opções da setlist/i });
+      fireEvent.click(within(slMenu).getByRole('menuitem', { name: /Renomear setlist/i }));
+      const renameInput = screen.getByLabelText(/Renomear setlist/i) as HTMLInputElement;
+      fireEvent.change(renameInput, { target: { value: 'Show no Palco' } });
+      fireEvent.keyDown(renameInput, { key: 'Enter' });
+      expect(
+        useCifraStore.getState().setlists.find((s) => s.id === 'setlist_1')?.name,
+      ).toBe('Show no Palco');
+
+      // 2. Long-press setlist song card 0 -> opens Song Action Menu -> Mover para baixo
+      const card0 = screen.getByTestId(`setlist-song-card-setlist_1-${id0}`);
+      fireEvent.pointerDown(card0, { pointerType: 'touch', clientX: 80, clientY: 140 });
+      act(() => {
+        vi.advanceTimersByTime(460);
+      });
+      const songMenu = screen.getByRole('menu', { name: /Ações para .* na setlist Show no Palco/i });
+      fireEvent.click(within(songMenu).getByRole('menuitem', { name: /Mover para baixo/i }));
+      expect(
+        useCifraStore.getState().setlists.find((s) => s.id === 'setlist_1')!.entries!.map((e) => e.songId),
+      ).toEqual([id1, id0, id2, ...restIds]);
+
+      // 3. Pointer-Events drag handle reorders song 3 (id2, currently index 2) to top of list (above id1 at index 0)
+      const card1 = screen.getByTestId(`setlist-song-card-setlist_1-${id1}`);
+      const card0Now = screen.getByTestId(`setlist-song-card-setlist_1-${id0}`);
+      const card2 = screen.getByTestId(`setlist-song-card-setlist_1-${id2}`);
+      card1.getBoundingClientRect = () =>
+        ({ top: 100, bottom: 140, height: 40, left: 0, right: 200, width: 200, x: 0, y: 100, toJSON: () => {} }) as DOMRect;
+      card0Now.getBoundingClientRect = () =>
+        ({ top: 140, bottom: 180, height: 40, left: 0, right: 200, width: 200, x: 0, y: 140, toJSON: () => {} }) as DOMRect;
+      card2.getBoundingClientRect = () =>
+        ({ top: 180, bottom: 220, height: 40, left: 0, right: 200, width: 200, x: 0, y: 180, toJSON: () => {} }) as DOMRect;
+
+      const dragHandle2 = screen.getByTestId(`setlist-song-drag-setlist_1-${id2}`);
+      fireEvent.pointerDown(dragHandle2, { pointerId: 7, pointerType: 'touch', clientX: 20, clientY: 200 });
+      fireEvent.pointerMove(dragHandle2, { pointerId: 7, pointerType: 'touch', clientX: 20, clientY: 108 });
+      fireEvent.pointerUp(dragHandle2, { pointerId: 7, pointerType: 'touch', clientX: 20, clientY: 108 });
+
+      expect(
+        useCifraStore.getState().setlists.find((s) => s.id === 'setlist_1')!.entries!.map((e) => e.songId),
+      ).toEqual([id2, id1, id0, ...restIds]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('renders a fullscreen giant TAP overlay with Play/Pause, Desfazer, and Parar during beat sync recording on mobile/touch', () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn((query: string) => ({
+      matches: query.includes('max-width: 767px') || query.includes('pointer: coarse'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia;
+
+    let mockTimeMs = 1000;
+    const timeSpy = vi
+      .spyOn(CifraAudioController.prototype, 'getCurrentTimeMs')
+      .mockImplementation(() => mockTimeMs);
+
+    try {
+      render(<App />);
+      act(() => {
+        const st = useCifraStore.getState();
+        if (st.focusMode) st.toggleFocusMode();
+        st.setSyncMode('recording');
+      });
+
+      const overlay = screen.getByTestId('touch-tap-overlay');
+      expect(overlay.getAttribute('data-fullscreen-tap')).toBe('true');
+      expect(screen.getByTestId('touch-tap-play-pause-btn')).toBeTruthy();
+
+      const tapBtn = screen.getByTestId('touch-tap-btn');
+      mockTimeMs = 1000;
+      fireEvent.pointerDown(tapBtn);
+      expect(tapBtn.getAttribute('data-pulsing')).toBe('true');
+
+      mockTimeMs = 1500;
+      fireEvent.pointerDown(tapBtn);
+
+      // recordSyncTapNow applies 35ms human tap latency compensation
+      expect(useCifraStore.getState().getActiveSong().audio?.syncMap?.timestampsMs).toEqual([965, 1465]);
+
+      // Desfazer removes the last recorded tap
+      fireEvent.click(screen.getByTestId('touch-tap-undo-btn'));
+      expect(useCifraStore.getState().getActiveSong().audio?.syncMap?.timestampsMs).toEqual([965]);
+
+      // Parar exits recording mode cleanly
+      fireEvent.click(screen.getByTestId('touch-tap-stop-btn'));
+      expect(useCifraStore.getState().syncMode).not.toBe('recording');
+      expect(screen.queryByTestId('touch-tap-overlay')).toBeNull();
+    } finally {
+      timeSpy.mockRestore();
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
+  it('opens Settings modal with opt-in Drive audio sync (OFF by default) and asks Keep vs Delete when disabling', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      // Attach a Drive audio ref & simulate signed-in Drive session
+      st.setAudioConfig({
+        sourceType: 'local',
+        url: 'base.mp3',
+        localFileName: 'base.mp3',
+        driveAudioFileId: 'drv_file_99',
+        driveAudioFileName: 'local__abc.mp3',
+        driveAudioSizeBytes: 1_048_576,
+      });
+      useGoogleSyncStore.setState({
+        session: {
+          accessToken: 'tok_demo',
+          refreshToken: 'ref_demo',
+          expiresAt: Date.now() + 3_600_000,
+          scope: 'openid email profile https://www.googleapis.com/auth/drive.file',
+          platform: 'macos',
+          clientId: 'client_demo',
+          user: { email: 'daniel@gmail.com', name: 'Daniel Zivko' },
+        },
+        status: 'idle',
+        audioUsage: { fileCount: 1, totalBytes: 1_048_576 },
+      });
+    });
+
+    // Default must be OFF
+    expect(useSettingsStore.getState().syncAudioWithDrive).toBe(false);
+
+    fireEvent.click(screen.getByTestId('toolbar-settings-btn'));
+    const modal = screen.getByTestId('settings-modal');
+    const toggle = within(modal).getByTestId('settings-sync-audio-toggle');
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    // Toggle ON (without actually calling network since we reset immediately)
+    act(() => {
+      useSettingsStore.getState().setSyncAudioWithDrive(true);
+    });
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+
+    // Clicking toggle OFF prompts "Manter no Drive" vs "Apagar do Drive"
+    fireEvent.click(toggle);
+    const confirmBox = within(modal).getByTestId('settings-disable-audio-confirm');
+    expect(confirmBox).toBeTruthy();
+
+    fireEvent.click(within(confirmBox).getByTestId('settings-keep-drive-audio-btn'));
+    expect(useSettingsStore.getState().syncAudioWithDrive).toBe(false);
+    expect(within(modal).queryByTestId('settings-disable-audio-confirm')).toBeNull();
+  });
+
+  it('filters "Todas as músicas" by artist/style and sorts by alpha, BPM (missing last), lastViewed (without mutating updatedAt), and lastEdited', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong(null, 'Águas de Março', 'Bossa Nova');
+      st.updateMeta({ composer: 'Tom Jobim', genre: 'Bossa Nova', bpm: 138 });
+      st.addSong(null, 'Garota Sem BPM', 'Bossa Nova');
+      st.updateMeta({ composer: 'Tom Jobim', genre: 'Bossa Nova', bpm: undefined });
+      st.addSong(null, 'Asa Branca', 'Baião');
+      st.updateMeta({ composer: 'Luiz Gonzaga', genre: 'Baião', bpm: 92 });
+    });
+
+    // Switch to "Todas as músicas"
+    const libTabs = screen.getByRole('tablist', { name: 'Visualização da biblioteca' });
+    fireEvent.click(within(libTabs).getByRole('tab', { name: /Todas/i }));
+
+    const filterBar = screen.getByTestId('all-songs-filter-bar');
+    const sidebar = filterBar.closest('aside')!;
+    expect(filterBar).toBeTruthy();
+
+    // Filter by artist = Tom Jobim
+    fireEvent.click(within(filterBar).getByRole('button', { name: 'Filtrar por artista' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Tom Jobim' }));
+    expect(within(sidebar).getByText('Águas de Março')).toBeTruthy();
+    expect(within(sidebar).getByText('Garota Sem BPM')).toBeTruthy();
+    expect(within(sidebar).queryByText('Asa Branca')).toBeNull();
+
+    // Clear filters -> Asa Branca returns
+    fireEvent.click(screen.getByTestId('all-songs-clear-filters-btn'));
+    expect(within(sidebar).getByText('Asa Branca')).toBeTruthy();
+
+    // Filter by style = Baião
+    fireEvent.click(within(filterBar).getByRole('button', { name: 'Filtrar por estilo' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Baião' }));
+    expect(within(sidebar).getByText('Asa Branca')).toBeTruthy();
+    expect(within(sidebar).queryByText('Águas de Março')).toBeNull();
+    fireEvent.click(screen.getByTestId('all-songs-clear-filters-btn'));
+
+    // Sort by BPM -> Asa Branca (92) before Águas de Março (138), and Garota Sem BPM sinks to the bottom!
+    fireEvent.click(within(filterBar).getByRole('button', { name: 'Ordenar todas as músicas' }));
+    fireEvent.click(screen.getByRole('option', { name: 'BPM' }));
+    const asaEl = within(sidebar).getByText('Asa Branca');
+    const aguasEl = within(sidebar).getByText('Águas de Março');
+    const semBpmEl = within(sidebar).getByText('Garota Sem BPM');
+    expect(asaEl.compareDocumentPosition(aguasEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(aguasEl.compareDocumentPosition(semBpmEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Invert BPM direction (desc) -> Águas de Março (138) before Asa Branca (92), Garota Sem BPM STILL at bottom!
+    fireEvent.click(screen.getByTestId('all-songs-sort-dir-btn'));
+    expect(
+      within(sidebar)
+        .getByText('Águas de Março')
+        .compareDocumentPosition(within(sidebar).getByText('Asa Branca')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      within(sidebar)
+        .getByText('Asa Branca')
+        .compareDocumentPosition(within(sidebar).getByText('Garota Sem BPM')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Opening a song records lastViewed locally WITHOUT altering SongDocument.updatedAt!
+    const asaSong = useCifraStore.getState().songs.find((s) => s.meta.title === 'Asa Branca')!;
+    const origUpdatedAt = asaSong.updatedAt;
+    act(() => {
+      useCifraStore.getState().selectSong(asaSong.id, null);
+    });
+    expect(useCifraStore.getState().songs.find((s) => s.id === asaSong.id)?.updatedAt).toBe(origUpdatedAt);
+    expect(useSettingsStore.getState().lastViewedBySongId[asaSong.id]).toBeGreaterThan(0);
+  });
+
+  it('highlights all form symbols in Visualization Mode with pastel hand-drawn strokes via icon-only Highlighter button without altering song data or Editor Mode', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.toggleMeasureNavMarker(0, 'segno');
+      st.toggleMeasureNavMarker(1, 'to-coda');
+      st.toggleMeasureNavMarker(2, 'ds-al-coda');
+      st.setMeasureVolta(1, 1);
+    });
+
+    const measuresSnapshot = JSON.stringify(useCifraStore.getState().getActiveSong().measures);
+
+    // Enter Visualization Mode
+    act(() => {
+      useCifraStore.getState().toggleFocusMode();
+    });
+
+    const hlBtn = screen.getByTestId('stage-form-highlight-btn');
+    // Icon-only button: no text label inside
+    expect(hlBtn.textContent?.trim()).toBe('');
+    expect(screen.queryByTestId('form-highlights-layer')).toBeNull();
+
+    // Open popover and choose Amarelo
+    fireEvent.click(hlBtn);
+    const popover = screen.getByTestId('stage-form-highlight-popover');
+    fireEvent.click(within(popover).getByTestId('form-highlight-opt-yellow'));
+
+    const layer = screen.getByTestId('form-highlights-layer');
+    expect(layer.getAttribute('data-color')).toBe('yellow');
+    const strokes = within(layer).getAllByTestId('form-highlight-stroke');
+    // Should highlight all 3 categories: repeats, nav (Segno/To Coda/D.S.), and voltasAndCounts
+    expect(strokes.length).toBeGreaterThanOrEqual(4);
+    expect(strokes.some((p) => p.getAttribute('data-category') === 'repeats')).toBe(true);
+    expect(strokes.some((p) => p.getAttribute('data-category') === 'nav')).toBe(true);
+    expect(strokes.some((p) => p.getAttribute('data-category') === 'voltasAndCounts')).toBe(true);
+    for (const path of strokes) {
+      expect(path.getAttribute('d')).toContain('C ');
+    }
+
+    // Popover stays open so user can toggle individual groups cleanly:
+    // Disable "Retornellos" -> only repeats disappear while nav & voltasAndCounts remain
+    fireEvent.click(within(popover).getByTestId('form-highlight-group-repeats'));
+    const afterNoRepeats = within(screen.getByTestId('form-highlights-layer')).getAllByTestId(
+      'form-highlight-stroke',
+    );
+    expect(afterNoRepeats.some((p) => p.getAttribute('data-category') === 'repeats')).toBe(false);
+    expect(afterNoRepeats.some((p) => p.getAttribute('data-category') === 'nav')).toBe(true);
+    expect(afterNoRepeats.some((p) => p.getAttribute('data-category') === 'voltasAndCounts')).toBe(true);
+
+    // Disable "Casas e repetições" -> only nav (Segno/Coda/D.S.) remains
+    fireEvent.click(within(popover).getByTestId('form-highlight-group-voltasAndCounts'));
+    const onlyNav = within(screen.getByTestId('form-highlights-layer')).getAllByTestId(
+      'form-highlight-stroke',
+    );
+    expect(onlyNav.every((p) => p.getAttribute('data-category') === 'nav')).toBe(true);
+
+    // Disable "Segno e Coda" too -> highlighter layer disappears cleanly
+    fireEvent.click(within(popover).getByTestId('form-highlight-group-nav'));
+    expect(screen.queryByTestId('form-highlights-layer')).toBeNull();
+
+    // Re-enable Segno e Coda so yellow stays active for Editor/Stage transition test
+    fireEvent.click(within(popover).getByTestId('form-highlight-group-nav'));
+    expect(screen.getByTestId('form-highlights-layer')).toBeTruthy();
+
+    // Song data is 100% unchanged!
+    expect(JSON.stringify(useCifraStore.getState().getActiveSong().measures)).toBe(measuresSnapshot);
+
+    // Returning to Editor Mode hides the highlighter layer completely!
+    act(() => {
+      useCifraStore.getState().toggleFocusMode();
+    });
+    expect(screen.queryByTestId('form-highlights-layer')).toBeNull();
+
+    // Returning to Visualization Mode restores the persisted color, and "Desligado" removes it
+    act(() => {
+      useCifraStore.getState().toggleFocusMode();
+    });
+    expect(screen.getByTestId('form-highlights-layer').getAttribute('data-color')).toBe('yellow');
+    fireEvent.click(screen.getByTestId('stage-form-highlight-btn'));
+    fireEvent.click(screen.getByTestId('form-highlight-opt-off'));
+    expect(screen.queryByTestId('form-highlights-layer')).toBeNull();
+  });
+
+  it('allows adding rhythmic figures starting from any beat cell or subdivision inside a measure', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      // Create a 4/4 song with 4 beat slots in measure 0
+      st.addSong('setlist_1', 'Ritmo Livre', 'Bossa Nova');
+      st.updateMeta({ timeSignature: { beats: 4, beatType: 4 } });
+      st.setSlotText(0, 0, 'Cmaj7', false);
+      st.setSlotText(0, 1, 'Dm7', false);
+      st.setSlotText(0, 2, 'Em7', false);
+      st.setSlotText(0, 3, 'G7', false);
+      // Put cursor on beat 3 (slotIndex 2) BEFORE opening rhythm editor!
+      st.setCursor({ measureIndex: 0, slotIndex: 2 });
+    });
+
+    // Open rhythm editor via Ctrl+R -> preserves beat 3 (startBeatOffset = 2) instead of snapping to beat 1!
+    fireEvent.keyDown(window, { key: 'r', code: 'KeyR', ctrlKey: true });
+    expect(useCifraStore.getState().rhythmEdit?.startBeatOffset).toBe(2);
+    expect(screen.getByTestId('rhythm-start-beat-label').textContent).toBe('T.3');
+    expect(screen.getByTestId('rhythm-insert-caret-0')).toBeTruthy();
+
+    // Add two eighth notes starting at beat 3 -> stored with startBeatOffset = 2
+    fireEvent.click(screen.getByTestId('rhythm-btn-eighth'));
+    fireEvent.click(screen.getByTestId('rhythm-btn-eighth'));
+    let m0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0.rhythmAnnotations).toHaveLength(1);
+    expect(m0.rhythmAnnotations![0].startBeatOffset).toBe(2);
+    expect(m0.rhythmAnnotations![0].events).toHaveLength(2);
+
+    // Nudge start beat forward by +0.5 via stepper -> moves to T.3.5 (startBeatOffset = 2.5)
+    fireEvent.click(screen.getByTestId('rhythm-start-next-btn'));
+    expect(screen.getByTestId('rhythm-start-beat-label').textContent).toBe('T.3.5');
+    expect(useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations![0].startBeatOffset).toBe(2.5);
+
+    // Move back to beat 1 via ArrowLeft / retargetRhythmEdit(0, 0) and add a quarter note at beat 1
+    act(() => {
+      useCifraStore.getState().retargetRhythmEdit(0, 0);
+    });
+    expect(useCifraStore.getState().rhythmEdit?.rhythmId).toBeNull();
+    expect(useCifraStore.getState().rhythmEdit?.startBeatOffset).toBe(0);
+    fireEvent.click(screen.getByTestId('rhythm-btn-quarter'));
+
+    m0 = useCifraStore.getState().getActiveSong().measures[0];
+    expect(m0.rhythmAnnotations).toHaveLength(2);
+
+    // Verify rendered boxes sit on the same vertical row (non-overlapping) and beat 3.5 is strictly right of beat 1!
+    const scene = layoutSongScene(useCifraStore.getState().getActiveSong());
+    const rBoxes = scene.pages[0].measureBoxes[0].rhythmBoxes ?? [];
+    expect(rBoxes).toHaveLength(2);
+    const beat1Box = rBoxes.find((b) => b.rhythmId === m0.rhythmAnnotations![1].id)!;
+    const beat35Box = rBoxes.find((b) => b.rhythmId === m0.rhythmAnnotations![0].id)!;
+    expect(beat35Box.x).toBeGreaterThan(beat1Box.x + 15);
+    expect(beat35Box.y).toBeCloseTo(beat1Box.y, 1);
+
+    // Adding a figure that overflows from beat 3.5 (2.5 + 1.0 + 1.0 = 4.5 > 4) auto-flows to measure 1 beat 1!
+    act(() => {
+      useCifraStore.getState().startRhythmEdit(0, m0.rhythmAnnotations![0].id);
+    });
+    fireEvent.click(screen.getByTestId('rhythm-btn-quarter'));
+    const songAfterOverflow = useCifraStore.getState().getActiveSong();
+    expect(songAfterOverflow.measures[1].rhythmAnnotations).toHaveLength(1);
+    expect(songAfterOverflow.measures[1].rhythmAnnotations![0].startBeatOffset).toBeUndefined();
+    expect(useCifraStore.getState().rhythmEdit?.measureIndex).toBe(1);
+    expect(useCifraStore.getState().rhythmEdit?.startBeatOffset).toBe(0);
+  });
+
+  it('allows resizing the left songs sidebar by dragging its right edge in both Editor Mode and Visualization Mode', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+    });
+
+    // 1. Editor Mode: drag right edge +90px -> width expands from 240px to 330px
+    const editorHandle = screen.getByTestId('sidebar-resize-handle');
+    const editorSidebar = screen.getByTestId('sidebar-panel');
+    expect(editorSidebar.style.getPropertyValue('--sidebar-width')).toBe('240px');
+
+    fireEvent.pointerDown(editorHandle, { button: 0, clientX: 240 });
+    fireEvent.pointerMove(window, { clientX: 330 });
+    fireEvent.pointerUp(window);
+
+    expect(useSettingsStore.getState().sidebarWidth).toBe(330);
+    expect(editorSidebar.style.getPropertyValue('--sidebar-width')).toBe('330px');
+
+    // 2. Visualization Mode: width persists and dragging left shrinks smoothly
+    act(() => {
+      useCifraStore.getState().toggleFocusMode();
+    });
+    const stageHandle = screen.getByTestId('sidebar-resize-handle');
+    const stageSidebar = screen.getByTestId('sidebar-panel');
+    expect(stageSidebar.style.getPropertyValue('--sidebar-width')).toBe('330px');
+
+    fireEvent.pointerDown(stageHandle, { button: 0, clientX: 330 });
+    fireEvent.pointerMove(window, { clientX: 210 });
+    fireEvent.pointerUp(window);
+
+    expect(useSettingsStore.getState().sidebarWidth).toBe(210);
+    expect(stageSidebar.style.getPropertyValue('--sidebar-width')).toBe('210px');
+
+    // 3. Double-clicking resets cleanly to default 240px
+    fireEvent.doubleClick(stageHandle);
+    expect(useSettingsStore.getState().sidebarWidth).toBe(240);
   });
 });

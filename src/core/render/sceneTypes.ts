@@ -132,12 +132,28 @@ export interface MeasureHitBox {
   navJumpBox?: NavJumpHitBox;
 }
 
+export type FormHighlightGroup = 'repeats' | 'nav' | 'voltasAndCounts';
+
+export interface FormHighlightBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  kind: 'symbol' | 'barline' | 'volta' | 'text';
+  /** Which toggleable highlight group this form element belongs to */
+  category: FormHighlightGroup;
+  /** Deterministic seed derived from measure & layout coordinates so stroke never jitters */
+  seed: number;
+}
+
 export interface RenderPage {
   pageIndex: number;
   width: number;
   height: number;
   primitives: RenderPrimitive[];
   measureBoxes: MeasureHitBox[];
+  /** Bounding boxes of all musical form & navigation elements on this page (for Stage Mode highlighter) */
+  formHighlights?: FormHighlightBox[];
 }
 
 export interface RenderScene {

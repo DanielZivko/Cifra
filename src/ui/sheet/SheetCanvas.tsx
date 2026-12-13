@@ -1,6 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Sparkles, X } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
+import { useSettingsStore } from '../../store/useSettingsStore';
+import {
+  buildHighlighterStrokePath,
+  getFormHighlightSwatch,
+} from '../../core/render/formHighlight';
+import { getEffectiveTimeSignature } from '../../core/model/defaults';
+import { measureCapacityInQuarterBeats } from '../../core/render/rhythmRenderer';
 import { layoutSongScene } from '../../core/render/layoutEngine';
 import { transposeSongForView } from '../../core/chord/chordEngine';
 import type { PatternSuggestion } from '../../core/patterns/patternEngine';
@@ -318,6 +325,12 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   preferFlat = false,
 }) => {
   const songs = useCifraStore((s) => s.songs);
+  const formHighlightColor = useSettingsStore((s) => s.formHighlightColor);
+  const formHighlightGroups = useSettingsStore((s) => s.formHighlightGroups);
+  const formHighlightSwatch = useMemo(
+    () => (readOnly ? getFormHighlightSwatch(formHighlightColor) : null),
+    [readOnly, formHighlightColor],
+  );
   const activeSongId = useCifraStore((s) => s.activeSongId);
   const cursor = useCifraStore((s) => s.cursor);
   const selection = useCifraStore((s) => s.selection);
@@ -448,22 +461,69 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     }
   }, [pickingAnchor]);
 
+  // Preserve the sheet's scroll container position across focus/blur/unmount transitions
+  // (prevents WebKit/WKWebView & Chromium from jumping scrollTop upward when clicking a measure to finish text editing)
+  const preserveSheetScroll = (action: () => void) => {
+    const scroller = containerRef.current?.closest('main') ?? containerRef.current?.parentElement;
+    if (!scroller) {
+      action();
+      return;
+    }
+    const savedTop = scroller.scrollTop;
+    const savedLeft = scroller.scrollLeft;
+    let userScrolled = false;
+    const onUserScrollIntent = () => {
+      userScrolled = true;
+    };
+    scroller.addEventListener('wheel', onUserScrollIntent, { passive: true, once: true });
+    scroller.addEventListener('touchmove', onUserScrollIntent, { passive: true, once: true });
+
+    const restore = () => {
+      if (userScrolled) return;
+      if (scroller.scrollTop !== savedTop) scroller.scrollTop = savedTop;
+      if (scroller.scrollLeft !== savedLeft) scroller.scrollLeft = savedLeft;
+    };
+
+    action();
+    restore();
+    queueMicrotask(restore);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        restore();
+        requestAnimationFrame(() => {
+          restore();
+          scroller.removeEventListener('wheel', onUserScrollIntent);
+          scroller.removeEventListener('touchmove', onUserScrollIntent);
+        });
+      });
+    } else {
+      scroller.removeEventListener('wheel', onUserScrollIntent);
+      scroller.removeEventListener('touchmove', onUserScrollIntent);
+    }
+  };
+
   // Auto-focus inline on-sheet text input whenever opened or repositioned (↑/↓)
   useEffect(() => {
     if (inlineTextEdit) {
-      setTimeout(() => {
-        inlineInputRef.current?.focus();
+      const timer = setTimeout(() => {
+        preserveSheetScroll(() => {
+          inlineInputRef.current?.focus({ preventScroll: true });
+        });
       }, 10);
+      return () => clearTimeout(timer);
     }
   }, [inlineTextEdit?.measureIndex, inlineTextEdit?.annotationId, inlineTextEdit?.position]);
 
   // Auto-focus inline secondary chord input whenever opened or advanced with Tab
   useEffect(() => {
     if (secondaryChordEdit) {
-      setTimeout(() => {
-        secChordInputRef.current?.focus();
-        secChordInputRef.current?.select();
+      const timer = setTimeout(() => {
+        preserveSheetScroll(() => {
+          secChordInputRef.current?.focus({ preventScroll: true });
+          secChordInputRef.current?.select();
+        });
       }, 10);
+      return () => clearTimeout(timer);
     }
   }, [secondaryChordEdit?.measureIndex, secondaryChordEdit?.slotIndex]);
 
@@ -522,67 +582,84 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    // Prevent browser focus/scroll jump when clicking an SVG slot while a text input is focused
+    e.preventDefault();
 
-    // Commit any active inline text or secondary chord edit first
-    if (inlineTextEdit) {
-      commitInlineTextEdit();
-    }
-    if (secondaryChordEdit) {
-      commitSecondaryChordEdit(false);
-    }
-    if (selectedNavJumpMeasure !== null) {
-      setSelectedNavJumpMeasure(null);
-    }
+    preserveSheetScroll(() => {
+      // Cleanly blur any active text input (inline sheet text, Inspector, Sidebar) BEFORE unmounting it
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      if (
+        activeEl instanceof HTMLElement &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable)
+      ) {
+        activeEl.blur();
+      }
 
-    if (pickingAnchor) {
-      if (linearView) {
-        anchorSyncToUnrolledIndex(measureIndex, Math.floor(beat));
+      // Commit any active inline text or secondary chord edit if blur didn't already commit it
+      const latest = useCifraStore.getState();
+      if (latest.inlineTextEdit) {
+        commitInlineTextEdit();
+      }
+      if (latest.secondaryChordEdit) {
+        commitSecondaryChordEdit(false);
+      }
+      if (selectedNavJumpMeasure !== null) {
+        setSelectedNavJumpMeasure(null);
+      }
+
+      if (pickingAnchor) {
+        if (linearView) {
+          anchorSyncToUnrolledIndex(measureIndex, Math.floor(beat));
+        } else {
+          anchorSyncToMeasure(measureIndex, Math.floor(beat));
+        }
+        return;
+      }
+
+      // In Linear View, map clicked real bar back to its source measure in song.measures
+      const sourceMeasureIndex =
+        linearView && linearSteps ? (linearSteps[measureIndex]?.measureIndex ?? measureIndex) : measureIndex;
+
+      // Begin click+drag measure selection (Normal View only)
+      if (!linearView) {
+        dragSelectRef.current = {
+          measureIndex,
+          startX: e.clientX,
+          startY: e.clientY,
+          activated: false,
+        };
+      }
+      if (rhythmEdit) {
+        retargetRhythmEdit(sourceMeasureIndex, slotIndex);
       } else {
-        anchorSyncToMeasure(measureIndex, Math.floor(beat));
+        setCursor({ measureIndex: sourceMeasureIndex, slotIndex }, !linearView && e.shiftKey);
       }
-      return;
-    }
 
-    // In Linear View, map clicked real bar back to its source measure in song.measures
-    const sourceMeasureIndex =
-      linearView && linearSteps ? (linearSteps[measureIndex]?.measureIndex ?? measureIndex) : measureIndex;
-
-    // Begin click+drag measure selection (Normal View only)
-    if (!linearView) {
-      dragSelectRef.current = {
-        measureIndex,
-        startX: e.clientX,
-        startY: e.clientY,
-        activated: false,
-      };
-    }
-    if (rhythmEdit) {
-      retargetRhythmEdit(sourceMeasureIndex);
-    } else {
-      setCursor({ measureIndex: sourceMeasureIndex, slotIndex }, !linearView && e.shiftKey);
-    }
-
-    if (syncMode === 'active' && audioController && song.audio?.syncMap) {
-      const targetMs = linearView
-        ? getAudioTimeForUnrolledPosition(
-            song.measures,
-            song.meta.timeSignature,
-            song.audio.syncMap,
-            measureIndex,
-            beat,
-          )
-        : getAudioTimeForPosition(
-            song.measures,
-            song.meta.timeSignature,
-            song.audio.syncMap,
-            measureIndex,
-            beat,
-          );
-      if (targetMs !== null) {
-        // Add +12ms interior nudge so audio hardware frame rounding never lands 0.2ms before the beat boundary
-        audioController.seekToMs(targetMs + 12);
+      if (syncMode === 'active' && audioController && song.audio?.syncMap) {
+        const targetMs = linearView
+          ? getAudioTimeForUnrolledPosition(
+              song.measures,
+              song.meta.timeSignature,
+              song.audio.syncMap,
+              measureIndex,
+              beat,
+            )
+          : getAudioTimeForPosition(
+              song.measures,
+              song.meta.timeSignature,
+              song.audio.syncMap,
+              measureIndex,
+              beat,
+            );
+        if (targetMs !== null) {
+          // Add +12ms interior nudge so audio hardware frame rounding never lands 0.2ms before the beat boundary
+          audioController.seekToMs(targetMs + 12);
+        }
       }
-    }
+    });
   };
 
   const handleMeasurePointerEnter = (measureIndex: number) => {
@@ -759,8 +836,38 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
           className="h-full w-full block select-none"
           xmlns="http://www.w3.org/2000/svg"
         >
-          {/* 1. Pure Vector Sheet Layer (100% identical to PDF Export!) */}
-          <g pointerEvents="none">{page.primitives.map((prim, idx) => renderSvgPrimitive(prim, idx))}</g>
+          {/* 1. Pure Vector Sheet Paper + Optional Stage Form Highlighter Layer + Ink Layer */}
+          <g pointerEvents="none">
+            {page.primitives[0] && renderSvgPrimitive(page.primitives[0], 0)}
+            {readOnly &&
+              formHighlightSwatch &&
+              page.formHighlights &&
+              page.formHighlights.length > 0 && (() => {
+                const visibleHighlights = page.formHighlights.filter(
+                  (box) => formHighlightGroups[box.category],
+                );
+                if (visibleHighlights.length === 0) return null;
+                return (
+                  <g
+                    data-testid="form-highlights-layer"
+                    data-color={formHighlightSwatch.id}
+                  >
+                    {visibleHighlights.map((box, hIdx) => (
+                      <path
+                        key={hIdx}
+                        data-testid="form-highlight-stroke"
+                        data-kind={box.kind}
+                        data-category={box.category}
+                        d={buildHighlighterStrokePath(box)}
+                        fill={formHighlightSwatch.fill}
+                        fillOpacity={formHighlightSwatch.opacity}
+                      />
+                    ))}
+                  </g>
+                );
+              })()}
+            {page.primitives.slice(1).map((prim, idx) => renderSvgPrimitive(prim, idx + 1))}
+          </g>
 
           {/* 2. Interactive Editor Overlay Layer (Hidden completely in Read-Only Visualization Mode!) */}
           {!readOnly && (
@@ -1153,6 +1260,59 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                       );
                     })}
 
+                  {/* Live insertion caret showing exact beat position where next rhythm figure will be placed */}
+                  {!linearView &&
+                    !pickingAnchor &&
+                    rhythmEdit &&
+                    rhythmEdit.rhythmId === null &&
+                    rhythmEdit.measureIndex === mbox.measureIndex && (() => {
+                      const effTs = getEffectiveTimeSignature(
+                        song.measures,
+                        song.meta.timeSignature,
+                        mbox.measureIndex,
+                      );
+                      const capQ = Math.max(0.25, measureCapacityInQuarterBeats(effTs));
+                      const offsetRatio = Math.max(
+                        0,
+                        Math.min(1, (rhythmEdit.startBeatOffset ?? 0) / capQ),
+                      );
+                      const innerLeft = mbox.slots[0]?.x ?? mbox.x + 5;
+                      const lastSlot = mbox.slots[mbox.slots.length - 1];
+                      const innerWidth = lastSlot
+                        ? Math.max(12, lastSlot.x + lastSlot.width - innerLeft)
+                        : Math.max(12, mbox.width - 10);
+                      const caretX = innerLeft + 5 + offsetRatio * Math.max(12, innerWidth - 11);
+                      const caretY =
+                        rhythmEdit.position === 'below' ? mbox.y + mbox.height + 2 : mbox.y - 16;
+                      return (
+                        <g
+                          pointerEvents="none"
+                          data-testid={`rhythm-insert-caret-${mbox.measureIndex}`}
+                        >
+                          <rect
+                            x={caretX - 4}
+                            y={caretY}
+                            width={8}
+                            height={14}
+                            rx={2}
+                            fill="rgba(245, 158, 11, 0.22)"
+                            stroke="#d97706"
+                            strokeWidth={1.1}
+                            strokeDasharray="2 1.5"
+                          />
+                          <line
+                            x1={caretX}
+                            y1={caretY + 2}
+                            x2={caretX}
+                            y2={caretY + 12}
+                            stroke="#d97706"
+                            strokeWidth={1.5}
+                            strokeLinecap="round"
+                          />
+                        </g>
+                      );
+                    })()}
+
                   {/* Clickable D.S. / D.C. jump label (disabled during Anchor Picking) */}
                   {!linearView && !pickingAnchor && mbox.navJumpBox && (() => {
                     const njb = mbox.navJumpBox;
@@ -1395,16 +1555,16 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               onKeyDown={(e) => {
                 if (e.key === 'Tab') {
                   e.preventDefault();
-                  commitSecondaryChordEdit(true);
+                  preserveSheetScroll(() => commitSecondaryChordEdit(true));
                 } else if (e.key === 'Enter') {
                   e.preventDefault();
-                  commitSecondaryChordEdit(false);
+                  preserveSheetScroll(() => commitSecondaryChordEdit(false));
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
-                  cancelSecondaryChordEdit();
+                  preserveSheetScroll(() => cancelSecondaryChordEdit());
                 }
               }}
-              onBlur={() => commitSecondaryChordEdit(false)}
+              onBlur={() => preserveSheetScroll(() => commitSecondaryChordEdit(false))}
               placeholder="Acorde sec."
               aria-label="Acorde secundário"
               className="min-w-[64px] rounded bg-amber-50/95 px-1.5 py-0.5 text-[12px] font-bold text-neutral-900 placeholder-neutral-400 outline-none ring-1 ring-amber-500 shadow-sm"
@@ -1434,19 +1594,19 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               onKeyDown={(e) => {
                 if (e.key === 'ArrowUp') {
                   e.preventDefault();
-                  updateInlineTextEdit({ position: 'above' });
+                  preserveSheetScroll(() => updateInlineTextEdit({ position: 'above' }));
                 } else if (e.key === 'ArrowDown') {
                   e.preventDefault();
-                  updateInlineTextEdit({ position: 'below' });
+                  preserveSheetScroll(() => updateInlineTextEdit({ position: 'below' }));
                 } else if (e.key === 'Enter') {
                   e.preventDefault();
-                  commitInlineTextEdit();
+                  preserveSheetScroll(() => commitInlineTextEdit());
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
-                  cancelInlineTextEdit();
+                  preserveSheetScroll(() => cancelInlineTextEdit());
                 }
               }}
-              onBlur={() => commitInlineTextEdit()}
+              onBlur={() => preserveSheetScroll(() => commitInlineTextEdit())}
               placeholder="Texto na pauta..."
               className="min-w-[115px] rounded bg-amber-50/95 px-1.5 py-0.5 text-[13.5px] font-medium text-neutral-900 placeholder-neutral-400 outline-none ring-1 ring-amber-500 shadow-sm"
               style={{ width: `${Math.max(120, inlineTextEdit.text.length * 8.2 + 26)}px` }}

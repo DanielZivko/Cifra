@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { WsolaPitchShifter } from '../src/audio/wsolaPitchShifter';
 import { CifraAudioController } from '../src/audio/audioController';
 
@@ -87,5 +87,129 @@ describe('WsolaPitchShifter & CifraAudioController pitch transposition', () => {
     expect(controller.getPitchSemitones()).toBe(0);
 
     controller.dispose();
+  });
+
+  it('plays decoded audio purely via Web Audio API (zero HTMLAudioElement / blob: WAV) and survives rapid play/pause cycles with exact timing', async () => {
+    const sampleRate = 44100;
+    const durationSec = 10;
+    const pcm = new Float32Array(sampleRate * 2);
+    const mockBuffer = {
+      duration: durationSec,
+      length: sampleRate * durationSec,
+      numberOfChannels: 2,
+      sampleRate,
+      getChannelData: () => pcm,
+    } as unknown as AudioBuffer;
+
+    let fakeCtxTime = 0;
+    let startedSources = 0;
+    let stoppedSources = 0;
+    let scriptProcessorsCreated = 0;
+
+    class MockAudioContext {
+      state: AudioContextState = 'running';
+      sampleRate = sampleRate;
+      destination = {};
+      get currentTime() {
+        return fakeCtxTime;
+      }
+      async decodeAudioData() {
+        return mockBuffer;
+      }
+      async resume() {
+        this.state = 'running';
+      }
+      async close() {
+        this.state = 'closed';
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          loop: false,
+          loopStart: 0,
+          loopEnd: 0,
+          onended: null as (() => void) | null,
+          connect: () => {},
+          disconnect: () => {},
+          start: () => {
+            startedSources += 1;
+          },
+          stop: () => {
+            stoppedSources += 1;
+          },
+        };
+      }
+      createScriptProcessor() {
+        scriptProcessorsCreated += 1;
+        return {
+          onaudioprocess: null,
+          connect: () => {},
+          disconnect: () => {},
+        };
+      }
+    }
+
+    const origAudioCtx = (globalThis as Record<string, unknown>).AudioContext;
+    const origAudioCtor = (globalThis as Record<string, unknown>).Audio;
+    const audioCtorSpy = vi.fn();
+    (globalThis as Record<string, unknown>).AudioContext = MockAudioContext;
+    (globalThis as Record<string, unknown>).Audio = audioCtorSpy;
+    if (typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).AudioContext = MockAudioContext;
+      (window as unknown as Record<string, unknown>).Audio = audioCtorSpy;
+    }
+
+    try {
+      const playStates: boolean[] = [];
+      let readyDuration = 0;
+      const controller = new CifraAudioController({
+        onTimeUpdate: () => {},
+        onPlayStateChange: (p) => playStates.push(p),
+        onReady: (d) => {
+          readyDuration = d;
+        },
+        onError: () => {},
+      });
+
+      const fakeFile = {
+        name: 'samba.mp3',
+        type: 'audio/mpeg',
+        arrayBuffer: async () => new ArrayBuffer(64),
+      } as unknown as File;
+
+      controller.loadLocalFile(fakeFile);
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(readyDuration).toBe(10_000);
+      // Must NEVER construct an HTMLAudioElement / blob: WAV when Web Audio decoding succeeds!
+      expect(audioCtorSpy).not.toHaveBeenCalled();
+
+      // 30 rapid play/pause cycles with advancing clock: zero drift, zero throws
+      for (let i = 0; i < 30; i++) {
+        controller.play();
+        fakeCtxTime += 0.1;
+        controller.pause();
+      }
+      expect(startedSources).toBe(30);
+      expect(stoppedSources).toBe(30);
+      expect(controller.getCurrentTimeMs()).toBeCloseTo(3000, 0);
+      expect(playStates[playStates.length - 1]).toBe(false);
+
+      // Switching speed to 0.75x while playing hands off seamlessly to WSOLA without HTMLAudioElement
+      controller.play();
+      controller.setPlaybackRate(0.75);
+      expect(scriptProcessorsCreated).toBe(1);
+      controller.pause();
+      expect(audioCtorSpy).not.toHaveBeenCalled();
+
+      controller.dispose();
+    } finally {
+      (globalThis as Record<string, unknown>).AudioContext = origAudioCtx;
+      (globalThis as Record<string, unknown>).Audio = origAudioCtor;
+      if (typeof window !== 'undefined') {
+        (window as unknown as Record<string, unknown>).AudioContext = origAudioCtx;
+        (window as unknown as Record<string, unknown>).Audio = origAudioCtor;
+      }
+    }
   });
 });

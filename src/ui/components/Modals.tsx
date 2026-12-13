@@ -117,7 +117,7 @@ export const PatternCompactorModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 safe-area-screen backdrop-blur-xs"
       onClick={() => setOpen(false)}
     >
       <div
@@ -372,7 +372,7 @@ export const CommandPaletteModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-20 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-20 pb-4 safe-area-screen backdrop-blur-xs"
       onClick={() => setOpen(false)}
     >
       <div
@@ -1030,7 +1030,7 @@ export const ImportConflictModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 safe-area-screen backdrop-blur-[2px]"
       onClick={cancelImportConflict}
     >
       <div

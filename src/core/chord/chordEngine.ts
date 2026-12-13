@@ -126,7 +126,7 @@ export function splitChordTypeAndExtensions(quality: string): {
   }
 
   const coreMatch = q.match(
-    /^((?:(?:maj|min|dim|aug|m|M|-|\+|°|ø|Δ|\^|o)(?:7M|6\/9|sus[24]?|7sus[24]?|13|11|9|7|6|5)?)|(?:7M|6\/9|7sus[24]?|sus7|sus[24]?|13|11|9|7|6|5))(.*)$/i,
+    /^((?:(?:maj|min|dim|aug|m|M|-|\+|°|ø|Δ|\^|o)(?:(?:maj|Δ|\^)(?:13|11|9|7)|7M|6\/9|sus[24]?|7sus[24]?|13|11|9|7|6|5)?)|(?:7M|6\/9|7sus[24]?|sus7|sus[24]?|13|11|9|7|6|5))(.*)$/i,
   );
   if (coreMatch) {
     const type = coreMatch[1] ?? '';
@@ -279,12 +279,12 @@ function formatPartForIReal(chordType: string, extensions: string): {
     t = 'ø';
   } else {
     t = t.replace(/^dim/i, '°').replace(/^o(?=\d|$)/, '°').replace(/^ø7?(?=\(|$)/i, 'ø');
-    t = t.replace(/^7M\b/, 'Δ7');
-    t = t.replace(/^maj(\d*)/i, (_, digits) => `Δ${digits}`);
-    t = t.replace(/^\^(\d*)/, (_, digits) => `Δ${digits}`);
-    t = t.replace(/^M7\b/, 'Δ7');
     t = t.replace(/^min/i, '-');
-    t = t.replace(/^m(?=$|\d|\(|[b#♯♭+Δ])/, '-');
+    t = t.replace(/^m(?=$|\d|\(|[b#♯♭+Δ^]|maj)/, '-');
+    t = t.replace(/7M\b/, 'Δ7');
+    t = t.replace(/maj(\d*)/i, (_, digits) => `Δ${digits}`);
+    t = t.replace(/\^(\d*)/, (_, digits) => `Δ${digits}`);
+    t = t.replace(/^M7\b/, 'Δ7');
     t = prettifyAccidentalsInExt(t);
   }
 
@@ -303,13 +303,13 @@ function formatPartForMPB(chordType: string, extensions: string): {
 
   let t = chordType;
   t = t.replace(/^dim/i, '°').replace(/^o(?=\d|$)/, '°');
-  t = t.replace(/^[Δ^]7/, '7M');
-  t = t.replace(/^maj7/i, '7M');
-  t = t.replace(/^maj9/i, '7M(9)');
-  t = t.replace(/^[Δ^]9/, '7M(9)');
-  t = t.replace(/^[Δ^]$/, '7M');
   t = t.replace(/^-/, 'm');
   t = t.replace(/^min/i, 'm');
+  t = t.replace(/[Δ^]7/, '7M');
+  t = t.replace(/maj7/i, '7M');
+  t = t.replace(/maj9/i, '7M(9)');
+  t = t.replace(/[Δ^]9/, '7M(9)');
+  t = t.replace(/[Δ^]$/, '7M');
 
   // If MPB produced "7M(9)" inside chordType, split cleanly for stacking
   if (t.includes('(')) {

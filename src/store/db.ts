@@ -31,6 +31,7 @@ export interface PersistedSyncState {
   rootFolderId?: string;
   songsFolderId?: string;
   setlistsFolderId?: string;
+  audioFolderId?: string;
   manifestFileId?: string;
   lastSyncedAt?: number;
   syncedSongs: Record<string, SyncedEntityMeta>;

@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { useSettingsStore } from './useSettingsStore';
 import type {
   AudioLinkConfig,
   BeatSlot,
@@ -50,6 +51,8 @@ import {
 import {
   effectiveEventQuarterBeats,
   measureCapacityInQuarterBeats,
+  slotToStartBeatOffset,
+  startBeatOffsetToSlotIndex,
 } from '../core/render/rhythmRenderer';
 import {
   analyzePatterns,
@@ -120,6 +123,8 @@ export interface RhythmEditState {
   measureIndex: number;
   rhythmId: string | null;
   position: 'above' | 'below';
+  /** 0-based start offset in quarter-note beats inside the measure */
+  startBeatOffset: number;
 }
 
 export type DuplicateResolution = 'keep-existing' | 'replace-existing' | 'keep-both';
@@ -287,8 +292,10 @@ interface CifraStoreState {
   commitSecondaryChordEdit: (advanceToNextSlot?: boolean) => void;
   cancelSecondaryChordEdit: () => void;
   setSlotSecondaryChord: (measureIndex: number, slotIndex: number, text: string) => void;
-  startRhythmEdit: (measureIndex?: number, rhythmId?: string) => void;
-  retargetRhythmEdit: (measureIndex: number) => void;
+  startRhythmEdit: (measureIndex?: number, rhythmId?: string, slotIndex?: number) => void;
+  retargetRhythmEdit: (measureIndex: number, slotIndex?: number) => void;
+  stepRhythmCell: (delta: -1 | 1) => void;
+  setRhythmStartOffset: (offsetQ: number) => void;
   closeRhythmEdit: () => void;
   appendRhythmFigure: (duration: RhythmDuration) => void;
   toggleLastRhythmDot: () => void;
@@ -357,6 +364,7 @@ interface CifraStoreState {
   pasteInsertAfterSelection: () => void;
   duplicateSelection: () => void;
   insertMeasureAt: (index: number) => void;
+  insertMeasureAfter: (index?: number) => void;
   deleteMeasureAt: (index: number) => void;
   deleteSelectedMeasures: () => void;
 
@@ -672,6 +680,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         : { semitones: 0, preferFlat: false };
 
       saveLastActiveSongId(songId);
+      useSettingsStore.getState().recordSongViewed(songId);
       set({
         activeSongId: songId,
         activeSetlistId: nextSetlistId,
@@ -1583,7 +1592,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     cancelInlineTextEdit: () => set({ inlineTextEdit: null, editorMode: 'chord' }),
 
-    startRhythmEdit: (measureIndex, rhythmId) => {
+    startRhythmEdit: (measureIndex, rhythmId, slotIndex) => {
       const state = get();
       const song = state.getActiveSong();
       const mIdx = Math.max(
@@ -1593,59 +1602,163 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const m = song.measures[mIdx];
       if (!m) return;
 
+      const ts = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, mIdx);
       const list = m.rhythmAnnotations ?? [];
       if (rhythmId) {
         const existing = list.find((r) => r.id === rhythmId);
         if (existing) {
+          const offsetQ = Math.max(0, existing.startBeatOffset ?? 0);
+          const matchingSlot = startBeatOffsetToSlotIndex(m, offsetQ, ts);
           set({
             inlineTextEdit: null,
             secondaryChordEdit: null,
             selectedNavJumpMeasure: null,
-            cursor: { measureIndex: mIdx, slotIndex: 0 },
+            cursor: { measureIndex: mIdx, slotIndex: matchingSlot },
             selection: null,
             rhythmEdit: {
               measureIndex: mIdx,
               rhythmId: existing.id,
               position: existing.position,
+              startBeatOffset: offsetQ,
             },
           });
           return;
         }
       }
 
-      // If no specific rhythmId was passed, resume the last rhythm annotation on this measure if one exists
-      const lastExisting = list[list.length - 1] ?? null;
+      const rawSlotIdx =
+        slotIndex ??
+        (measureIndex === undefined || measureIndex === state.cursor.measureIndex
+          ? state.cursor.slotIndex
+          : 0);
+      const targetSlotIdx = Math.max(0, Math.min(rawSlotIdx, Math.max(0, m.slots.length - 1)));
+      const offsetQ = slotToStartBeatOffset(m, targetSlotIdx, ts);
+
+      // Resume an existing rhythm annotation at this exact beat offset if one exists;
+      // otherwise prepare a brand-new rhythm starting right at the selected cell!
+      const matchingAtOffset =
+        list.find((r) => Math.abs((r.startBeatOffset ?? 0) - offsetQ) < 1e-4) ?? null;
+
       set({
         inlineTextEdit: null,
         secondaryChordEdit: null,
         selectedNavJumpMeasure: null,
-        cursor: { measureIndex: mIdx, slotIndex: 0 },
+        cursor: { measureIndex: mIdx, slotIndex: targetSlotIdx },
         selection: null,
         rhythmEdit: {
           measureIndex: mIdx,
-          rhythmId: lastExisting?.id ?? null,
-          position: lastExisting?.position ?? 'above',
+          rhythmId: matchingAtOffset?.id ?? null,
+          position: matchingAtOffset?.position ?? 'above',
+          startBeatOffset: matchingAtOffset ? (matchingAtOffset.startBeatOffset ?? 0) : offsetQ,
         },
       });
     },
 
-    retargetRhythmEdit: (measureIndex) => {
+    retargetRhythmEdit: (measureIndex, slotIndex) => {
       const state = get();
       if (!state.rhythmEdit) return;
       const song = state.getActiveSong();
       const mIdx = Math.max(0, Math.min(measureIndex, song.measures.length - 1));
       const m = song.measures[mIdx];
       if (!m) return;
+
+      const ts = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, mIdx);
+      const targetSlotIdx = Math.max(
+        0,
+        Math.min(slotIndex ?? 0, Math.max(0, m.slots.length - 1)),
+      );
+      const offsetQ = slotToStartBeatOffset(m, targetSlotIdx, ts);
       const list = m.rhythmAnnotations ?? [];
       const matching =
-        list.find((r) => r.position === state.rhythmEdit!.position) ?? list[list.length - 1] ?? null;
+        list.find(
+          (r) =>
+            r.position === state.rhythmEdit!.position &&
+            Math.abs((r.startBeatOffset ?? 0) - offsetQ) < 1e-4,
+        ) ??
+        (slotIndex === undefined
+          ? (list.find((r) => r.position === state.rhythmEdit!.position) ??
+            list[list.length - 1] ??
+            null)
+          : null);
+
       set({
-        cursor: { measureIndex: mIdx, slotIndex: 0 },
+        cursor: { measureIndex: mIdx, slotIndex: targetSlotIdx },
         selection: null,
         rhythmEdit: {
           measureIndex: mIdx,
           rhythmId: matching?.id ?? null,
           position: matching?.position ?? state.rhythmEdit.position,
+          startBeatOffset: matching ? (matching.startBeatOffset ?? 0) : offsetQ,
+        },
+      });
+    },
+
+    stepRhythmCell: (delta) => {
+      const state = get();
+      if (!state.rhythmEdit) return;
+      const song = state.getActiveSong();
+      const mIdx = state.rhythmEdit.measureIndex;
+      const m = song.measures[mIdx];
+      if (!m) return;
+
+      const curSlot = Math.max(0, Math.min(state.cursor.slotIndex, Math.max(0, m.slots.length - 1)));
+      const nextSlot = curSlot + delta;
+      if (nextSlot >= 0 && nextSlot < m.slots.length) {
+        get().retargetRhythmEdit(mIdx, nextSlot);
+        return;
+      }
+      if (delta < 0 && mIdx > 0) {
+        const prevM = song.measures[mIdx - 1];
+        get().retargetRhythmEdit(mIdx - 1, Math.max(0, (prevM?.slots.length ?? 1) - 1));
+      } else if (delta > 0 && mIdx < song.measures.length - 1) {
+        get().retargetRhythmEdit(mIdx + 1, 0);
+      }
+    },
+
+    setRhythmStartOffset: (offsetQ) => {
+      const state = get();
+      const edit = state.rhythmEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const m = song.measures[edit.measureIndex];
+      if (!m) return;
+
+      const ts = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, edit.measureIndex);
+      const capQ = measureCapacityInQuarterBeats(ts);
+      const clamped = Math.max(
+        0,
+        Math.min(Math.max(0, capQ - 0.25), Math.round(offsetQ * 16) / 16),
+      );
+      const matchingSlot = startBeatOffsetToSlotIndex(m, clamped, ts);
+
+      if (edit.rhythmId) {
+        commitSongChange(
+          (draft) => {
+            const targetM = draft.measures[edit.measureIndex];
+            const target = targetM?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
+            if (target) {
+              target.startBeatOffset = clamped > 1e-4 ? clamped : undefined;
+            }
+          },
+          { keepRhythmEdit: true },
+        );
+        set({
+          cursor: { measureIndex: edit.measureIndex, slotIndex: matchingSlot },
+          rhythmEdit: { ...edit, startBeatOffset: clamped },
+        });
+        return;
+      }
+
+      const existing = (m.rhythmAnnotations ?? []).find(
+        (r) =>
+          r.position === edit.position && Math.abs((r.startBeatOffset ?? 0) - clamped) < 1e-4,
+      );
+      set({
+        cursor: { measureIndex: edit.measureIndex, slotIndex: matchingSlot },
+        rhythmEdit: {
+          ...edit,
+          rhythmId: existing?.id ?? null,
+          startBeatOffset: clamped,
         },
       });
     },
@@ -1654,13 +1767,26 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     appendRhythmFigure: (duration) => {
       const state = get();
+      const song = state.getActiveSong();
+      const fallbackTs = getEffectiveTimeSignature(
+        song.measures,
+        song.meta.timeSignature,
+        state.cursor.measureIndex,
+      );
+      const fallbackM = song.measures[state.cursor.measureIndex];
+      const fallbackOffset = fallbackM
+        ? slotToStartBeatOffset(fallbackM, state.cursor.slotIndex, fallbackTs)
+        : 0;
       const activeEdit = state.rhythmEdit ?? {
         measureIndex: state.cursor.measureIndex,
         rhythmId: null,
         position: 'above' as const,
+        startBeatOffset: fallbackOffset,
       };
       let targetMeasureIdx = activeEdit.measureIndex;
       let resolvedId = activeEdit.rhythmId;
+      let resolvedOffset = Math.max(0, activeEdit.startBeatOffset ?? 0);
+      let resolvedSlotIdx = state.cursor.slotIndex;
       const pos = activeEdit.position;
 
       commitSongChange((draft) => {
@@ -1670,10 +1796,15 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
         let target = resolvedId
           ? m.rhythmAnnotations.find((r) => r.id === resolvedId)
-          : m.rhythmAnnotations.find((r) => r.position === pos);
+          : m.rhythmAnnotations.find(
+              (r) =>
+                r.position === pos &&
+                Math.abs((r.startBeatOffset ?? 0) - resolvedOffset) < 1e-4,
+            );
 
         const ts = getEffectiveTimeSignature(draft.measures, draft.meta.timeSignature, targetMeasureIdx);
         const capacityQ = measureCapacityInQuarterBeats(ts);
+        const targetOffsetQ = target ? Math.max(0, target.startBeatOffset ?? 0) : resolvedOffset;
         const usedQ = target
           ? target.events.reduce(
               (acc, ev) => acc + effectiveEventQuarterBeats(ev.duration, ev.dotted, capacityQ),
@@ -1682,29 +1813,36 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           : 0;
         const figQ = effectiveEventQuarterBeats(duration, false, capacityQ);
 
-        // Automatically flow into the next measure when the current measure has no room left for this figure
-        if (usedQ > 1e-6 && usedQ + figQ > capacityQ + 1e-6) {
+        // Automatically flow into the next measure (beat 1) when the current measure has no room left
+        if (usedQ > 1e-6 && targetOffsetQ + usedQ + figQ > capacityQ + 1e-6) {
           targetMeasureIdx += 1;
           if (targetMeasureIdx >= draft.measures.length) {
             draft.measures.push(createEmptyMeasure(ts));
           }
           m = draft.measures[targetMeasureIdx];
           if (!m.rhythmAnnotations) m.rhythmAnnotations = [];
-          // Reuse an existing rhythm annotation at the same position if it has room, otherwise create a fresh one
+          resolvedOffset = 0;
+          resolvedSlotIdx = 0;
+
           const nextTs = getEffectiveTimeSignature(
             draft.measures,
             draft.meta.timeSignature,
             targetMeasureIdx,
           );
           const nextCapQ = measureCapacityInQuarterBeats(nextTs);
-          const existingNext = m.rhythmAnnotations.find((r) => r.position === pos);
+          const existingNext = m.rhythmAnnotations.find(
+            (r) => r.position === pos && Math.abs(r.startBeatOffset ?? 0) < 1e-4,
+          );
           const nextUsedQ = existingNext
             ? existingNext.events.reduce(
                 (acc, ev) => acc + effectiveEventQuarterBeats(ev.duration, ev.dotted, nextCapQ),
                 0,
               )
             : 0;
-          if (existingNext && nextUsedQ + effectiveEventQuarterBeats(duration, false, nextCapQ) <= nextCapQ + 1e-6) {
+          if (
+            existingNext &&
+            nextUsedQ + effectiveEventQuarterBeats(duration, false, nextCapQ) <= nextCapQ + 1e-6
+          ) {
             target = existingNext;
             resolvedId = existingNext.id;
           } else {
@@ -1721,11 +1859,15 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           target = {
             id: resolvedId,
             position: pos,
+            ...(resolvedOffset > 1e-4 ? { startBeatOffset: resolvedOffset } : {}),
             events: [],
           };
           m.rhythmAnnotations.push(target);
+          resolvedSlotIdx = startBeatOffsetToSlotIndex(m, resolvedOffset, ts);
         } else {
           resolvedId = target.id;
+          resolvedOffset = Math.max(0, target.startBeatOffset ?? 0);
+          resolvedSlotIdx = startBeatOffsetToSlotIndex(m, resolvedOffset, ts);
         }
 
         target.events.push({
@@ -1735,12 +1877,13 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       }, { keepRhythmEdit: true });
 
       set({
-        cursor: { measureIndex: targetMeasureIdx, slotIndex: 0 },
+        cursor: { measureIndex: targetMeasureIdx, slotIndex: resolvedSlotIdx },
         selection: null,
         rhythmEdit: {
           measureIndex: targetMeasureIdx,
           rhythmId: resolvedId,
           position: pos,
+          startBeatOffset: resolvedOffset,
         },
       });
     },
@@ -1813,6 +1956,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
             measureIndex: edit.measureIndex,
             rhythmId: null,
             position: edit.position,
+            startBeatOffset: edit.startBeatOffset,
           },
         });
       }
@@ -1849,6 +1993,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
             measureIndex: mIdx,
             rhythmId: null,
             position: edit.position,
+            startBeatOffset: edit.startBeatOffset,
           },
         });
       }
@@ -2768,6 +2913,40 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       set({ cursor: { measureIndex: index, slotIndex: 0 }, selection: null });
     },
 
+    insertMeasureAfter: (index) => {
+      const state = get();
+      const targetIdx = index ?? state.cursor.measureIndex;
+      let insertedIdx = 0;
+
+      commitSongChange((draft) => {
+        if (draft.measures.length === 0) {
+          draft.measures.push(createEmptyMeasure(draft.meta.timeSignature));
+          insertedIdx = 0;
+          return;
+        }
+        const anchorIdx = Math.max(0, Math.min(draft.measures.length - 1, targetIdx));
+        const anchorMeasure = draft.measures[anchorIdx];
+        const activeTs = getEffectiveTimeSignature(
+          draft.measures,
+          draft.meta.timeSignature,
+          anchorIdx,
+        );
+        const newMeasure = createEmptyMeasure(activeTs);
+
+        // Transfer explicit lineBreakAfter (both manual break `true` and suppressed section break `false`)
+        // from the selected measure to the newly added measure right after it so line boundaries stay intact.
+        if (anchorMeasure && anchorMeasure.lineBreakAfter !== undefined) {
+          newMeasure.lineBreakAfter = anchorMeasure.lineBreakAfter;
+          delete anchorMeasure.lineBreakAfter;
+        }
+
+        insertedIdx = anchorIdx + 1;
+        draft.measures.splice(insertedIdx, 0, newMeasure);
+      });
+
+      set({ cursor: { measureIndex: insertedIdx, slotIndex: 0 }, selection: null });
+    },
+
     deleteMeasureAt: (index) => {
       const song = get().getActiveSong();
       if (song.measures.length <= 1) return;
@@ -3208,7 +3387,16 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     },
 
     updateAudioRuntime: (patch) => {
-      set((s) => ({ audioRuntime: { ...s.audioRuntime, ...patch } }));
+      const curr = get().audioRuntime;
+      let changed = false;
+      for (const k of Object.keys(patch) as Array<keyof AudioRuntimeState>) {
+        if (curr[k] !== patch[k]) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return;
+      set({ audioRuntime: { ...curr, ...patch } });
     },
 
     setSyncMode: (mode) => {

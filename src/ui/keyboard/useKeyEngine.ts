@@ -235,12 +235,12 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         }
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
-          store.retargetRhythmEdit(store.rhythmEdit.measureIndex - 1);
+          store.stepRhythmCell(-1);
           return;
         }
         if (e.key === 'ArrowRight') {
           e.preventDefault();
-          store.retargetRhythmEdit(store.rhythmEdit.measureIndex + 1);
+          store.stepRhythmCell(1);
           return;
         }
         if (e.key === 'Backspace') {
@@ -312,7 +312,7 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         }
         if (e.shiftKey && (e.key === '+' || e.key === '=')) {
           e.preventDefault();
-          store.insertMeasureAt(store.cursor.measureIndex);
+          store.insertMeasureAfter(store.cursor.measureIndex);
           return;
         }
         if (e.shiftKey && (e.key === '-' || e.key === '_')) {
