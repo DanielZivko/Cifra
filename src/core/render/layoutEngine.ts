@@ -1800,19 +1800,20 @@ export function layoutSongScene(
             .filter(({ slot }) => slot.rawText.trim().length > 0);
 
           const isNarrowBar = barWidth < 74;
-          const baseChordSize = isNarrowBar
-            ? filledSlots.length <= 1
-              ? barHeight * 0.94
-              : filledSlots.length === 2
-                ? barHeight * 0.90
-                : barHeight * 0.78
-            : filledSlots.length <= 1
-              ? barHeight * 0.98
-              : filledSlots.length === 2
-                ? barHeight * 0.94
-                : filledSlots.length <= 4
-                  ? barHeight * 0.80
-                  : barHeight * 0.68;
+          // Size chords based on actual available horizontal room per chord rather than blindly
+          // penalizing 3+/5+ chord counts — so stretching a measure wider (or placing 1-2 wide
+          // measures on a row) lets all chords grow smoothly up to full typography height!
+          const filledCount = Math.max(1, filledSlots.length);
+          const avgChordW = innerW / filledCount;
+          const spaceRatio = avgChordW / Math.max(1, barHeight);
+          const baseChordSize =
+            filledCount <= 1
+              ? barHeight * (isNarrowBar ? 0.94 : 0.98)
+              : spaceRatio >= 0.85
+                ? barHeight * (isNarrowBar ? 0.92 : 0.96)
+                : spaceRatio >= 0.58
+                  ? barHeight * (0.86 + ((spaceRatio - 0.58) / 0.27) * (isNarrowBar ? 0.06 : 0.10))
+                  : barHeight * Math.max(0.74, 0.74 + (spaceRatio / 0.58) * 0.12);
 
           for (let fIdx = 0; fIdx < filledSlots.length; fIdx++) {
             const { slot, sIdx } = filledSlots[fIdx];
@@ -1821,7 +1822,11 @@ export function layoutSongScene(
             const availableSlots = Math.max(1, nextFilledIdx - sIdx);
             const maxChordW = availableSlots * slotW - 2;
             const chordX = innerX + sIdx * slotW + 0.5;
-            const chordFs = slot.small ? baseChordSize * 0.75 : baseChordSize;
+            // Relax iReal `slot.small` reduction smoothly as available slot width grows
+            const smallFactor = slot.small
+              ? Math.min(1.0, Math.max(0.78, 0.78 + ((maxChordW / Math.max(1, barHeight) - 0.42) / 0.40) * 0.22))
+              : 1.0;
+            const chordFs = baseChordSize * smallFactor;
 
             const parts = formatChordForRender(slot.rawText, meta.chordStyle);
             primitives.push(...renderChordAt(parts, chordX, chordBaselineY, chordFs, maxChordW, BLACK));

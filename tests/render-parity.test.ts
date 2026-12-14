@@ -789,4 +789,69 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     expect(cleanGapToStaff).toBeLessThan(24);
     expect(formGapToStaff - cleanGapToStaff).toBeGreaterThan(15);
   });
+
+  it('scales multi-chord measures up to full typography height when stretched or given wide horizontal space (including iReal small chords)', () => {
+    const base = createDemoLibrary().songs[0];
+    const makeFiveChordBar = (id: string, widthScale?: number, small?: boolean) => ({
+      id,
+      annotations: [],
+      widthScale,
+      slots: [
+        { id: `${id}_0`, beat: 1, rawText: 'E', small },
+        { id: `${id}_1`, beat: 2, rawText: 'A', small },
+        { id: `${id}_2`, beat: 3, rawText: 'C#', small },
+        { id: `${id}_3`, beat: 4, rawText: 'B', small },
+        { id: `${id}_4`, beat: 5, rawText: 'F#', small },
+      ],
+    });
+    const fillerBar = (id: string) => ({
+      id,
+      annotations: [],
+      slots: [{ id: `${id}_0`, beat: 1, rawText: 'G' }],
+    });
+
+    // Cramped 5-chord bar alongside 3 other bars vs stretched wide 5-chord bar (widthScale 2.4)
+    const crampedSong: typeof base = {
+      ...base,
+      meta: { ...base.meta, barsPerSystem: 4, breakOnSection: false },
+      measures: [
+        makeFiveChordBar('c0', 1, true),
+        fillerBar('c1'),
+        fillerBar('c2'),
+        fillerBar('c3'),
+      ],
+    };
+    const wideSong: typeof base = {
+      ...base,
+      meta: { ...base.meta, barsPerSystem: 4, breakOnSection: false },
+      measures: [
+        makeFiveChordBar('w0', 2.4, true),
+        fillerBar('w1'),
+      ],
+    };
+
+    const getRootEFontSize = (song: typeof base) => {
+      const scene = layoutSongScene(song);
+      const flat: typeof scene.pages[0]['primitives'] = [];
+      const walk = (prims: typeof scene.pages[0]['primitives']) => {
+        for (const p of prims) {
+          if (p.type === 'scaleX') walk(p.children);
+          else flat.push(p);
+        }
+      };
+      walk(scene.pages[0].primitives);
+      const eText = flat.find((p) => p.type === 'text' && p.text === 'E' && p.font === 'chordMedium');
+      return {
+        fontSize: eText && eText.type === 'text' ? eText.fontSize : 0,
+        barHeight: scene.pages[0].measureBoxes[0].height,
+      };
+    };
+
+    const cramped = getRootEFontSize(crampedSong);
+    const wide = getRootEFontSize(wideSong);
+
+    // Stretched/wide 5-chord bar (even with slot.small) must grow significantly and reach near full height
+    expect(wide.fontSize).toBeGreaterThan(cramped.fontSize + 8);
+    expect(wide.fontSize).toBeGreaterThanOrEqual(wide.barHeight * 0.90);
+  });
 });
