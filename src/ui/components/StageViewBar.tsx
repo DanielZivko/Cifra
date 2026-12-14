@@ -137,11 +137,11 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   return (
     <header
       data-testid="stage-top-bar"
-      className="relative z-30 shrink-0 mx-auto w-full max-w-[920px] rounded-2xl bg-[#2f2f2f]/95 px-2.5 sm:px-4 py-1.5 sm:py-2 text-neutral-100 shadow-2xl ring-1 ring-white/10 backdrop-blur"
+      className="relative z-30 shrink-0 mx-auto w-full max-w-[1060px] rounded-2xl bg-[#2f2f2f]/95 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-neutral-100 shadow-2xl ring-1 ring-white/10 backdrop-blur"
     >
-      <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-3">
-        {/* Far Left: Expand / Collapse Songs & Setlists Sidebar + Live Key Selection (Tom) */}
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap md:flex-nowrap items-center justify-between gap-x-2 gap-y-1.5">
+        {/* Left Zone (fixed widths so transposing or BPM never shifts neighboring controls) */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {onToggleSidebar && (
             <button
               type="button"
@@ -150,73 +150,77 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
               aria-expanded={sidebarOpen}
               title={sidebarOpen ? 'Recolher lista de músicas e setlists' : 'Expandir lista de músicas e setlists'}
               onClick={onToggleSidebar}
-              className={`flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition ${
+              className={`flex h-8 shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium transition ${
                 sidebarOpen
                   ? 'bg-amber-400 text-neutral-950 shadow-sm'
                   : 'bg-[#232323] text-neutral-200 hover:bg-[#424242]'
               }`}
             >
-              <ListMusic className="h-3.5 w-3.5" />
-              <span>Setlists</span>
+              <ListMusic className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden sm:inline">Setlists</span>
             </button>
           )}
 
-          <div className="flex items-center gap-1.5">
-          <span className="text-[11px] font-medium text-neutral-400 mr-0.5">Tom</span>
-          <button
-            type="button"
-            title="Meio tom abaixo"
-            onClick={() => handleStepSemitone(-1)}
-            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
-          >
-            <Minus className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="hidden lg:inline text-[11px] font-medium text-neutral-400 mr-0.5">
+              Tom
+            </span>
+            <button
+              type="button"
+              title="Meio tom abaixo"
+              onClick={() => handleStepSemitone(-1)}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
 
-          <AppSelect
-            ariaLabel="Selecionar tonalidade"
-            value={String(effectiveSemitone)}
-            onChange={(val) => handleSelectTargetSemitone(Number(val))}
-            placement="bottom"
-            align="left"
-            menuWidthClass="w-[184px]"
-            groups={[
-              {
-                label: 'Tonalidade',
-                columns: 4,
-                options: KEY_OPTIONS.map((opt) => ({
-                  value: String(opt.semitone),
-                  label: `${opt.label}${baseKey.isMinor ? 'm' : ''}`,
-                })),
-              },
-            ]}
-            triggerClassName="inline-flex h-7 items-center justify-between gap-1.5 rounded-lg bg-[#232323] px-2.5 text-xs font-bold text-amber-300 outline-none ring-1 ring-white/10 hover:bg-[#2f2f2f] hover:ring-amber-400/50 cursor-pointer transition"
-          />
+            <AppSelect
+              ariaLabel="Selecionar tonalidade"
+              value={String(effectiveSemitone)}
+              onChange={(val) => handleSelectTargetSemitone(Number(val))}
+              placement="bottom"
+              align="left"
+              menuWidthClass="w-[184px]"
+              groups={[
+                {
+                  label: 'Tonalidade',
+                  columns: 4,
+                  options: KEY_OPTIONS.map((opt) => ({
+                    value: String(opt.semitone),
+                    label: `${opt.label}${baseKey.isMinor ? 'm' : ''}`,
+                  })),
+                },
+              ]}
+              triggerClassName="inline-flex h-7 w-[54px] shrink-0 items-center justify-between gap-1 rounded-lg bg-[#232323] px-2 text-xs font-bold text-amber-300 outline-none ring-1 ring-white/10 hover:bg-[#2f2f2f] hover:ring-amber-400/50 cursor-pointer transition"
+            />
 
-          <button
-            type="button"
-            title="Meio tom acima"
-            onClick={() => handleStepSemitone(1)}
-            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
+            <button
+              type="button"
+              title="Meio tom acima"
+              onClick={() => handleStepSemitone(1)}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
 
-          {stageTransposeSemitones !== 0 && (
+            {/* Fixed-slot transpose reset icon (never shifts neighboring buttons when transposing) */}
             <button
               type="button"
               title="Voltar ao tom original"
+              aria-label="Voltar ao tom original"
+              disabled={stageTransposeSemitones === 0}
               onClick={() => setStageTranspose(0, false)}
-              className="flex h-7 items-center gap-1 rounded-lg bg-amber-500/15 px-2 text-[10.5px] font-medium text-amber-300 hover:bg-amber-500/25 transition"
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
+                stageTransposeSemitones !== 0
+                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40 hover:bg-amber-500/30 cursor-pointer'
+                  : 'bg-[#232323]/60 text-neutral-500 opacity-35 cursor-default'
+              }`}
             >
-              <RotateCcw className="h-3 w-3" />
-              <span>Original</span>
+              <RotateCcw className="h-3.5 w-3.5" />
             </button>
-          )}
           </div>
-        </div>
 
-        {/* Center-Left: Subtle Blinking BPM Indicator */}
-        <div className="flex items-center gap-2">
+          {/* Subtle Blinking BPM Indicator (fixed width so 2 vs 3 digits never jitter) */}
           <button
             type="button"
             disabled={!bpm || bpm <= 0}
@@ -229,10 +233,10 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                 : 'Nenhum BPM definido nesta música'
             }
             aria-label="Indicador de BPM no modo visualização"
-            className="flex h-7 items-center gap-2 rounded-full bg-[#232323] px-2.5 ring-1 ring-white/5 hover:ring-amber-400/40 disabled:opacity-45 transition"
+            className="flex h-7 w-[84px] shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#232323] px-2 ring-1 ring-white/5 hover:ring-amber-400/40 disabled:opacity-45 transition"
           >
             <span
-              className={`h-2.5 w-2.5 rounded-full transition-all duration-75 ${
+              className={`h-2.5 w-2.5 shrink-0 rounded-full transition-all duration-75 ${
                 !bpm || bpm <= 0 || !blinkEnabled
                   ? 'bg-neutral-600'
                   : beatFlash
@@ -240,30 +244,35 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                     : 'bg-amber-400/25 scale-90'
               }`}
             />
-            <span className="font-mono text-[11px] font-semibold text-neutral-300">
+            <span className="font-mono text-[11px] font-semibold text-neutral-300 tabular-nums whitespace-nowrap">
               {bpm && bpm > 0 ? `${bpm} BPM` : '--- BPM'}
             </span>
           </button>
         </div>
 
-        {/* Center-Right: Previous / Next Song in Setlist */}
-        <div className="flex items-center gap-1.5">
+        {/* Center Zone: Locked-position Previous / Next Song in Setlist with fixed-width truncated title */}
+        <div className="flex min-w-0 flex-1 items-center justify-center gap-1.5 order-last md:order-none w-full md:w-auto">
           <button
             type="button"
             disabled={!hasMultipleSongs}
             title="Música anterior (←)"
+            aria-label="Música anterior"
             onClick={() => stepActiveSongInSetlist(-1)}
-            className="flex h-8 items-center gap-1 rounded-xl bg-[#232323] px-2.5 text-xs font-medium text-neutral-200 hover:bg-[#424242] disabled:opacity-35 transition"
+            className="flex h-8 shrink-0 items-center gap-1 rounded-xl bg-[#232323] px-2 xl:px-2.5 text-xs font-medium text-neutral-200 hover:bg-[#424242] disabled:opacity-35 transition"
           >
-            <ChevronLeft className="h-4 w-4" />
-            <span className="hidden sm:inline">Anterior</span>
+            <ChevronLeft className="h-4 w-4 shrink-0" />
+            <span className="hidden xl:inline">Anterior</span>
           </button>
 
-          <div className="px-2 text-center min-w-[80px] max-w-[180px]">
-            <div className="truncate text-[11.5px] font-medium text-neutral-100">
+          <div
+            data-testid="stage-title-slot"
+            className="w-[150px] sm:w-[190px] md:w-[155px] lg:w-[205px] shrink-0 overflow-hidden px-1 text-center"
+            title={song.meta.title || 'Sem Título'}
+          >
+            <div className="truncate text-[11.5px] font-medium leading-tight text-neutral-100">
               {song.meta.title || 'Sem Título'}
             </div>
-            <div className="text-[10px] text-neutral-400">
+            <div className="text-[10px] leading-tight text-neutral-400 tabular-nums">
               {currentPosInSetlist + 1} / {setlistSongs.length}
             </div>
           </div>
@@ -272,16 +281,17 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
             type="button"
             disabled={!hasMultipleSongs}
             title="Próxima música (→)"
+            aria-label="Próxima música"
             onClick={() => stepActiveSongInSetlist(1)}
-            className="flex h-8 items-center gap-1 rounded-xl bg-[#232323] px-2.5 text-xs font-medium text-neutral-200 hover:bg-[#424242] disabled:opacity-35 transition"
+            className="flex h-8 shrink-0 items-center gap-1 rounded-xl bg-[#232323] px-2 xl:px-2.5 text-xs font-medium text-neutral-200 hover:bg-[#424242] disabled:opacity-35 transition"
           >
-            <span className="hidden sm:inline">Próxima</span>
-            <ChevronRight className="h-4 w-4" />
+            <span className="hidden xl:inline">Próxima</span>
+            <ChevronRight className="h-4 w-4 shrink-0" />
           </button>
         </div>
 
-        {/* Right: Form-Symbol Highlighter (icon-only) + Switch to Editor Mode */}
-        <div className="flex items-center gap-1.5">
+        {/* Right Zone: Form-Symbol Highlighter (icon-only) + Switch to Editor Mode */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <div ref={highlightMenuRef} className="relative">
             <button
               type="button"

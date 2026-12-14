@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Sparkles, X } from 'lucide-react';
-import { useCifraStore } from '../../store/useCifraStore';
+import { resolveStaffSelection, useCifraStore } from '../../store/useCifraStore';
 import { useSettingsStore } from '../../store/useSettingsStore';
 import {
   buildHighlighterStrokePath,
@@ -359,6 +359,11 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const rhythmEdit = useCifraStore((s) => s.rhythmEdit);
   const startRhythmEdit = useCifraStore((s) => s.startRhythmEdit);
   const retargetRhythmEdit = useCifraStore((s) => s.retargetRhythmEdit);
+  const staffEdit = useCifraStore((s) => s.staffEdit);
+  const startStaffEdit = useCifraStore((s) => s.startStaffEdit);
+  const selectStaffEvent = useCifraStore((s) => s.selectStaffEvent);
+  const selectStaffMeasure = useCifraStore((s) => s.selectStaffMeasure);
+  const closeStaffEdit = useCifraStore((s) => s.closeStaffEdit);
   const setSelectedNavJumpMeasure = useCifraStore((s) => s.setSelectedNavJumpMeasure);
   const anchorSyncToMeasure = useCifraStore((s) => s.anchorSyncToMeasure);
   const anchorSyncToUnrolledIndex = useCifraStore((s) => s.anchorSyncToUnrolledIndex);
@@ -374,6 +379,43 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     () => songs.find((s) => s.id === activeSongId) ?? songs[0],
     [songs, activeSongId],
   );
+
+  const resolvedStaffSel = useMemo(
+    () => resolveStaffSelection(song, staffEdit),
+    [song, staffEdit],
+  );
+  const selectedStaffMeasureSet = useMemo(
+    () =>
+      new Set(resolvedStaffSel.kind === 'measures' ? resolvedStaffSel.measureIndices : []),
+    [resolvedStaffSel],
+  );
+  const selectedStaffEventKeys = useMemo(
+    () =>
+      new Set(
+        resolvedStaffSel.kind === 'events'
+          ? resolvedStaffSel.events.map((e) => `${e.measureIndex}:${e.eventIndex}`)
+          : [],
+      ),
+    [resolvedStaffSel],
+  );
+
+  const staffDragRef = useRef<{
+    mode: 'event' | 'measure';
+    anchorMeasure: number;
+    anchorEventIndex: number | null;
+  } | null>(null);
+
+  useEffect(() => {
+    const clearStaffDrag = () => {
+      staffDragRef.current = null;
+    };
+    window.addEventListener('pointerup', clearStaffDrag);
+    window.addEventListener('pointercancel', clearStaffDrag);
+    return () => {
+      window.removeEventListener('pointerup', clearStaffDrag);
+      window.removeEventListener('pointercancel', clearStaffDrag);
+    };
+  }, []);
 
   // Non-destructive Linear View unfolds repeats/voltas/segno/coda visually while keeping song.measures untouched!
   const { viewSong, linearSteps } = useMemo(() => {
@@ -605,6 +647,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       }
       if (latest.secondaryChordEdit) {
         commitSecondaryChordEdit(false);
+      }
+      if (latest.staffEdit) {
+        closeStaffEdit();
       }
       if (selectedNavJumpMeasure !== null) {
         setSelectedNavJumpMeasure(null);
@@ -1259,6 +1304,147 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                         </g>
                       );
                     })}
+
+                  {/* Interactive Occasional Musical Staff (Ossia) click, Shift+click, drag & double-click selection */}
+                  {!linearView && !pickingAnchor && mbox.ossiaBox && (() => {
+                    const obox = mbox.ossiaBox;
+                    const isActiveOssiaBar = staffEdit?.measureIndex === obox.measureIndex;
+                    const isWholeBarSelected = selectedStaffMeasureSet.has(obox.measureIndex);
+                    return (
+                      <g data-testid={`ossia-hit-${obox.measureIndex}`}>
+                        {/* Whole staff click target: click = append caret; double-click = select whole bar; Shift+click or drag across bars = multi-bar selection */}
+                        <rect
+                          data-testid={`ossia-bar-bg-${obox.measureIndex}`}
+                          x={obox.x}
+                          y={obox.y}
+                          width={obox.width}
+                          height={obox.height}
+                          rx={3}
+                          fill={
+                            isWholeBarSelected
+                              ? 'rgba(245, 158, 11, 0.22)'
+                              : isActiveOssiaBar
+                                ? 'rgba(245, 158, 11, 0.08)'
+                                : 'transparent'
+                          }
+                          stroke={
+                            isWholeBarSelected
+                              ? '#d97706'
+                              : isActiveOssiaBar
+                                ? 'rgba(217, 119, 6, 0.50)'
+                                : 'transparent'
+                          }
+                          strokeWidth={isWholeBarSelected ? 1.35 : 0.9}
+                          className="cursor-pointer hover:fill-amber-400/12"
+                          onPointerDown={(e) => {
+                            if (e.button !== 0) return;
+                            e.stopPropagation();
+                            e.preventDefault();
+                            if (e.shiftKey) {
+                              selectStaffMeasure(obox.measureIndex, true);
+                              return;
+                            }
+                            if (staffEdit) {
+                              selectStaffEvent(obox.measureIndex, null, false);
+                            } else {
+                              startStaffEdit(obox.measureIndex, null);
+                            }
+                            staffDragRef.current = {
+                              mode: 'measure',
+                              anchorMeasure: obox.measureIndex,
+                              anchorEventIndex: null,
+                            };
+                          }}
+                          onPointerEnter={() => {
+                            const drag = staffDragRef.current;
+                            if (!drag) return;
+                            if (drag.mode === 'measure' && obox.measureIndex !== drag.anchorMeasure) {
+                              selectStaffMeasure(obox.measureIndex, true);
+                            }
+                          }}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            selectStaffMeasure(obox.measureIndex, false);
+                          }}
+                        >
+                          <title>
+                            Clique para editar · Duplo clique seleciona o compasso · Shift+clique ou arraste seleciona vários compassos
+                          </title>
+                        </rect>
+
+                        {/* Individual event hit targets: click = select note; Shift+click or drag = multi-note selection */}
+                        {obox.events.map((evBox) => {
+                          const isSelectedEv = selectedStaffEventKeys.has(
+                            `${obox.measureIndex}:${evBox.eventIndex}`,
+                          );
+                          return (
+                            <rect
+                              key={evBox.eventId}
+                              data-testid={`ossia-event-${obox.measureIndex}-${evBox.eventIndex}`}
+                              data-selected={isSelectedEv ? 'true' : 'false'}
+                              x={evBox.x}
+                              y={evBox.y}
+                              width={evBox.width}
+                              height={evBox.height}
+                              rx={2.5}
+                              fill={isSelectedEv ? 'rgba(245, 158, 11, 0.30)' : 'transparent'}
+                              stroke={isSelectedEv ? '#d97706' : 'transparent'}
+                              strokeWidth={1.15}
+                              className="cursor-pointer hover:fill-amber-400/20"
+                              onPointerDown={(e) => {
+                                if (e.button !== 0) return;
+                                e.stopPropagation();
+                                e.preventDefault();
+                                if (e.shiftKey) {
+                                  selectStaffEvent(obox.measureIndex, evBox.eventIndex, true);
+                                  return;
+                                }
+                                if (staffEdit) {
+                                  selectStaffEvent(obox.measureIndex, evBox.eventIndex, false);
+                                } else {
+                                  startStaffEdit(obox.measureIndex, evBox.eventIndex);
+                                }
+                                staffDragRef.current = {
+                                  mode: 'event',
+                                  anchorMeasure: obox.measureIndex,
+                                  anchorEventIndex: evBox.eventIndex,
+                                };
+                              }}
+                              onPointerEnter={() => {
+                                const drag = staffDragRef.current;
+                                if (!drag) return;
+                                if (drag.mode === 'event') {
+                                  selectStaffEvent(obox.measureIndex, evBox.eventIndex, true);
+                                } else if (
+                                  drag.mode === 'measure' &&
+                                  obox.measureIndex !== drag.anchorMeasure
+                                ) {
+                                  selectStaffMeasure(obox.measureIndex, true);
+                                }
+                              }}
+                            />
+                          );
+                        })}
+
+                        {/* Live amber insertion caret when appending at end of the active staff bar */}
+                        {isActiveOssiaBar &&
+                          staffEdit?.selectedEventIndex === null &&
+                          !staffEdit?.selection && (
+                            <g pointerEvents="none" data-testid="ossia-insertion-caret">
+                              <rect
+                                x={obox.nextCaretX - 1.1}
+                                y={obox.staffTopY - 4}
+                                width={2.2}
+                                height={obox.staffBottomY - obox.staffTopY + 8}
+                                rx={1}
+                                fill="#d97706"
+                                className="cifra-caret"
+                              />
+                            </g>
+                          )}
+                      </g>
+                    );
+                  })()}
 
                   {/* Live insertion caret showing exact beat position where next rhythm figure will be placed */}
                   {!linearView &&

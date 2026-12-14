@@ -1,4 +1,9 @@
 import type { ChordStyle, Measure, SongDocument } from '../model/types';
+import {
+  toggleEnharmonicOssiaMeasuresInPlace,
+  transposeKeyLabel,
+  transposeOssiaMeasuresInPlace,
+} from '../staff/staffEngine';
 
 export interface ParsedChord {
   isChord: boolean;
@@ -611,6 +616,7 @@ export function transposeMeasuresInPlace(
   endMeasure: number,
   semitones: number,
   preferFlat = false,
+  targetSongKeyLabel?: string,
 ): void {
   if (semitones === 0) return;
   let activeContext: ChordContext | undefined;
@@ -634,6 +640,15 @@ export function transposeMeasuresInPlace(
       }
     }
   }
+
+  transposeOssiaMeasuresInPlace(
+    measures,
+    startMeasure,
+    endMeasure,
+    semitones,
+    preferFlat,
+    targetSongKeyLabel,
+  );
 }
 
 /**
@@ -686,6 +701,8 @@ export function toggleEnharmonicMeasuresInPlace(
       }
     }
   }
+
+  toggleEnharmonicOssiaMeasuresInPlace(measures, startMeasure, endMeasure);
 }
 
 export function chordFingerprint(rawInput: string): string {
@@ -1013,36 +1030,63 @@ export function transposeSongForView(
   if (semitones === 0) return song;
   let activeContext: ChordContext | undefined;
 
+  const baseKey = getSongWrittenKey(song).label;
+  const targetKeyLabel = transposeKeyLabel(baseKey, semitones, preferFlat);
+
+  const nextMeasures: Measure[] = song.measures.map((m) => ({
+    ...m,
+    ossia: m.ossia
+      ? {
+          ...m.ossia,
+          events: m.ossia.events.map((ev) => ({
+            ...ev,
+            pitches: ev.pitches.map((p) => ({ ...p })),
+            articulations: ev.articulations ? [...ev.articulations] : undefined,
+          })),
+        }
+      : undefined,
+    slots: m.slots.map((s) => {
+      const hasMain = s.rawText.trim().length > 0;
+      const hasSec = Boolean(s.secondaryChord?.trim());
+      if (!hasMain && !hasSec) return s;
+
+      const nextRaw = hasMain
+        ? transposeChord(s.rawText, semitones, preferFlat, activeContext)
+        : s.rawText;
+      if (hasMain) {
+        const parsedNext = parseChord(nextRaw);
+        if (parsedNext.isNoChord) {
+          activeContext = undefined;
+        } else if (parsedNext.isChord && !parsedNext.isEmptyRoot && parsedNext.root) {
+          activeContext = extractChordContext(nextRaw);
+        }
+      }
+      const nextSec = hasSec
+        ? transposeChord(s.secondaryChord!, semitones, preferFlat, activeContext)
+        : s.secondaryChord;
+
+      return {
+        ...s,
+        rawText: nextRaw,
+        secondaryChord: nextSec,
+      };
+    }),
+  }));
+
+  transposeOssiaMeasuresInPlace(
+    nextMeasures,
+    0,
+    nextMeasures.length - 1,
+    semitones,
+    preferFlat,
+    targetKeyLabel,
+  );
+
   return {
     ...song,
-    measures: song.measures.map((m) => ({
-      ...m,
-      slots: m.slots.map((s) => {
-        const hasMain = s.rawText.trim().length > 0;
-        const hasSec = Boolean(s.secondaryChord?.trim());
-        if (!hasMain && !hasSec) return s;
-
-        const nextRaw = hasMain
-          ? transposeChord(s.rawText, semitones, preferFlat, activeContext)
-          : s.rawText;
-        if (hasMain) {
-          const parsedNext = parseChord(nextRaw);
-          if (parsedNext.isNoChord) {
-            activeContext = undefined;
-          } else if (parsedNext.isChord && !parsedNext.isEmptyRoot && parsedNext.root) {
-            activeContext = extractChordContext(nextRaw);
-          }
-        }
-        const nextSec = hasSec
-          ? transposeChord(s.secondaryChord!, semitones, preferFlat, activeContext)
-          : s.secondaryChord;
-
-        return {
-          ...s,
-          rawText: nextRaw,
-          secondaryChord: nextSec,
-        };
-      }),
-    })),
+    meta: song.meta.key
+      ? { ...song.meta, key: targetKeyLabel }
+      : song.meta,
+    measures: nextMeasures,
   };
 }

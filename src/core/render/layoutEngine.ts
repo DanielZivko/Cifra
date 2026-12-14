@@ -1,7 +1,7 @@
 import type { Measure, SongDocument } from '../model/types';
 import { getEffectiveTimeSignature } from '../model/defaults';
 import { getEffectiveSongBpm } from '../sync/beatSyncEngine';
-import { formatChordForRender, type FormattedChordParts } from '../chord/chordEngine';
+import { formatChordForRender, getSongWrittenKey, type FormattedChordParts } from '../chord/chordEngine';
 import { formatVoltaLabel, getMeasureVoltas } from '../patterns/formUnroller';
 import { parseNavJumpText, parseRepeatCountText } from '../patterns/navTextParser';
 import {
@@ -28,6 +28,7 @@ import {
   type FormHighlightBox,
   type MeasureHitBox,
   type NavJumpHitBox,
+  type OssiaHitBox,
   type RenderPage,
   type RenderPrimitive,
   type RenderScene,
@@ -39,6 +40,16 @@ import {
   renderRhythmAnnotationPrimitives,
   type RenderedRhythmBox,
 } from './rhythmRenderer';
+import {
+  OSSIA_BAND_HEIGHT,
+  OSSIA_BOTTOM_CLEARANCE,
+  OSSIA_STAFF_HEIGHT,
+  emitCrossBarOssiaTie,
+  renderOssiaMeasurePrimitives,
+  type RenderedOssiaResult,
+  type StaffTrailingTie,
+} from './staffRenderer';
+import { isSamePitch, resolveOssiaKeySignature } from '../staff/staffEngine';
 
 const BLACK = '#111111';
 const MUTED = '#3a3a3a';
@@ -954,12 +965,17 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
   const rowExtraAbove = (row: SystemRow): number => {
     let maxLvl = 0;
+    let hasOssia = false;
     for (const mIdx of row.measureIndices) {
-      const lvl = measures[mIdx]?.spaceAbove ?? 0;
+      const m = measures[mIdx];
+      const lvl = m?.spaceAbove ?? 0;
       if (lvl > maxLvl) maxLvl = lvl;
+      if (m?.ossia) hasOssia = true;
     }
-    return extraSpacePt(maxLvl);
+    return extraSpacePt(maxLvl) + (hasOssia ? OSSIA_BAND_HEIGHT : 0);
   };
+
+  const songKeyLabel = getSongWrittenKey(song).label;
 
   const pagedRows: Array<Array<{ row: SystemRow; extraAbove: number }>> = [];
   let currPageRows: Array<{ row: SystemRow; extraAbove: number }> = [];
@@ -983,6 +999,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
   const pages: RenderPage[] = [];
   let carryRowRhythmTies: Array<{ position: 'above' | 'below'; rStack: number }> = [];
+  let carryRowOssiaTie: StaffTrailingTie | null = null;
 
   pagedRows.forEach((pageRows, pageIndex) => {
     const primitives: RenderPrimitive[] = [];
@@ -1126,6 +1143,13 @@ export function layoutSongScene(song: SongDocument): RenderScene {
         y1: number;
         y2: number;
         isSecondary?: boolean;
+        isOssia?: boolean;
+      }> = [];
+      const rowOssiaEntries: Array<{
+        colIdx: number;
+        mIdx: number;
+        barRightX: number;
+        res: RenderedOssiaResult;
       }> = [];
       const deferredAboveAnns: Array<{
         ann: NonNullable<Measure['annotations']>[number];
@@ -1224,6 +1248,70 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           m.annotations?.some((a) => parseNavJumpText(a.text) !== null),
         );
 
+        const padLeftBase =
+          m.leftBarline === 'repeat-start' ? 11.5 : m.leftBarline === 'double' ? 6.5 : 4.5;
+        const padRight =
+          m.rightBarline === 'repeat-end' ? 11.5 : m.rightBarline === 'final' ? 7.5 : 4.0;
+
+        // Render Occasional Musical Staff (Ossia) directly above barTopY FIRST so every other
+        // above-measure symbol (section badge, voltas, Segno/Coda, texts, 3x) clears it cleanly!
+        let ossiaRes: RenderedOssiaResult | undefined;
+        let ossiaBox: OssiaHitBox | undefined;
+        if (m.ossia) {
+          const prevKeySig = prevM?.ossia
+            ? resolveOssiaKeySignature(prevM.ossia, songKeyLabel).keyLabel
+            : null;
+          const currKeySig = resolveOssiaKeySignature(m.ossia, songKeyLabel).keyLabel;
+          const prevKeyMode = prevM?.ossia?.keySignatureMode ?? null;
+          const isPassageStart =
+            colIdx === 0 ||
+            !prevM?.ossia ||
+            prevM.ossia.clef !== m.ossia.clef ||
+            prevKeyMode !== m.ossia.keySignatureMode ||
+            prevKeySig !== currKeySig;
+          const hasRightOssiaNeighbor = Boolean(nextM?.ossia);
+          const nextMeasureGlobal = measures[mIdx + 1];
+          const isPassageEnd = !nextMeasureGlobal?.ossia;
+          const effTsOssia = getEffectiveTimeSignature(measures, song.meta.timeSignature, mIdx);
+          const preInnerX = barX + padLeftBase;
+          const preInnerW = Math.max(12, barWidth - padLeftBase - padRight);
+          // Allow overhang into left page margin (down to x=6) or over the empty top-right of previous bar
+          const minLeftX = colIdx === 0 ? 6 : Math.max(gridLeft, barX - 58);
+
+          ossiaRes = renderOssiaMeasurePrimitives(
+            {
+              ossia: m.ossia,
+              measureIndex: mIdx,
+              barX,
+              barRightX,
+              innerX: preInnerX,
+              innerW: preInnerW,
+              barTopY,
+              timeSignature: effTsOssia,
+              songKeyLabel,
+              isPassageStart,
+              isPassageEnd,
+              hasRightOssiaNeighbor,
+              minLeftX,
+            },
+            primitives,
+          );
+          ossiaBox = ossiaRes.hitBox;
+          rowOssiaEntries.push({ colIdx, mIdx, barRightX, res: ossiaRes });
+
+          const ossiaObstacle = {
+            x1: ossiaRes.leftX,
+            x2: ossiaRes.rightX,
+            y1: ossiaRes.topY,
+            y2: ossiaRes.bottomY,
+            isOssia: true,
+          };
+          rowVoltaObstacles.push(ossiaObstacle);
+          rowAboveFixedObstacles.push(ossiaObstacle);
+        }
+
+        const aboveTopY = m.ossia ? barTopY - OSSIA_BAND_HEIGHT + 2 : barTopY;
+
         if (m.rightBarline === 'repeat-end' && m.repeatCount && m.repeatCount > 2 && !hasRepeatTextAnn) {
           const repLabel = `${m.repeatCount}x`;
           const repFs = 16.5;
@@ -1231,8 +1319,8 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           const repBox = {
             x1: barRightX - 2 - repW,
             x2: barRightX - 1,
-            y1: barTopY - 18.5,
-            y2: barTopY - 2,
+            y1: aboveTopY - 18.5,
+            y2: aboveTopY - 2,
           };
           rowVoltaObstacles.push(repBox);
           rowAboveFixedObstacles.push(repBox);
@@ -1249,7 +1337,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
             {
               type: 'text',
               x: barRightX - 2,
-              y: barTopY - 3,
+              y: aboveTopY - 3,
               text: repLabel,
               font: 'uiSemiBold',
               fontSize: repFs,
@@ -1271,9 +1359,22 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           const badgeText = m.section;
           const badgeW = badgeText.length > 1 ? 23 : 18;
           const badgeH = 18;
-          const bx = barX - 1;
-          const by = barTopY - badgeH - (m.leftBarline === 'repeat-start' ? 5.5 : 3.5);
-          aboveSymbolClearX = Math.max(aboveSymbolClearX, bx + badgeW + 4.5);
+          let bx = barX - 1;
+          let by = barTopY - badgeH - (m.leftBarline === 'repeat-start' ? 5.5 : 3.5);
+          if (m.ossia && ossiaRes) {
+            if (colIdx === 0 && ossiaRes.leftX - 4 - badgeW >= 6) {
+              // Sit neatly to the left of the clef on the staff line (matching reference chart!)
+              bx = ossiaRes.leftX - badgeW - 4;
+              by = barTopY - OSSIA_BOTTOM_CLEARANCE - OSSIA_STAFF_HEIGHT - 0.5;
+            } else {
+              // Lift cleanly above the staff band when margin is occupied by a long key signature or mid-row
+              bx = barX - 1;
+              by = aboveTopY - badgeH - 2;
+              aboveSymbolClearX = Math.max(aboveSymbolClearX, bx + badgeW + 4.5);
+            }
+          } else {
+            aboveSymbolClearX = Math.max(aboveSymbolClearX, bx + badgeW + 4.5);
+          }
           const secBadgeBox = { x1: bx, x2: bx + badgeW, y1: by, y2: by + badgeH };
           rowVoltaObstacles.push(secBadgeBox);
           rowAboveFixedObstacles.push(secBadgeBox);
@@ -1332,8 +1433,8 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               const segnoBox = {
                 x1: leftMarkerX - 8,
                 x2: leftMarkerX + 8,
-                y1: barTopY - 23,
-                y2: barTopY - 4,
+                y1: aboveTopY - 23,
+                y2: aboveTopY - 4,
               };
               rowVoltaObstacles.push(segnoBox);
               rowAboveFixedObstacles.push(segnoBox);
@@ -1346,14 +1447,14 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                 'nav',
                 mIdx * 17 + 4,
               );
-              primitives.push(...drawSegnoGlyph(leftMarkerX, barTopY - 13.5, 18.5, BLACK));
+              primitives.push(...drawSegnoGlyph(leftMarkerX, aboveTopY - 13.5, 18.5, BLACK));
               aboveSymbolClearX = Math.max(aboveSymbolClearX, leftMarkerX + 13.5);
             } else if (marker === 'coda') {
               const codaBox = {
                 x1: leftMarkerX - 9,
                 x2: leftMarkerX + 9,
-                y1: barTopY - 23,
-                y2: barTopY - 4,
+                y1: aboveTopY - 23,
+                y2: aboveTopY - 4,
               };
               rowVoltaObstacles.push(codaBox);
               rowAboveFixedObstacles.push(codaBox);
@@ -1366,7 +1467,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                 'nav',
                 mIdx * 17 + 5,
               );
-              primitives.push(...drawCodaGlyph(leftMarkerX, barTopY - 13.5, 18.5, BLACK));
+              primitives.push(...drawCodaGlyph(leftMarkerX, aboveTopY - 13.5, 18.5, BLACK));
               aboveSymbolClearX = Math.max(aboveSymbolClearX, leftMarkerX + 14.5);
             } else {
               const label = formatNavMarkerLabel(marker, m.navRepeatCount);
@@ -1448,9 +1549,9 @@ export function layoutSongScene(song: SongDocument): RenderScene {
                   const leftEdgeBox = labelRightX - glyphW - textW;
                   const textY = shouldLift
                     ? isJumpMarker
-                      ? barTopY - 18.5
-                      : barTopY - 16.2
-                    : barTopY - 3.0;
+                      ? aboveTopY - 18.5
+                      : aboveTopY - 16.2
+                    : aboveTopY - 3.0;
                   const markerBox = {
                     x1: leftEdgeBox,
                     x2: rightEdgeBox,
@@ -1502,11 +1603,6 @@ export function layoutSongScene(song: SongDocument): RenderScene {
             }
           }
         }
-
-        const padLeftBase =
-          m.leftBarline === 'repeat-start' ? 11.5 : m.leftBarline === 'double' ? 6.5 : 4.5;
-        const padRight =
-          m.rightBarline === 'repeat-end' ? 11.5 : m.rightBarline === 'final' ? 7.5 : 4.0;
 
         // Mid-song Time Signature change rendering (1:1 identical on Screen SVG & Vector PDF!)
         let midRowTsExtraPad = 0;
@@ -1863,7 +1959,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
             // Positioned snugly next to its measure (above or below) for unambiguous visual anchoring
             const yTop = isBelow
               ? barBottomY + 0.5 + belowAnnCount * 14.5 + rStack * 17.0
-              : barTopY - (hasSecChords ? 33.0 : 16.5) - aboveAnnCount * 14.0 - rStack * 17.0;
+              : aboveTopY - (hasSecChords ? 33.0 : 16.5) - aboveAnnCount * 14.0 - rStack * 17.0;
 
             const rhyPrims: RenderPrimitive[] = [];
             const box = renderRhythmAnnotationPrimitives(
@@ -1938,6 +2034,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           slots: slotBoxes,
           annotations: annBoxes,
           rhythmBoxes,
+          ossiaBox,
           navJumpBox,
         });
       });
@@ -2024,6 +2121,54 @@ export function layoutSongScene(song: SongDocument): RenderScene {
       }
       carryRowRhythmTies = nextCarryRowTies;
 
+      // Draw cross-barline ossia ties (including across system row breaks!)
+      if (carryRowOssiaTie) {
+        const firstEntry = rowOssiaEntries.find((e) => e.colIdx === 0);
+        if (firstEntry?.res.firstSounding) {
+          const fs = firstEntry.res.firstSounding;
+          for (let k = 0; k < carryRowOssiaTie.pitches.length; k++) {
+            const pA = carryRowOssiaTie.pitches[k];
+            const matchIdx = fs.pitches.findIndex((pB) => isSamePitch(pA, pB));
+            if (matchIdx === -1) continue;
+            emitCrossBarOssiaTie(
+              primitives,
+              Math.max(firstEntry.res.leftX + 10, fs.x - 10),
+              fs.x,
+              fs.pitchYs[matchIdx],
+              fs.stemUp,
+            );
+          }
+        }
+        carryRowOssiaTie = null;
+      }
+
+      for (const entry of rowOssiaEntries) {
+        const tie = entry.res.trailingTie;
+        if (!tie) continue;
+        const nextEntry = rowOssiaEntries.find((e) => e.colIdx === entry.colIdx + 1);
+        if (nextEntry?.res.firstSounding) {
+          const fs = nextEntry.res.firstSounding;
+          for (let k = 0; k < tie.pitches.length; k++) {
+            const pA = tie.pitches[k];
+            const matchIdx = fs.pitches.findIndex((pB) => isSamePitch(pA, pB));
+            if (matchIdx === -1) continue;
+            emitCrossBarOssiaTie(primitives, tie.x, fs.x, tie.pitchYs[k], tie.stemUp);
+          }
+        } else if (entry.colIdx === row.measureIndices.length - 1) {
+          // Outgoing half-tie at end of row, carried to next system row
+          for (let k = 0; k < tie.pitches.length; k++) {
+            emitCrossBarOssiaTie(
+              primitives,
+              tie.x,
+              Math.min(entry.barRightX + 3, Math.max(tie.x + 8, entry.barRightX - 1)),
+              tie.pitchYs[k],
+              tie.stemUp,
+            );
+          }
+          carryRowOssiaTie = tie;
+        }
+      }
+
       // Render deferred above-staff text annotations with row-wide collision avoidance
       // against fixed symbols, To Coda, and secondary chords (including neighboring bars!)
       if (deferredAboveAnns.length > 0) {
@@ -2039,7 +2184,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           const annFontSize = ann.fontScale
             ? Math.max(10.5, Math.min(18, baseAnnFontSize * ann.fontScale))
             : baseAnnFontSize;
-          let annY = barTopY - (hasSecChords ? 23.0 : 3.0) - stackIdx * 17.5;
+          let annY = (m.ossia ? barTopY - OSSIA_BAND_HEIGHT + 2 : barTopY) - (hasSecChords ? 23.0 : 3.0) - stackIdx * 17.5;
           const rawAnnX =
             ann.beat && slotCount > 1
               ? innerX + ((Math.min(slotCount, Math.max(1, ann.beat)) - 1) / slotCount) * innerW
@@ -2082,7 +2227,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
               // Otherwise bump cleanly onto the upper vertical tier
               let bumps = 0;
               while (
-                bumps < 2 &&
+                bumps < 4 &&
                 overlapsAny(leftEdgeX, leftEdgeX + textW, annY - annFontSize * 0.9, annY + 1.5).length > 0
               ) {
                 annY -= 16.0;
@@ -2195,7 +2340,14 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           const hasSecondaryInSpan = rowAboveFixedObstacles.some(
             (o) => o.isSecondary && o.x2 > span.x1 && o.x1 < span.x2,
           );
-          const vy = hasSecondaryInSpan ? barTopY - 22.0 : barTopY - 14.5;
+          const hasOssiaInSpan = rowAboveFixedObstacles.some(
+            (o) => o.isOssia && o.x2 > span.x1 && o.x1 < span.x2,
+          );
+          const vy = hasOssiaInSpan
+            ? barTopY - OSSIA_BAND_HEIGHT - 10.5
+            : hasSecondaryInSpan
+              ? barTopY - 22.0
+              : barTopY - 14.5;
           const vxStart = span.x1 + 1.5;
           const vxEnd = span.x2 - 2;
           const voltaText = span.label !== undefined ? span.label : `${span.volta}.`;

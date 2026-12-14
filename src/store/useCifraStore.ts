@@ -4,16 +4,24 @@ import type {
   AudioLinkConfig,
   BeatSlot,
   ChordStyle,
+  ClefType,
   CursorPosition,
+  KeySignatureMode,
   LeftBarline,
   Measure,
   NavMarker,
+  OssiaMeasure,
+  PitchStep,
   RhythmDuration,
   RightBarline,
   SelectionRange,
   Setlist,
   SongDocument,
   SongMeta,
+  StaffArticulation,
+  StaffEvent,
+  StaffOctaveShift,
+  StaffPitch,
   TimeSignature,
 } from '../core/model/types';
 import {
@@ -54,6 +62,17 @@ import {
   slotToStartBeatOffset,
   startBeatOffsetToSlotIndex,
 } from '../core/render/rhythmRenderer';
+import {
+  findContiguousOssiaGroups,
+  isSamePitch,
+  normalizeChordPitches,
+  pickNearestOctavePitch,
+  resolveOssiaKeySignature,
+  shiftPitchOctave,
+  shiftPitchSemitone,
+  staffEventQuarterBeats,
+} from '../core/staff/staffEngine';
+import { playStaffPitchesPreview } from '../audio/staffAudioPreview';
 import {
   analyzePatterns,
   applyPatternSuggestion,
@@ -125,6 +144,107 @@ export interface RhythmEditState {
   position: 'above' | 'below';
   /** 0-based start offset in quarter-note beats inside the measure */
   startBeatOffset: number;
+}
+
+export interface StaffSelectionRange {
+  anchorMeasure: number;
+  /** null = whole measure selected */
+  anchorEventIndex: number | null;
+  focusMeasure: number;
+  /** null = whole measure selected */
+  focusEventIndex: number | null;
+}
+
+export interface StaffEditState {
+  measureIndex: number;
+  /** Currently selected event index inside measure.ossia.events, or null when appending at the end */
+  selectedEventIndex: number | null;
+  /** Optional multi-note or multi-measure selection range inside the staff */
+  selection: StaffSelectionRange | null;
+  activeDuration: RhythmDuration;
+  activeDotted: boolean;
+  activeTriplet: boolean;
+  /** When true, newly entered pitches stack onto the selected/last event on the same stem */
+  chordStackMode: boolean;
+  /** Mute audio preview tones when entering/shifting notes */
+  muted: boolean;
+  /** Whether the 2-octave virtual piano is expanded (hidden by default) */
+  showVirtualPiano: boolean;
+  /** Base octave of the 2-octave virtual piano (default 4 for treble, 2 for bass) */
+  pianoBaseOctave: number;
+}
+
+export interface ResolvedStaffSelection {
+  kind: 'none' | 'events' | 'measures';
+  measureIndices: number[];
+  events: Array<{ measureIndex: number; eventIndex: number }>;
+}
+
+/**
+ * Resolves the active staff selection into an ordered list of selected measures & events
+ * (supports single event, multi-note range across measures, and whole-measure ranges).
+ */
+export function resolveStaffSelection(
+  song: Pick<SongDocument, 'measures'>,
+  edit: StaffEditState | null,
+): ResolvedStaffSelection {
+  if (!edit) return { kind: 'none', measureIndices: [], events: [] };
+
+  const sel = edit.selection;
+  if (sel) {
+    // Whole-measure selection (1 or more entire ossia bars)
+    if (sel.anchorEventIndex === null || sel.focusEventIndex === null) {
+      const minM = Math.max(0, Math.min(sel.anchorMeasure, sel.focusMeasure));
+      const maxM = Math.min(song.measures.length - 1, Math.max(sel.anchorMeasure, sel.focusMeasure));
+      const measureIndices: number[] = [];
+      const events: Array<{ measureIndex: number; eventIndex: number }> = [];
+      for (let m = minM; m <= maxM; m++) {
+        const ossia = song.measures[m]?.ossia;
+        if (!ossia) continue;
+        measureIndices.push(m);
+        for (let i = 0; i < ossia.events.length; i++) {
+          events.push({ measureIndex: m, eventIndex: i });
+        }
+      }
+      return { kind: 'measures', measureIndices, events };
+    }
+
+    // Event-level range (same measure or spanning across multiple measures)
+    const forward =
+      sel.anchorMeasure < sel.focusMeasure ||
+      (sel.anchorMeasure === sel.focusMeasure && sel.anchorEventIndex <= sel.focusEventIndex);
+    const startM = forward ? sel.anchorMeasure : sel.focusMeasure;
+    const startE = forward ? sel.anchorEventIndex : sel.focusEventIndex;
+    const endM = forward ? sel.focusMeasure : sel.anchorMeasure;
+    const endE = forward ? sel.focusEventIndex : sel.anchorEventIndex;
+
+    const measureSet = new Set<number>();
+    const events: Array<{ measureIndex: number; eventIndex: number }> = [];
+    for (let m = Math.max(0, startM); m <= Math.min(song.measures.length - 1, endM); m++) {
+      const ossia = song.measures[m]?.ossia;
+      if (!ossia || ossia.events.length === 0) continue;
+      const fromIdx = m === startM ? Math.max(0, startE) : 0;
+      const toIdx = m === endM ? Math.min(ossia.events.length - 1, endE) : ossia.events.length - 1;
+      for (let i = fromIdx; i <= toIdx; i++) {
+        measureSet.add(m);
+        events.push({ measureIndex: m, eventIndex: i });
+      }
+    }
+    return { kind: 'events', measureIndices: Array.from(measureSet), events };
+  }
+
+  if (edit.selectedEventIndex !== null) {
+    const ossia = song.measures[edit.measureIndex]?.ossia;
+    if (ossia && edit.selectedEventIndex >= 0 && edit.selectedEventIndex < ossia.events.length) {
+      return {
+        kind: 'events',
+        measureIndices: [edit.measureIndex],
+        events: [{ measureIndex: edit.measureIndex, eventIndex: edit.selectedEventIndex }],
+      };
+    }
+  }
+
+  return { kind: 'none', measureIndices: [], events: [] };
 }
 
 export type DuplicateResolution = 'keep-existing' | 'replace-existing' | 'keep-both';
@@ -215,6 +335,7 @@ interface CifraStoreState {
   inlineTextEdit: InlineTextEditState | null;
   secondaryChordEdit: SecondaryChordEditState | null;
   rhythmEdit: RhythmEditState | null;
+  staffEdit: StaffEditState | null;
   selectedNavJumpMeasure: number | null;
   ghostSectionPaste: GhostSectionPaste | null;
   pendingImportConflicts: PendingImportSession | null;
@@ -304,6 +425,35 @@ interface CifraStoreState {
   backspaceRhythmEvent: () => void;
   setRhythmPosition: (position: 'above' | 'below') => void;
   deleteRhythmAnnotation: (measureIndex?: number, rhythmId?: string) => void;
+  // Occasional Staff (Ossia) editing actions
+  startStaffEdit: (measureIndex?: number, eventIndex?: number | null) => void;
+  closeStaffEdit: () => void;
+  selectStaffEvent: (measureIndex: number, eventIndex: number | null, extend?: boolean) => void;
+  selectStaffMeasure: (measureIndex: number, extend?: boolean) => void;
+  selectAllStaffPassage: () => void;
+  clearStaffSelection: () => void;
+  stepStaffCursor: (delta: -1 | 1, extend?: boolean) => void;
+  setStaffDuration: (duration: RhythmDuration) => void;
+  toggleStaffDotted: () => void;
+  toggleStaffTriplet: () => void;
+  toggleStaffChordStackMode: () => void;
+  toggleStaffMuted: () => void;
+  toggleStaffVirtualPiano: () => void;
+  shiftStaffPianoOctave: (delta: -1 | 1) => void;
+  inputStaffNote: (pitchOrStep: StaffPitch | PitchStep, stackIntoCurrent?: boolean) => void;
+  inputStaffRest: () => void;
+  shiftSelectedStaffPitchSemitone: (delta: -1 | 1) => void;
+  shiftSelectedStaffPitchOctave: (delta: -1 | 1) => void;
+  setSelectedStaffAccidental: (alter: -1 | 0 | 1) => void;
+  toggleSelectedStaffTie: () => void;
+  toggleSelectedStaffArticulation: (art: StaffArticulation) => void;
+  backspaceStaffEvent: () => void;
+  setStaffClef: (clef: ClefType) => void;
+  setStaffKeySignatureMode: (mode: KeySignatureMode, customKey?: string) => void;
+  setStaffOctaveShift: (shift: StaffOctaveShift) => void;
+  transposeActiveOssiaOctave: (delta: -1 | 1) => void;
+  setStaffStartOffset: (offsetQ: number) => void;
+  deleteOssiaMeasure: (measureIndex?: number) => void;
   showToast: (msg: string) => void;
 
   // Cursor & Selection
@@ -511,9 +661,19 @@ let toastTimer: ReturnType<typeof setTimeout> | null = null;
 export const useCifraStore = create<CifraStoreState>((set, get) => {
   const commitSongChange = (
     updater: (draft: SongDocument) => void,
-    options: { pushUndo?: boolean; clearGhost?: boolean; keepRhythmEdit?: boolean } = {},
+    options: {
+      pushUndo?: boolean;
+      clearGhost?: boolean;
+      keepRhythmEdit?: boolean;
+      keepStaffEdit?: boolean;
+    } = {},
   ) => {
-    const { pushUndo = true, clearGhost = true, keepRhythmEdit = false } = options;
+    const {
+      pushUndo = true,
+      clearGhost = true,
+      keepRhythmEdit = false,
+      keepStaffEdit = false,
+    } = options;
     const state = get();
     const current = state.songs.find((s) => s.id === state.activeSongId) ?? state.songs[0];
     if (!current) return;
@@ -533,6 +693,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       liveSuggestions: suggestions,
       ghostSectionPaste: clearGhost ? null : state.ghostSectionPaste,
       rhythmEdit: keepRhythmEdit ? state.rhythmEdit : null,
+      staffEdit: keepStaffEdit ? state.staffEdit : null,
       undoStack: prevSnapshot ? [...state.undoStack.slice(-79), prevSnapshot] : state.undoStack,
       redoStack: prevSnapshot ? [] : state.redoStack,
     });
@@ -563,6 +724,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     inlineTextEdit: null,
     secondaryChordEdit: null,
     rhythmEdit: null,
+    staffEdit: null,
     selectedNavJumpMeasure: null,
     ghostSectionPaste: null,
     pendingImportConflicts: null,
@@ -688,6 +850,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         selection: null,
         ghostSectionPaste: null,
         inlineTextEdit: null,
+        rhythmEdit: null,
+        staffEdit: null,
         stageTransposeSemitones: stageOverride.semitones,
         stagePreferFlat: stageOverride.preferFlat,
         undoStack: [],
@@ -727,6 +891,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         selection: null,
         ghostSectionPaste: null,
         inlineTextEdit: null,
+        rhythmEdit: null,
+        staffEdit: null,
         stageTransposeSemitones: 0,
         stagePreferFlat: false,
         undoStack: [],
@@ -954,6 +1120,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         selection: null,
         ghostSectionPaste: null,
         inlineTextEdit: null,
+        rhythmEdit: null,
+        staffEdit: null,
         liveSuggestions: analyzePatterns(firstSong.measures),
       });
 
@@ -1158,6 +1326,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         selection: null,
         ghostSectionPaste: null,
         inlineTextEdit: null,
+        rhythmEdit: null,
+        staffEdit: null,
         liveSuggestions: analyzePatterns(activeSong.measures),
       });
 
@@ -1460,6 +1630,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         return {
           focusMode: entering,
           inlineTextEdit: null,
+          rhythmEdit: null,
+          staffEdit: null,
           ghostSectionPaste: null,
           selection: null,
           stageTransposeSemitones: stageOverride.semitones,
@@ -1520,6 +1692,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         if (existing) {
           set({
             rhythmEdit: null,
+            staffEdit: null,
             inlineTextEdit: {
               measureIndex: idx,
               beat: existing.beat ?? 1,
@@ -1536,6 +1709,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const activeBeat = m.slots[state.cursor.slotIndex]?.beat ?? 1;
       set({
         rhythmEdit: null,
+        staffEdit: null,
         inlineTextEdit: {
           measureIndex: idx,
           beat: activeBeat,
@@ -1621,6 +1795,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
               position: existing.position,
               startBeatOffset: offsetQ,
             },
+            staffEdit: null,
           });
           return;
         }
@@ -1651,6 +1826,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           position: matchingAtOffset?.position ?? 'above',
           startBeatOffset: matchingAtOffset ? (matchingAtOffset.startBeatOffset ?? 0) : offsetQ,
         },
+        staffEdit: null,
       });
     },
 
@@ -1997,6 +2173,1127 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           },
         });
       }
+    },
+
+    // =========================================================================
+    // OCCASIONAL STAFF (OSSIA) EDITING ACTIONS
+    // =========================================================================
+    startStaffEdit: (measureIndex, eventIndex = null) => {
+      const state = get();
+      const song = state.getActiveSong();
+      const mIdx = Math.max(
+        0,
+        Math.min(measureIndex ?? state.cursor.measureIndex, song.measures.length - 1),
+      );
+      const m = song.measures[mIdx];
+      if (!m) return;
+
+      const prevOssia = mIdx > 0 ? song.measures[mIdx - 1]?.ossia : undefined;
+      const existing = m.ossia;
+      const clef: ClefType = existing?.clef ?? prevOssia?.clef ?? 'treble';
+      const defaultPianoOctave = clef === 'bass' ? 2 : 4;
+
+      // Ensure an ossia container exists on this measure so the staff immediately appears on-sheet
+      if (!existing) {
+        const ts = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, mIdx);
+        const startSlotIdx =
+          measureIndex === undefined || measureIndex === state.cursor.measureIndex
+            ? state.cursor.slotIndex
+            : 0;
+        const offsetQ = slotToStartBeatOffset(m, startSlotIdx, ts);
+        commitSongChange(
+          (draft) => {
+            const target = draft.measures[mIdx];
+            if (!target) return;
+            target.ossia = {
+              clef,
+              keySignatureMode: prevOssia?.keySignatureMode ?? 'auto',
+              customKey: prevOssia?.customKey,
+              octaveShift: prevOssia?.octaveShift,
+              startBeatOffset: offsetQ > 1e-4 ? offsetQ : undefined,
+              events: [],
+            };
+          },
+          { keepStaffEdit: true },
+        );
+      }
+
+      const prevEdit = state.staffEdit;
+      const refreshedM = get().getActiveSong().measures[mIdx];
+      const evLen = refreshedM?.ossia?.events.length ?? 0;
+      const clampedEventIdx =
+        eventIndex !== null && eventIndex >= 0 && eventIndex < evLen ? eventIndex : null;
+
+      set({
+        inlineTextEdit: null,
+        secondaryChordEdit: null,
+        rhythmEdit: null,
+        selectedNavJumpMeasure: null,
+        cursor: { measureIndex: mIdx, slotIndex: state.cursor.measureIndex === mIdx ? state.cursor.slotIndex : 0 },
+        selection: null,
+        staffEdit: {
+          measureIndex: mIdx,
+          selectedEventIndex: clampedEventIdx,
+          selection: null,
+          activeDuration: prevEdit?.activeDuration ?? 'quarter',
+          activeDotted: prevEdit?.activeDotted ?? false,
+          activeTriplet: prevEdit?.activeTriplet ?? false,
+          chordStackMode: prevEdit?.chordStackMode ?? false,
+          muted: prevEdit?.muted ?? false,
+          showVirtualPiano: prevEdit?.showVirtualPiano ?? false,
+          pianoBaseOctave:
+            prevEdit && existing?.clef === song.measures[prevEdit.measureIndex]?.ossia?.clef
+              ? prevEdit.pianoBaseOctave
+              : defaultPianoOctave,
+        },
+      });
+    },
+
+    closeStaffEdit: () => {
+      const edit = get().staffEdit;
+      if (edit) {
+        const song = get().getActiveSong();
+        const m = song.measures[edit.measureIndex];
+        // Clean up untouched empty staff so closing never leaves blank ghost staves
+        if (m?.ossia && m.ossia.events.length === 0) {
+          commitSongChange(
+            (draft) => {
+              const target = draft.measures[edit.measureIndex];
+              if (target?.ossia && target.ossia.events.length === 0) {
+                delete target.ossia;
+              }
+            },
+            { pushUndo: false, keepStaffEdit: false },
+          );
+          return;
+        }
+      }
+      set({ staffEdit: null });
+    },
+
+    selectStaffEvent: (measureIndex, eventIndex, extend = false) => {
+      const state = get();
+      const song = state.getActiveSong();
+      const mIdx = Math.max(0, Math.min(measureIndex, song.measures.length - 1));
+      const m = song.measures[mIdx];
+      if (!m) return;
+
+      if (!state.staffEdit) {
+        get().startStaffEdit(mIdx, eventIndex);
+        return;
+      }
+
+      if (!m.ossia) {
+        get().startStaffEdit(mIdx, null);
+        return;
+      }
+
+      const evLen = m.ossia.events.length;
+      const clampedIdx =
+        eventIndex !== null && eventIndex >= 0 && eventIndex < evLen ? eventIndex : null;
+      const selectedEv = clampedIdx !== null ? m.ossia.events[clampedIdx] : null;
+      if (selectedEv && !selectedEv.isRest && selectedEv.pitches.length > 0 && !state.staffEdit.muted) {
+        playStaffPitchesPreview(selectedEv.pitches);
+      }
+
+      let nextSelection: StaffSelectionRange | null = null;
+      if (extend && clampedIdx !== null) {
+        const prevEdit = state.staffEdit;
+        const anchorMeasure = prevEdit.selection?.anchorMeasure ?? prevEdit.measureIndex;
+        const anchorEventIndex =
+          prevEdit.selection !== null
+            ? prevEdit.selection.anchorEventIndex
+            : prevEdit.selectedEventIndex ?? clampedIdx;
+        nextSelection = {
+          anchorMeasure,
+          anchorEventIndex,
+          focusMeasure: mIdx,
+          focusEventIndex: clampedIdx,
+        };
+      }
+
+      set({
+        cursor: { measureIndex: mIdx, slotIndex: 0 },
+        selection: null,
+        staffEdit: {
+          ...state.staffEdit,
+          measureIndex: mIdx,
+          selectedEventIndex: clampedIdx,
+          selection: nextSelection,
+          activeDuration: selectedEv?.duration ?? state.staffEdit.activeDuration,
+          activeDotted: selectedEv ? Boolean(selectedEv.dotted) : state.staffEdit.activeDotted,
+          activeTriplet: selectedEv ? selectedEv.tuplet === 3 : state.staffEdit.activeTriplet,
+        },
+      });
+    },
+
+    selectStaffMeasure: (measureIndex, extend = false) => {
+      const state = get();
+      const song = state.getActiveSong();
+      const mIdx = Math.max(0, Math.min(measureIndex, song.measures.length - 1));
+      if (!song.measures[mIdx]?.ossia) return;
+
+      if (!state.staffEdit) {
+        get().startStaffEdit(mIdx, null);
+      }
+      const currEdit = get().staffEdit;
+      if (!currEdit) return;
+
+      const anchorMeasure = extend
+        ? (currEdit.selection?.anchorMeasure ?? currEdit.measureIndex)
+        : mIdx;
+
+      set({
+        cursor: { measureIndex: mIdx, slotIndex: 0 },
+        selection: null,
+        staffEdit: {
+          ...currEdit,
+          measureIndex: mIdx,
+          selectedEventIndex: null,
+          selection: {
+            anchorMeasure,
+            anchorEventIndex: null,
+            focusMeasure: mIdx,
+            focusEventIndex: null,
+          },
+        },
+      });
+    },
+
+    selectAllStaffPassage: () => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const groups = findContiguousOssiaGroups(song.measures);
+      const group = groups.find(([s, e]) => edit.measureIndex >= s && edit.measureIndex <= e);
+      if (!group) return;
+      set({
+        staffEdit: {
+          ...edit,
+          selectedEventIndex: null,
+          selection: {
+            anchorMeasure: group[0],
+            anchorEventIndex: null,
+            focusMeasure: group[1],
+            focusEventIndex: null,
+          },
+        },
+      });
+    },
+
+    clearStaffSelection: () => {
+      const edit = get().staffEdit;
+      if (!edit) return;
+      set({ staffEdit: { ...edit, selectedEventIndex: null, selection: null } });
+    },
+
+    stepStaffCursor: (delta, extend = false) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const m = song.measures[edit.measureIndex];
+      const events = m?.ossia?.events ?? [];
+
+      if (extend) {
+        // Build flattened list of all events across the active contiguous ossia passage (or all ossia bars)
+        const allOssiaEvents: Array<{ mIdx: number; eIdx: number }> = [];
+        for (let mi = 0; mi < song.measures.length; mi++) {
+          const evs = song.measures[mi]?.ossia?.events;
+          if (!evs) continue;
+          for (let ei = 0; ei < evs.length; ei++) {
+            allOssiaEvents.push({ mIdx: mi, eIdx: ei });
+          }
+        }
+        if (allOssiaEvents.length === 0) return;
+
+        // Locate current focus event in flattened list
+        const focusM = edit.selection?.focusMeasure ?? edit.measureIndex;
+        const focusE =
+          edit.selection?.focusEventIndex ??
+          edit.selectedEventIndex ??
+          (events.length > 0 ? events.length - 1 : 0);
+
+        let curFlatIdx = allOssiaEvents.findIndex((it) => it.mIdx === focusM && it.eIdx === focusE);
+        if (curFlatIdx === -1) {
+          // If starting from append caret at end of bar, start at last event in that bar
+          curFlatIdx = allOssiaEvents.reduce(
+            (best, it, idx) => (it.mIdx <= focusM ? idx : best),
+            0,
+          );
+          if (delta < 0 && edit.selectedEventIndex === null && edit.selection === null) {
+            const target = allOssiaEvents[curFlatIdx];
+            get().selectStaffEvent(target.mIdx, target.eIdx, true);
+            return;
+          }
+        }
+
+        const nextFlatIdx = Math.max(0, Math.min(allOssiaEvents.length - 1, curFlatIdx + delta));
+        const target = allOssiaEvents[nextFlatIdx];
+        get().selectStaffEvent(target.mIdx, target.eIdx, true);
+        return;
+      }
+
+      if (delta < 0) {
+        if (edit.selectedEventIndex === null) {
+          if (events.length > 0) {
+            get().selectStaffEvent(edit.measureIndex, events.length - 1, false);
+            return;
+          }
+        } else if (edit.selectedEventIndex > 0) {
+          get().selectStaffEvent(edit.measureIndex, edit.selectedEventIndex - 1, false);
+          return;
+        }
+        // Step to previous measure
+        if (edit.measureIndex > 0) {
+          const prevM = song.measures[edit.measureIndex - 1];
+          const prevLen = prevM?.ossia?.events.length ?? 0;
+          get().selectStaffEvent(edit.measureIndex - 1, prevLen > 0 ? prevLen - 1 : null, false);
+        }
+      } else {
+        if (edit.selectedEventIndex !== null) {
+          if (edit.selectedEventIndex < events.length - 1) {
+            get().selectStaffEvent(edit.measureIndex, edit.selectedEventIndex + 1, false);
+            return;
+          }
+          // Move from last event to append caret in same bar
+          set({ staffEdit: { ...edit, selectedEventIndex: null, selection: null } });
+          return;
+        }
+        // Step to next measure
+        if (edit.measureIndex < song.measures.length - 1) {
+          const nextM = song.measures[edit.measureIndex + 1];
+          const nextLen = nextM?.ossia?.events.length ?? 0;
+          get().selectStaffEvent(edit.measureIndex + 1, nextLen > 0 ? 0 : null, false);
+        }
+      }
+    },
+
+    setStaffDuration: (duration) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const resolved = resolveStaffSelection(state.getActiveSong(), edit);
+      if (resolved.events.length > 0) {
+        commitSongChange(
+          (draft) => {
+            for (const { measureIndex, eventIndex } of resolved.events) {
+              const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+              if (ev) ev.duration = duration;
+            }
+          },
+          { keepStaffEdit: true },
+        );
+      }
+      set({ staffEdit: { ...edit, activeDuration: duration } });
+    },
+
+    toggleStaffDotted: () => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const next = !edit.activeDotted;
+      const resolved = resolveStaffSelection(state.getActiveSong(), edit);
+      if (resolved.events.length > 0) {
+        commitSongChange(
+          (draft) => {
+            for (const { measureIndex, eventIndex } of resolved.events) {
+              const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+              if (ev) ev.dotted = next || undefined;
+            }
+          },
+          { keepStaffEdit: true },
+        );
+      }
+      set({ staffEdit: { ...edit, activeDotted: next } });
+    },
+
+    toggleStaffTriplet: () => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const next = !edit.activeTriplet;
+      const resolved = resolveStaffSelection(state.getActiveSong(), edit);
+      if (resolved.events.length > 0) {
+        commitSongChange(
+          (draft) => {
+            for (const { measureIndex, eventIndex } of resolved.events) {
+              const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+              if (ev) ev.tuplet = next ? 3 : undefined;
+            }
+          },
+          { keepStaffEdit: true },
+        );
+      }
+      set({ staffEdit: { ...edit, activeTriplet: next } });
+    },
+
+    toggleStaffChordStackMode: () => {
+      const edit = get().staffEdit;
+      if (!edit) return;
+      set({ staffEdit: { ...edit, chordStackMode: !edit.chordStackMode } });
+    },
+
+    toggleStaffMuted: () => {
+      const edit = get().staffEdit;
+      if (!edit) return;
+      set({ staffEdit: { ...edit, muted: !edit.muted } });
+    },
+
+    toggleStaffVirtualPiano: () => {
+      const edit = get().staffEdit;
+      if (!edit) return;
+      set({ staffEdit: { ...edit, showVirtualPiano: !edit.showVirtualPiano } });
+    },
+
+    shiftStaffPianoOctave: (delta) => {
+      const edit = get().staffEdit;
+      if (!edit) return;
+      const next = Math.max(1, Math.min(5, edit.pianoBaseOctave + delta));
+      set({ staffEdit: { ...edit, pianoBaseOctave: next } });
+    },
+
+    inputStaffNote: (pitchOrStep, stackIntoCurrent = false) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      let targetMIdx = edit.measureIndex;
+      const currM = song.measures[targetMIdx];
+      if (!currM) return;
+
+      const songKey = getSongWrittenKey(song).label;
+      const currOssia: OssiaMeasure = currM.ossia ?? {
+        clef: 'treble',
+        keySignatureMode: 'auto',
+        events: [],
+      };
+      const keySig = resolveOssiaKeySignature(currOssia, songKey);
+
+      // Find reference pitch for nearest-octave selection (last sounding pitch in current or previous bar)
+      const findRefPitch = (): StaffPitch | null => {
+        const refIdx =
+          edit.selectedEventIndex !== null
+            ? edit.selectedEventIndex
+            : currOssia.events.length - 1;
+        for (let i = Math.min(refIdx, currOssia.events.length - 1); i >= 0; i--) {
+          const ev = currOssia.events[i];
+          if (!ev.isRest && ev.pitches.length > 0) {
+            return ev.pitches[ev.pitches.length - 1];
+          }
+        }
+        if (targetMIdx > 0) {
+          const prevEvs = song.measures[targetMIdx - 1]?.ossia?.events ?? [];
+          for (let i = prevEvs.length - 1; i >= 0; i--) {
+            if (!prevEvs[i].isRest && prevEvs[i].pitches.length > 0) {
+              return prevEvs[i].pitches[prevEvs[i].pitches.length - 1];
+            }
+          }
+        }
+        return null;
+      };
+
+      const pitch: StaffPitch =
+        typeof pitchOrStep === 'string'
+          ? pickNearestOctavePitch(
+              pitchOrStep,
+              keySig.alterMap,
+              currOssia.clef,
+              findRefPitch(),
+              currOssia.octaveShift ?? 0,
+            )
+          : { ...pitchOrStep };
+
+      const shouldStack = stackIntoCurrent || edit.chordStackMode;
+      if (shouldStack) {
+        // Stack onto selected event, or last event if at append caret and last event is not a rest
+        const stackIdx =
+          edit.selectedEventIndex !== null
+            ? edit.selectedEventIndex
+            : currOssia.events.length > 0 && !currOssia.events[currOssia.events.length - 1].isRest
+              ? currOssia.events.length - 1
+              : -1;
+
+        if (stackIdx >= 0) {
+          let previewPitches: StaffPitch[] = [pitch];
+          commitSongChange(
+            (draft) => {
+              const targetM = draft.measures[targetMIdx];
+              if (!targetM?.ossia) return;
+              const ev = targetM.ossia.events[stackIdx];
+              if (!ev) return;
+              ev.isRest = false;
+              const alreadyExists = ev.pitches.some((p) => isSamePitch(p, pitch));
+              if (alreadyExists && ev.pitches.length > 1) {
+                ev.pitches = ev.pitches.filter((p) => !isSamePitch(p, pitch));
+              } else {
+                ev.pitches = normalizeChordPitches([...ev.pitches, pitch]);
+              }
+              previewPitches = ev.pitches;
+            },
+            { keepStaffEdit: true },
+          );
+          if (!edit.muted) {
+            playStaffPitchesPreview(previewPitches);
+          }
+          // Preserve append caret (null) when stacking via Shift+note at the end of the bar,
+          // so typing the next unshifted note immediately advances to a new event!
+          set({
+            staffEdit: {
+              ...edit,
+              selectedEventIndex: edit.selectedEventIndex !== null ? stackIdx : null,
+            },
+          });
+          return;
+        }
+      }
+
+      // Sequential note entry: replace selected event's pitch if an event is selected,
+      // OR append at end (auto-flowing to next measure when current measure is full!)
+      if (edit.selectedEventIndex !== null && edit.selectedEventIndex < currOssia.events.length) {
+        const replaceIdx = edit.selectedEventIndex;
+        commitSongChange(
+          (draft) => {
+            const ev = draft.measures[targetMIdx]?.ossia?.events[replaceIdx];
+            if (!ev) return;
+            ev.isRest = false;
+            ev.pitches = [pitch];
+            ev.duration = edit.activeDuration;
+            ev.dotted = edit.activeDotted || undefined;
+            ev.tuplet = edit.activeTriplet ? 3 : undefined;
+          },
+          { keepStaffEdit: true },
+        );
+        if (!edit.muted) {
+          playStaffPitchesPreview([pitch]);
+        }
+        const nextSel =
+          replaceIdx + 1 < currOssia.events.length ? replaceIdx + 1 : null;
+        set({ staffEdit: { ...edit, selectedEventIndex: nextSel, selection: null } });
+        return;
+      }
+
+      // Check capacity for append -> auto-flow into next measure if full!
+      const ts = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, targetMIdx);
+      const capQ = measureCapacityInQuarterBeats(ts);
+      const usedQ =
+        (currOssia.startBeatOffset ?? 0) +
+        currOssia.events.reduce((acc, ev) => acc + staffEventQuarterBeats(ev, capQ), 0);
+      const newEvDurQ = staffEventQuarterBeats(
+        {
+          duration: edit.activeDuration,
+          dotted: edit.activeDotted || undefined,
+          tuplet: edit.activeTriplet ? 3 : undefined,
+        },
+        capQ,
+      );
+
+      if (usedQ + newEvDurQ > capQ + 1e-4 && targetMIdx + 1 < song.measures.length) {
+        targetMIdx += 1;
+      }
+
+      const newEv: StaffEvent = {
+        id: genId('stf'),
+        duration: edit.activeDuration,
+        dotted: edit.activeDotted || undefined,
+        tuplet: edit.activeTriplet ? 3 : undefined,
+        pitches: [pitch],
+      };
+
+      commitSongChange(
+        (draft) => {
+          const targetM = draft.measures[targetMIdx];
+          if (!targetM) return;
+          if (!targetM.ossia) {
+            targetM.ossia = {
+              clef: currOssia.clef,
+              keySignatureMode: currOssia.keySignatureMode,
+              customKey: currOssia.customKey,
+              octaveShift: currOssia.octaveShift,
+              events: [],
+            };
+          }
+          targetM.ossia.events.push(newEv);
+        },
+        { keepStaffEdit: true },
+      );
+
+      if (!edit.muted) {
+        playStaffPitchesPreview([pitch]);
+      }
+
+      set({
+        cursor: { measureIndex: targetMIdx, slotIndex: 0 },
+        staffEdit: {
+          ...edit,
+          measureIndex: targetMIdx,
+          selectedEventIndex: null,
+          selection: null,
+        },
+      });
+    },
+
+    inputStaffRest: () => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      let targetMIdx = edit.measureIndex;
+      const currM = song.measures[targetMIdx];
+      if (!currM) return;
+
+      const currOssia: OssiaMeasure = currM.ossia ?? {
+        clef: 'treble',
+        keySignatureMode: 'auto',
+        events: [],
+      };
+
+      const resolved = resolveStaffSelection(song, edit);
+      if (resolved.events.length > 0) {
+        commitSongChange(
+          (draft) => {
+            for (const { measureIndex, eventIndex } of resolved.events) {
+              const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+              if (!ev) continue;
+              ev.isRest = true;
+              ev.pitches = [];
+              ev.tieToNext = undefined;
+              ev.articulations = undefined;
+            }
+          },
+          { keepStaffEdit: true },
+        );
+        return;
+      }
+
+      const ts = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, targetMIdx);
+      const capQ = measureCapacityInQuarterBeats(ts);
+      const usedQ =
+        (currOssia.startBeatOffset ?? 0) +
+        currOssia.events.reduce((acc, ev) => acc + staffEventQuarterBeats(ev, capQ), 0);
+      const newEvDurQ = staffEventQuarterBeats(
+        {
+          duration: edit.activeDuration,
+          dotted: edit.activeDotted || undefined,
+          tuplet: edit.activeTriplet ? 3 : undefined,
+        },
+        capQ,
+      );
+
+      if (usedQ + newEvDurQ > capQ + 1e-4 && targetMIdx + 1 < song.measures.length) {
+        targetMIdx += 1;
+      }
+
+      commitSongChange(
+        (draft) => {
+          const targetM = draft.measures[targetMIdx];
+          if (!targetM) return;
+          if (!targetM.ossia) {
+            targetM.ossia = {
+              clef: currOssia.clef,
+              keySignatureMode: currOssia.keySignatureMode,
+              customKey: currOssia.customKey,
+              octaveShift: currOssia.octaveShift,
+              events: [],
+            };
+          }
+          targetM.ossia.events.push({
+            id: genId('stf'),
+            duration: edit.activeDuration,
+            dotted: edit.activeDotted || undefined,
+            tuplet: edit.activeTriplet ? 3 : undefined,
+            isRest: true,
+            pitches: [],
+          });
+        },
+        { keepStaffEdit: true },
+      );
+
+      set({
+        cursor: { measureIndex: targetMIdx, slotIndex: 0 },
+        staffEdit: { ...edit, measureIndex: targetMIdx, selectedEventIndex: null },
+      });
+    },
+
+    shiftSelectedStaffPitchSemitone: (delta) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveStaffSelection(song, edit);
+      const targets =
+        resolved.events.length > 0
+          ? resolved.events
+          : (() => {
+              const evs = song.measures[edit.measureIndex]?.ossia?.events ?? [];
+              return evs.length > 0
+                ? [{ measureIndex: edit.measureIndex, eventIndex: evs.length - 1 }]
+                : [];
+            })();
+      if (targets.length === 0) return;
+
+      const songKey = getSongWrittenKey(song).label;
+      let lastPreview: StaffPitch[] = [];
+
+      commitSongChange(
+        (draft) => {
+          for (const { measureIndex, eventIndex } of targets) {
+            const ossia = draft.measures[measureIndex]?.ossia;
+            const ev = ossia?.events[eventIndex];
+            if (!ossia || !ev || ev.isRest || ev.pitches.length === 0) continue;
+            const keySig = resolveOssiaKeySignature(ossia, songKey);
+            const preferFlat = delta < 0 ? true : keySig.preferFlat;
+            ev.pitches = normalizeChordPitches(
+              ev.pitches.map((p) => shiftPitchSemitone(p, delta, preferFlat, keySig.alterMap)),
+            );
+            lastPreview = ev.pitches;
+          }
+        },
+        { keepStaffEdit: true },
+      );
+
+      if (!edit.muted && lastPreview.length > 0) {
+        playStaffPitchesPreview(lastPreview);
+      }
+    },
+
+    shiftSelectedStaffPitchOctave: (delta) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveStaffSelection(song, edit);
+      const targets =
+        resolved.events.length > 0
+          ? resolved.events
+          : (() => {
+              const evs = song.measures[edit.measureIndex]?.ossia?.events ?? [];
+              return evs.length > 0
+                ? [{ measureIndex: edit.measureIndex, eventIndex: evs.length - 1 }]
+                : [];
+            })();
+      if (targets.length === 0) return;
+
+      let lastPreview: StaffPitch[] = [];
+      commitSongChange(
+        (draft) => {
+          for (const { measureIndex, eventIndex } of targets) {
+            const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+            if (!ev || ev.isRest || ev.pitches.length === 0) continue;
+            ev.pitches = normalizeChordPitches(ev.pitches.map((p) => shiftPitchOctave(p, delta)));
+            lastPreview = ev.pitches;
+          }
+        },
+        { keepStaffEdit: true },
+      );
+
+      if (!edit.muted && lastPreview.length > 0) {
+        playStaffPitchesPreview(lastPreview);
+      }
+    },
+
+    setSelectedStaffAccidental: (alter) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveStaffSelection(song, edit);
+      const targets =
+        resolved.events.length > 0
+          ? resolved.events
+          : (() => {
+              const evs = song.measures[edit.measureIndex]?.ossia?.events ?? [];
+              return evs.length > 0
+                ? [{ measureIndex: edit.measureIndex, eventIndex: evs.length - 1 }]
+                : [];
+            })();
+      if (targets.length === 0) return;
+
+      let lastPreview: StaffPitch[] = [];
+      commitSongChange(
+        (draft) => {
+          for (const { measureIndex, eventIndex } of targets) {
+            const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+            if (!ev || ev.isRest || ev.pitches.length === 0) continue;
+            const topIdx = ev.pitches.length - 1;
+            ev.pitches[topIdx] = {
+              ...ev.pitches[topIdx],
+              alter,
+              forceAccidental: alter === 0 ? true : undefined,
+            };
+            lastPreview = ev.pitches;
+          }
+        },
+        { keepStaffEdit: true },
+      );
+
+      if (!edit.muted && lastPreview.length > 0) {
+        playStaffPitchesPreview(lastPreview);
+      }
+    },
+
+    toggleSelectedStaffTie: () => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveStaffSelection(song, edit);
+      const targets =
+        resolved.events.length > 0
+          ? resolved.events
+          : (() => {
+              const evs = song.measures[edit.measureIndex]?.ossia?.events ?? [];
+              return evs.length > 0
+                ? [{ measureIndex: edit.measureIndex, eventIndex: evs.length - 1 }]
+                : [];
+            })();
+      if (targets.length === 0) return;
+
+      commitSongChange(
+        (draft) => {
+          const allTied = targets.every(({ measureIndex, eventIndex }) => {
+            const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+            return !ev || ev.isRest || Boolean(ev.tieToNext);
+          });
+          for (const { measureIndex, eventIndex } of targets) {
+            const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+            if (!ev || ev.isRest) continue;
+            ev.tieToNext = !allTied || undefined;
+          }
+        },
+        { keepStaffEdit: true },
+      );
+    },
+
+    toggleSelectedStaffArticulation: (art) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveStaffSelection(song, edit);
+      const targets =
+        resolved.events.length > 0
+          ? resolved.events
+          : (() => {
+              const evs = song.measures[edit.measureIndex]?.ossia?.events ?? [];
+              return evs.length > 0
+                ? [{ measureIndex: edit.measureIndex, eventIndex: evs.length - 1 }]
+                : [];
+            })();
+      if (targets.length === 0) return;
+
+      commitSongChange(
+        (draft) => {
+          const allHave = targets.every(({ measureIndex, eventIndex }) => {
+            const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+            return !ev || ev.isRest || Boolean(ev.articulations?.includes(art));
+          });
+          for (const { measureIndex, eventIndex } of targets) {
+            const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+            if (!ev || ev.isRest) continue;
+            const list = ev.articulations ?? [];
+            if (allHave) {
+              const next = list.filter((a) => a !== art);
+              ev.articulations = next.length > 0 ? next : undefined;
+            } else if (!list.includes(art)) {
+              ev.articulations = [...list, art];
+            }
+          }
+        },
+        { keepStaffEdit: true },
+      );
+    },
+
+    backspaceStaffEvent: () => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveStaffSelection(song, edit);
+
+      // Multi-measure selection: clear all events in all selected measures
+      if (resolved.kind === 'measures' && resolved.measureIndices.length > 0) {
+        commitSongChange(
+          (draft) => {
+            for (const mIdx of resolved.measureIndices) {
+              const target = draft.measures[mIdx]?.ossia;
+              if (target) target.events = [];
+            }
+          },
+          { keepStaffEdit: true },
+        );
+        const firstM = resolved.measureIndices[0];
+        set({
+          cursor: { measureIndex: firstM, slotIndex: 0 },
+          staffEdit: { ...edit, measureIndex: firstM, selectedEventIndex: null, selection: null },
+        });
+        return;
+      }
+
+      // Multi-event selection (2+ events, possibly across multiple bars)
+      if (resolved.kind === 'events' && resolved.events.length > 1) {
+        const grouped = new Map<number, number[]>();
+        for (const { measureIndex, eventIndex } of resolved.events) {
+          const arr = grouped.get(measureIndex) ?? [];
+          arr.push(eventIndex);
+          grouped.set(measureIndex, arr);
+        }
+        commitSongChange(
+          (draft) => {
+            for (const [mIdx, indices] of grouped.entries()) {
+              const target = draft.measures[mIdx]?.ossia;
+              if (!target) continue;
+              const sortedDesc = [...indices].sort((a, b) => b - a);
+              for (const idx of sortedDesc) {
+                target.events.splice(idx, 1);
+              }
+            }
+          },
+          { keepStaffEdit: true },
+        );
+        const firstM = resolved.events[0].measureIndex;
+        set({
+          cursor: { measureIndex: firstM, slotIndex: 0 },
+          staffEdit: { ...edit, measureIndex: firstM, selectedEventIndex: null, selection: null },
+        });
+        return;
+      }
+
+      const m = song.measures[edit.measureIndex];
+      const ossia = m?.ossia;
+      if (!ossia || ossia.events.length === 0) {
+        // Step back into previous measure if it has an ossia staff
+        if (edit.measureIndex > 0 && song.measures[edit.measureIndex - 1]?.ossia) {
+          const prevIdx = edit.measureIndex - 1;
+          commitSongChange(
+            (draft) => {
+              if (draft.measures[edit.measureIndex]?.ossia?.events.length === 0) {
+                delete draft.measures[edit.measureIndex].ossia;
+              }
+            },
+            { pushUndo: false, keepStaffEdit: true },
+          );
+          set({
+            cursor: { measureIndex: prevIdx, slotIndex: 0 },
+            staffEdit: { ...edit, measureIndex: prevIdx, selectedEventIndex: null, selection: null },
+          });
+        }
+        return;
+      }
+
+      const removeIdx =
+        edit.selectedEventIndex !== null ? edit.selectedEventIndex : ossia.events.length - 1;
+      commitSongChange(
+        (draft) => {
+          const target = draft.measures[edit.measureIndex]?.ossia;
+          if (!target) return;
+          target.events.splice(removeIdx, 1);
+        },
+        { keepStaffEdit: true },
+      );
+
+      const newLen = Math.max(0, ossia.events.length - 1);
+      set({
+        staffEdit: {
+          ...edit,
+          selection: null,
+          selectedEventIndex:
+            edit.selectedEventIndex !== null
+              ? newLen === 0
+                ? null
+                : Math.min(edit.selectedEventIndex, newLen - 1)
+              : null,
+        },
+      });
+    },
+
+    setStaffClef: (clef) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const resolved = resolveStaffSelection(state.getActiveSong(), edit);
+      const targetMeasures =
+        resolved.measureIndices.length > 0 ? resolved.measureIndices : [edit.measureIndex];
+      commitSongChange(
+        (draft) => {
+          for (const mIdx of targetMeasures) {
+            const m = draft.measures[mIdx];
+            if (!m) continue;
+            if (!m.ossia) {
+              m.ossia = { clef, keySignatureMode: 'auto', events: [] };
+            } else {
+              m.ossia.clef = clef;
+            }
+          }
+        },
+        { keepStaffEdit: true },
+      );
+      set({
+        staffEdit: {
+          ...edit,
+          pianoBaseOctave: clef === 'bass' ? 2 : 4,
+        },
+      });
+    },
+
+    setStaffKeySignatureMode: (mode, customKey) => {
+      const edit = get().staffEdit;
+      if (!edit) return;
+      commitSongChange(
+        (draft) => {
+          // Apply across the entire contiguous ossia passage so key signature stays coherent
+          const groups = findContiguousOssiaGroups(draft.measures);
+          const group = groups.find(
+            ([s, e]) => edit.measureIndex >= s && edit.measureIndex <= e,
+          );
+          const start = group ? group[0] : edit.measureIndex;
+          const end = group ? group[1] : edit.measureIndex;
+          for (let i = start; i <= end; i++) {
+            const target = draft.measures[i]?.ossia;
+            if (!target) continue;
+            target.keySignatureMode = mode;
+            if (mode === 'custom') {
+              target.customKey = customKey ?? target.customKey ?? 'C';
+            } else {
+              target.customKey = undefined;
+            }
+          }
+        },
+        { keepStaffEdit: true },
+      );
+    },
+
+    setStaffOctaveShift: (shift) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const resolved = resolveStaffSelection(state.getActiveSong(), edit);
+      const targetMeasures =
+        resolved.measureIndices.length > 0 ? resolved.measureIndices : [edit.measureIndex];
+      commitSongChange(
+        (draft) => {
+          for (const mIdx of targetMeasures) {
+            const target = draft.measures[mIdx]?.ossia;
+            if (target) {
+              target.octaveShift = shift === 0 ? undefined : shift;
+            }
+          }
+        },
+        { keepStaffEdit: true },
+      );
+    },
+
+    transposeActiveOssiaOctave: (delta) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveStaffSelection(song, edit);
+
+      // Respect explicit selection (single note, multi-note range, or selected whole measure(s))!
+      if (resolved.events.length > 0) {
+        let lastPreview: StaffPitch[] = [];
+        commitSongChange(
+          (draft) => {
+            for (const { measureIndex, eventIndex } of resolved.events) {
+              const ev = draft.measures[measureIndex]?.ossia?.events[eventIndex];
+              if (!ev || ev.isRest || ev.pitches.length === 0) continue;
+              ev.pitches = normalizeChordPitches(ev.pitches.map((p) => shiftPitchOctave(p, delta)));
+              lastPreview = ev.pitches;
+            }
+          },
+          { keepStaffEdit: true },
+        );
+        if (!edit.muted && lastPreview.length > 0) {
+          playStaffPitchesPreview(lastPreview);
+        }
+        const label =
+          resolved.kind === 'measures'
+            ? `${resolved.measureIndices.length} compasso(s) transposto(s)`
+            : resolved.events.length === 1
+              ? 'Nota transposta'
+              : `${resolved.events.length} notas transpostas`;
+        get().showToast(`${label} ${delta > 0 ? '+1' : '−1'} oitava`);
+        return;
+      }
+
+      // No specific note/measure selected -> transpose the active contiguous ossia passage
+      commitSongChange(
+        (draft) => {
+          const groups = findContiguousOssiaGroups(draft.measures);
+          const group = groups.find(
+            ([s, e]) => edit.measureIndex >= s && edit.measureIndex <= e,
+          );
+          const start = group ? group[0] : edit.measureIndex;
+          const end = group ? group[1] : edit.measureIndex;
+          for (let i = start; i <= end; i++) {
+            const target = draft.measures[i]?.ossia;
+            if (!target) continue;
+            target.events = target.events.map((ev) => ({
+              ...ev,
+              pitches: ev.pitches.map((p) => shiftPitchOctave(p, delta)),
+            }));
+          }
+        },
+        { keepStaffEdit: true },
+      );
+      get().showToast(`Trecho da pauta transposto ${delta > 0 ? '+1' : '−1'} oitava`);
+    },
+
+    setStaffStartOffset: (offsetQ) => {
+      const edit = get().staffEdit;
+      if (!edit) return;
+      const song = get().getActiveSong();
+      const ts = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, edit.measureIndex);
+      const capQ = measureCapacityInQuarterBeats(ts);
+      const clamped = Math.max(0, Math.min(Math.max(0, capQ - 0.25), Math.round(offsetQ * 16) / 16));
+      commitSongChange(
+        (draft) => {
+          const target = draft.measures[edit.measureIndex]?.ossia;
+          if (target) {
+            target.startBeatOffset = clamped > 1e-4 ? clamped : undefined;
+          }
+        },
+        { keepStaffEdit: true },
+      );
+    },
+
+    deleteOssiaMeasure: (measureIndex) => {
+      const state = get();
+      const edit = state.staffEdit;
+      if (measureIndex === undefined && edit) {
+        const resolved = resolveStaffSelection(state.getActiveSong(), edit);
+        // If specific note(s) are selected, delete only those selected notes!
+        if (resolved.kind === 'events' && resolved.events.length > 0) {
+          get().backspaceStaffEvent();
+          return;
+        }
+        // If whole measure(s) are selected, delete the ossia from all selected measures!
+        if (resolved.kind === 'measures' && resolved.measureIndices.length > 0) {
+          commitSongChange(
+            (draft) => {
+              for (const mIdx of resolved.measureIndices) {
+                const m = draft.measures[mIdx];
+                if (m) delete m.ossia;
+              }
+            },
+            { keepStaffEdit: false },
+          );
+          set({ staffEdit: null });
+          return;
+        }
+      }
+      const mIdx = measureIndex ?? edit?.measureIndex;
+      if (mIdx === undefined) return;
+      commitSongChange(
+        (draft) => {
+          const m = draft.measures[mIdx];
+          if (m) delete m.ossia;
+        },
+        { keepStaffEdit: false },
+      );
+      set({ staffEdit: null });
     },
 
     startSecondaryChordEdit: (measureIndex, slotIndex) => {
@@ -3205,6 +4502,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
             draft.measures.length - 1,
             semitones,
             preferFlat,
+            parsedTarget.label,
           );
         }
         draft.meta.key = parsedTarget.label;
@@ -3217,13 +4515,22 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       commitSongChange((draft) => {
         const start = sel ? sel.startMeasure : 0;
         const end = sel ? sel.endMeasure : draft.measures.length - 1;
-        transposeMeasuresInPlace(draft.measures, start, end, semitones, preferFlat);
+        let nextSongKeyLabel: string | undefined;
         if (!sel && draft.meta.key) {
           const parsed = parseKeyLabel(draft.meta.key);
           const nextIdx = (((parsed.semitone + semitones) % 12) + 12) % 12;
           const table = parsed.isMinor ? MINOR_KEY_OPTIONS : KEY_OPTIONS;
-          draft.meta.key = (table[nextIdx] ?? table[0]).label;
+          nextSongKeyLabel = (table[nextIdx] ?? table[0]).label;
+          draft.meta.key = nextSongKeyLabel;
         }
+        transposeMeasuresInPlace(
+          draft.measures,
+          start,
+          end,
+          semitones,
+          preferFlat,
+          nextSongKeyLabel,
+        );
       });
       get().showToast(`Transposto ${semitones > 0 ? `+${semitones}` : semitones} semitom(s)`);
     },
@@ -3331,7 +4638,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const targetSong = state.songs.find((s) => s.id === songId);
       if (!targetSong) return;
 
-      if (!audio || audio.sourceType !== 'local') {
+      if (targetSong.audio?.sourceType === 'local' && (!audio || audio.sourceType !== 'local')) {
         void deleteAudioFileFromDb(songId);
         if (isNativeMacApp()) {
           void fetch(`/api/local-audio/file/${encodeURIComponent(songId)}`, {

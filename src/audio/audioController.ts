@@ -207,6 +207,7 @@ export class CifraAudioController {
   private decodingInProgress = false;
   private pendingPlayOnLoad = false;
   private loadedSourceKey: string | null = null;
+  private onMediaNeededForPlay: (() => void) | null = null;
 
   private loopA: number | null = null;
   private loopB: number | null = null;
@@ -218,6 +219,14 @@ export class CifraAudioController {
 
   public attachYouTubeContainer(el: HTMLElement | null): void {
     this.ytContainer = el;
+  }
+
+  public setMediaNeededHandler(handler: (() => void) | null): void {
+    this.onMediaNeededForPlay = handler;
+  }
+
+  public hasMediaLoaded(): boolean {
+    return Boolean(this.decodedBuffer || this.localAudio || this.ytPlayer || this.decodingInProgress);
   }
 
   public setLoop(loopA: number | null, loopB: number | null): void {
@@ -633,13 +642,13 @@ export class CifraAudioController {
     this.callbacks.onReady(this.durationMs);
   }
 
-  public loadLocalFile(file: File): void {
+  public loadLocalFile(file: File, autoPlay = false): void {
     const gen = ++this.loadGeneration;
     this.destroyYouTube();
     this.stopLocal();
     this.mode = 'local';
     this.decodingInProgress = true;
-    this.pendingPlayOnLoad = false;
+    this.pendingPlayOnLoad = autoPlay;
 
     void (async () => {
       let decoded: AudioBuffer | null = null;
@@ -670,13 +679,13 @@ export class CifraAudioController {
    * directly into a Web Audio AudioBuffer for 100% sample-accurate, zero-drift playback
    * without touching AVFoundation/MediaToolbox or creating a 50MB WAV Blob!
    */
-  public loadAudioUrl(url: string): void {
+  public loadAudioUrl(url: string, autoPlay = false): void {
     const gen = ++this.loadGeneration;
     this.destroyYouTube();
     this.stopLocal();
     this.mode = 'local';
     this.decodingInProgress = true;
-    this.pendingPlayOnLoad = false;
+    this.pendingPlayOnLoad = autoPlay;
 
     void (async () => {
       let decoded: AudioBuffer | null = null;
@@ -845,6 +854,10 @@ export class CifraAudioController {
   public play(): void {
     if (this.decodingInProgress) {
       this.pendingPlayOnLoad = true;
+      return;
+    }
+    if (!this.hasMediaLoaded() && this.onMediaNeededForPlay) {
+      this.onMediaNeededForPlay();
       return;
     }
     const currentlyPlaying = this.isCurrentlyPlaying();

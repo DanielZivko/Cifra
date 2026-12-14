@@ -1,5 +1,5 @@
 import React from 'react';
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import { App } from '../src/App';
 import { useCifraStore } from '../src/store/useCifraStore';
@@ -2080,5 +2080,247 @@ describe('Cifra App UI & KeyEngine integration', () => {
     // 3. Double-clicking resets cleanly to default 240px
     fireEvent.doubleClick(stageHandle);
     expect(useSettingsStore.getState().sidebarWidth).toBe(240);
+  });
+
+  it('supports occasional musical staves (ossia) via Toolbar, StaffDock virtual piano, MuseScore keyboard shortcuts, polyphony, and measure overflow', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+
+    // 1. Ensure 4/4 time signature for predictable capacity math, then open Modo Pauta
+    act(() => {
+      useCifraStore.getState().updateMeta({ timeSignature: { beats: 4, beatType: 4 } });
+    });
+    fireEvent.click(screen.getByTestId('staff-toolbar-btn'));
+    expect(screen.getByTestId('staff-dock')).toBeTruthy();
+    expect(screen.getByTestId('ossia-hit-0')).toBeTruthy();
+    expect(screen.getByTestId('ossia-insertion-caret')).toBeTruthy();
+    // Virtual piano is collapsed/hidden by default and expands via toggle button
+    expect(screen.queryByTestId('staff-virtual-piano')).toBeNull();
+    fireEvent.click(screen.getByTestId('staff-piano-toggle-btn'));
+    expect(screen.getByTestId('staff-virtual-piano')).toBeTruthy();
+
+    // 2. Select eighth notes (key '4'), enter E, stack G via Shift+G (stays at append caret!),
+    // then immediately enter a quarter rest ('3', 'r') + virtual piano click (C5)
+    fireEvent.keyDown(window, { key: '4', code: 'Digit4' });
+    fireEvent.keyDown(window, { key: 'e', code: 'KeyE' });
+    fireEvent.keyDown(window, { key: 'G', code: 'KeyG', shiftKey: true });
+    fireEvent.keyDown(window, { key: '3', code: 'Digit3' });
+    fireEvent.keyDown(window, { key: 'r', code: 'KeyR' });
+    fireEvent.click(screen.getByTestId('piano-key-C5'));
+
+    const m0Ossia = useCifraStore.getState().getActiveSong().measures[0].ossia!;
+    expect(m0Ossia.events.length).toBe(3);
+    expect(m0Ossia.events[0].duration).toBe('eighth');
+    expect(m0Ossia.events[0].pitches.map((p) => p.step)).toEqual(['E', 'G']);
+    expect(m0Ossia.events[1].isRest).toBe(true);
+    expect(m0Ossia.events[2].pitches[0]).toEqual({ step: 'C', alter: 0, octave: 5 });
+
+    // 3. Switch clef to Bass and key signature to custom Bb
+    fireEvent.click(screen.getByTestId('staff-clef-bass'));
+    expect(useCifraStore.getState().getActiveSong().measures[0].ossia?.clef).toBe('bass');
+    fireEvent.click(screen.getByTestId('staff-keysig-custom'));
+    fireEvent.change(screen.getByTestId('staff-keysig-custom-select'), { target: { value: 'Bb' } });
+    expect(useCifraStore.getState().getActiveSong().measures[0].ossia?.customKey).toBe('Bb');
+
+    // 4. Fill remaining capacity with half notes so the next note flows automatically into measure 1!
+    fireEvent.keyDown(window, { key: '2', code: 'Digit2' });
+    fireEvent.keyDown(window, { key: 'd', code: 'KeyD' }); // fills bar 0 (0.5 + 1 + 1 + 2 = 4.5 -> flows to bar 1!)
+    expect(useCifraStore.getState().staffEdit?.measureIndex).toBe(1);
+    expect(useCifraStore.getState().getActiveSong().measures[1].ossia?.events.length).toBe(1);
+
+    // 5. Pressing Esc cleanly exits Modo Pauta and hides StaffDock while keeping the staves rendered
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    expect(useCifraStore.getState().staffEdit).toBeNull();
+    expect(screen.queryByTestId('staff-dock')).toBeNull();
+    expect(screen.getByTestId('ossia-hit-0')).toBeTruthy();
+    expect(screen.getByTestId('ossia-hit-1')).toBeTruthy();
+  });
+
+  it('supports multi-note and multi-measure selection in Modo Pauta with scoped octave shift, batch rest conversion, and batch deletion', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.updateMeta({ timeSignature: { beats: 4, beatType: 4 } });
+      st.setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+
+    // Open Modo Pauta and enter 4 quarter notes in bar 0 (C4, D4, E4, F4) + 2 notes in bar 1 (G4, A4)
+    fireEvent.click(screen.getByTestId('staff-toolbar-btn'));
+    fireEvent.keyDown(window, { key: '3', code: 'Digit3' });
+    for (const [k, c] of [
+      ['c', 'KeyC'],
+      ['d', 'KeyD'],
+      ['e', 'KeyE'],
+      ['f', 'KeyF'],
+      ['g', 'KeyG'],
+      ['a', 'KeyA'],
+    ]) {
+      fireEvent.keyDown(window, { key: k, code: c });
+    }
+
+    const beforeM0Octs = useCifraStore.getState().getActiveSong().measures[0].ossia!.events.map((e) => e.pitches[0].octave);
+    const beforeM1Octs = useCifraStore.getState().getActiveSong().measures[1].ossia!.events.map((e) => e.pitches[0].octave);
+
+    // 1. Click event 0 in bar 0, then Shift+Click event 1 in bar 0 -> selects ONLY notes 0..1!
+    fireEvent.pointerDown(screen.getByTestId('ossia-event-0-0'), { button: 0 });
+    fireEvent.pointerDown(screen.getByTestId('ossia-event-0-1'), { button: 0, shiftKey: true });
+    expect(screen.getByTestId('staff-selection-badge').textContent).toContain('2 notas');
+
+    // Click "+8ª" -> MUST shift ONLY selected notes 0 and 1, NOT notes 2, 3, or bar 1!
+    fireEvent.click(screen.getByTestId('staff-transpose-oct-up'));
+    const afterOctM0 = useCifraStore.getState().getActiveSong().measures[0].ossia!.events.map((e) => e.pitches[0].octave);
+    const afterOctM1 = useCifraStore.getState().getActiveSong().measures[1].ossia!.events.map((e) => e.pitches[0].octave);
+    expect(afterOctM0).toEqual([beforeM0Octs[0] + 1, beforeM0Octs[1] + 1, beforeM0Octs[2], beforeM0Octs[3]]);
+    expect(afterOctM1).toEqual(beforeM1Octs);
+
+    // 2. Transform selected 2 notes into rests in one click!
+    fireEvent.click(screen.getByTestId('staff-rest-btn'));
+    const m0AfterRest = useCifraStore.getState().getActiveSong().measures[0].ossia!.events;
+    expect(m0AfterRest[0].isRest).toBe(true);
+    expect(m0AfterRest[1].isRest).toBe(true);
+    expect(m0AfterRest[2].isRest).toBeFalsy();
+
+    // 3. Delete selected 2 events with Backspace -> bar 0 now has 2 remaining notes!
+    fireEvent.keyDown(window, { key: 'Backspace', code: 'Backspace' });
+    expect(useCifraStore.getState().getActiveSong().measures[0].ossia!.events.length).toBe(2);
+
+    // 4. Select multiple whole ossia measures via Cmd/Ctrl+A -> "2 comp. sel." -> Delete removes both staves!
+    fireEvent.keyDown(window, { key: 'a', code: 'KeyA', metaKey: true });
+    expect(screen.getByTestId('staff-selection-badge').textContent).toContain('2 comp.');
+    fireEvent.click(screen.getByTestId('staff-delete-bar-btn'));
+    expect(useCifraStore.getState().getActiveSong().measures[0].ossia).toBeUndefined();
+    expect(useCifraStore.getState().getActiveSong().measures[1].ossia).toBeUndefined();
+  });
+
+  it('does NOT auto-download Drive MP3 when opening a song on Android unless Play is pressed or auto-download setting is enabled', async () => {
+    const origIsNative = Capacitor.isNativePlatform;
+    const origDownloadOnDemand = useGoogleSyncStore.getState().downloadDriveAudioOnDemand;
+    const origSession = useGoogleSyncStore.getState().session;
+    const downloadedIds: string[] = [];
+
+    Capacitor.isNativePlatform = () => true;
+    const downloadSpy = vi.fn(async (song: { id: string; audio?: { localFileName?: string } }) => {
+      downloadedIds.push(song.id);
+      return new File([new Uint8Array([1, 2, 3, 4])], song.audio?.localFileName || 'audio.mp3', {
+        type: 'audio/mpeg',
+      });
+    });
+
+    try {
+      render(<App />);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      act(() => {
+        useGoogleSyncStore.setState({
+          session: {
+            accessToken: 'tok_android',
+            expiresAt: Date.now() + 3_600_000,
+            scope: 'https://www.googleapis.com/auth/drive.file',
+            platform: 'android',
+            clientId: 'test_client_id',
+            user: { email: 'musico@gmail.com', name: 'Músico' },
+          },
+          downloadDriveAudioOnDemand: downloadSpy as unknown as typeof origDownloadOnDemand,
+        });
+      });
+
+      // Add 2 songs backed by Google Drive audio and enter Stage/Visualization Mode on Song A
+      let songAId = '';
+      let songBId = '';
+      await act(async () => {
+        const st = useCifraStore.getState();
+        const slId = st.activeSetlistId ?? st.setlists[0]?.id ?? null;
+        st.addSong(slId, 'Drive Música A', 'Samba');
+        st.addSong(slId, 'Drive Música B', 'Samba');
+        const all = useCifraStore.getState().songs;
+        songAId = all.find((s) => s.meta.title === 'Drive Música A')!.id;
+        songBId = all.find((s) => s.meta.title === 'Drive Música B')!.id;
+
+        useCifraStore.setState({
+          songs: all.map((s) => {
+            if (s.id === songAId) {
+              return {
+                ...s,
+                audio: {
+                  sourceType: 'youtube',
+                  url: 'https://youtu.be/dQw4w9WgXcQ',
+                  videoId: 'dQw4w9WgXcQ',
+                  driveAudioFileId: 'drv_a',
+                  driveAudioFileName: 'yt__dQw4w9WgXcQ.mp3',
+                },
+              };
+            }
+            if (s.id === songBId) {
+              return {
+                ...s,
+                audio: {
+                  sourceType: 'local',
+                  url: 'b.mp3',
+                  localFileName: 'b.mp3',
+                  driveAudioFileId: 'drv_b',
+                  driveAudioFileName: 'local__b.mp3',
+                },
+              };
+            }
+            return s;
+          }),
+          activeSongId: songAId,
+          focusMode: true,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Default setting: autoDownloadDriveAudio is FALSE -> opening Song A MUST NOT download from Drive!
+      expect(useSettingsStore.getState().autoDownloadDriveAudio).toBe(false);
+      expect(downloadedIds).toEqual([]);
+      expect(useCifraStore.getState().audioRuntime.error).toBeNull();
+
+      // Switch to Song B too -> still ZERO automatic Drive downloads!
+      await act(async () => {
+        useCifraStore.getState().selectSong(songBId);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(downloadedIds).toEqual([]);
+
+      // Pressing Play in StageMiniPlayer downloads Song B from Drive on demand (exactly once)!
+      const miniPlayer = screen.getByTestId('stage-mini-player');
+      await act(async () => {
+        fireEvent.click(within(miniPlayer).getByRole('button', { name: 'Tocar áudio' }));
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(downloadedIds).toEqual([songBId]);
+
+      // Exit Stage Mode -> Open Settings -> enable auto-download setting
+      act(() => {
+        useCifraStore.getState().toggleFocusMode();
+        useSettingsStore.getState().setSettingsModalOpen(true);
+      });
+      const autoDownloadToggle = screen.getByTestId('settings-auto-download-drive-audio-toggle');
+      expect(autoDownloadToggle.getAttribute('aria-checked')).toBe('false');
+      fireEvent.click(autoDownloadToggle);
+      expect(useSettingsStore.getState().autoDownloadDriveAudio).toBe(true);
+
+      // Now opening Song A automatically downloads its Drive MP3!
+      await act(async () => {
+        useCifraStore.getState().selectSong(songAId);
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(downloadedIds).toEqual([songBId, songAId]);
+    } finally {
+      Capacitor.isNativePlatform = origIsNative;
+      useGoogleSyncStore.setState({
+        session: origSession,
+        downloadDriveAudioOnDemand: origDownloadOnDemand,
+      });
+    }
   });
 });

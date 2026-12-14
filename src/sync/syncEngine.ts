@@ -180,13 +180,207 @@ export function computeCanonicalHash(value: unknown): string {
   return `h64:${hex1}${hex2}`;
 }
 
+/**
+ * Computes a purely musical content hash for a SongDocument, ignoring all volatile/transport
+ * metadata (`id`, `order`, `setlistId`, `createdAt`, `updatedAt`, internal element IDs,
+ * device-local audio IDs/filenames, Drive audio file IDs, and empty optional fields).
+ *
+ * Used by conflict reconciliation so two musically identical charts NEVER spawn a false
+ * "Conflito DD/MM" duplicate copy!
+ */
+export function computeMusicalContentHash(song: SongDocument): string {
+  const cleanMeta = {
+    title: (song.meta.title ?? '').trim(),
+    composer: (song.meta.composer ?? '').trim(),
+    arranger: (song.meta.arranger ?? '').trim(),
+    version: (song.meta.version ?? '').trim(),
+    genre: (song.meta.genre ?? '').trim(),
+    key: (song.meta.key ?? '').trim(),
+    bpm: typeof song.meta.bpm === 'number' && Number.isFinite(song.meta.bpm) ? song.meta.bpm : 0,
+    timeSignature: {
+      beats: song.meta.timeSignature?.beats ?? 4,
+      beatType: song.meta.timeSignature?.beatType ?? 4,
+    },
+    barsPerSystem: song.meta.barsPerSystem ?? 4,
+    measureWidthScale:
+      typeof song.meta.measureWidthScale === 'number' ? song.meta.measureWidthScale : 1,
+    chordStyle: song.meta.chordStyle ?? 'ireal',
+    autoCapitalize: Boolean(song.meta.autoCapitalize),
+    breakOnSection: Boolean(song.meta.breakOnSection),
+  };
+
+  const cleanMeasures = (song.measures ?? []).map((m) => ({
+    section: m.section || undefined,
+    leftBarline: m.leftBarline && m.leftBarline !== 'single' ? m.leftBarline : undefined,
+    rightBarline: m.rightBarline && m.rightBarline !== 'single' ? m.rightBarline : undefined,
+    repeatCount: m.repeatCount && m.repeatCount > 2 ? m.repeatCount : undefined,
+    volta: m.volta,
+    voltas: m.voltas && m.voltas.length > 0 ? m.voltas : undefined,
+    voltaLabel: m.voltaLabel !== undefined ? m.voltaLabel : undefined,
+    navMarkers: m.navMarkers && m.navMarkers.length > 0 ? m.navMarkers : undefined,
+    navRepeatCount: m.navRepeatCount && m.navRepeatCount > 1 ? m.navRepeatCount : undefined,
+    navJumpPosition: m.navJumpPosition && m.navJumpPosition !== 'above' ? m.navJumpPosition : undefined,
+    repeatSymbol: m.repeatSymbol,
+    timeSignature: m.timeSignature,
+    widthScale: typeof m.widthScale === 'number' && Math.abs(m.widthScale - 1) > 1e-4 ? m.widthScale : undefined,
+    spaceAbove: m.spaceAbove,
+    lineBreakAfter: m.lineBreakAfter ? true : undefined,
+    slots: (m.slots ?? []).map((s) => ({
+      beat: s.beat,
+      rawText: (s.rawText ?? '').trim(),
+      secondaryChord: s.secondaryChord?.trim() || undefined,
+      fermata: s.fermata ? true : undefined,
+      diamond: s.diamond ? true : undefined,
+      breakHit: s.breakHit,
+      small: s.small ? true : undefined,
+    })),
+    annotations:
+      m.annotations && m.annotations.length > 0
+        ? m.annotations.map((a) => ({
+            beat: a.beat,
+            text: (a.text ?? '').trim(),
+            position: a.position,
+            fontScale: a.fontScale,
+          }))
+        : undefined,
+    rhythmAnnotations:
+      m.rhythmAnnotations && m.rhythmAnnotations.length > 0
+        ? m.rhythmAnnotations.map((r) => ({
+            position: r.position,
+            startBeatOffset: r.startBeatOffset && r.startBeatOffset > 1e-4 ? r.startBeatOffset : undefined,
+            events: (r.events ?? []).map((ev) => ({
+              duration: ev.duration,
+              isRest: ev.isRest ? true : undefined,
+              dotted: ev.dotted ? true : undefined,
+              tieToNext: ev.tieToNext ? true : undefined,
+            })),
+          }))
+        : undefined,
+    ossia: m.ossia
+      ? {
+          clef: m.ossia.clef,
+          keySignatureMode: m.ossia.keySignatureMode,
+          customKey: m.ossia.customKey || undefined,
+          octaveShift: m.ossia.octaveShift || undefined,
+          startBeatOffset:
+            m.ossia.startBeatOffset && m.ossia.startBeatOffset > 1e-4
+              ? m.ossia.startBeatOffset
+              : undefined,
+          events: (m.ossia.events ?? []).map((ev) => ({
+            duration: ev.duration,
+            dotted: ev.dotted ? true : undefined,
+            tuplet: ev.tuplet,
+            isRest: ev.isRest ? true : undefined,
+            pitches: (ev.pitches ?? []).map((p) => ({
+              step: p.step,
+              alter: p.alter,
+              octave: p.octave,
+              forceAccidental: p.forceAccidental ? true : undefined,
+            })),
+            tieToNext: ev.tieToNext ? true : undefined,
+            articulations:
+              ev.articulations && ev.articulations.length > 0 ? ev.articulations : undefined,
+          })),
+        }
+      : undefined,
+  }));
+
+  const rawAudio = song.audio;
+  const hasSyncMap = Boolean(
+    rawAudio?.syncMap &&
+      (rawAudio.syncMap.timestampsMs?.length > 0 || rawAudio.syncMap.anchorUnrolledIndex > 0),
+  );
+  const cleanAudio =
+    rawAudio && (rawAudio.sourceType !== 'local' || hasSyncMap)
+      ? {
+          ...(rawAudio.sourceType !== 'local'
+            ? {
+                sourceType: rawAudio.sourceType,
+                url: (rawAudio.url ?? '').trim(),
+                videoId: rawAudio.videoId || undefined,
+                spotifyId: rawAudio.spotifyId || undefined,
+                resolvedYoutubeId: rawAudio.resolvedYoutubeId || undefined,
+              }
+            : { sourceType: 'local' as const }),
+          ...(hasSyncMap ? { syncMap: rawAudio.syncMap } : {}),
+        }
+      : undefined;
+
+  return computeCanonicalHash({
+    meta: cleanMeta,
+    measures: cleanMeasures,
+    audio: cleanAudio,
+  });
+}
+
+/**
+ * Merges two musically identical copies of a song (e.g. differing only in Drive audio refs,
+ * local audio IDs, setlistId/order, or timestamps) into one unified SongDocument without
+ * ever creating a conflict duplicate.
+ */
+function mergeIdenticalSongs(local: SongDocument, remote: SongDocument): SongDocument {
+  const localWins = (local.updatedAt ?? 0) >= (remote.updatedAt ?? 0);
+  const base = localWins
+    ? (JSON.parse(JSON.stringify(local)) as SongDocument)
+    : preserveLocalAudioOnMerge(remote, local);
+
+  // Preserve Drive audio metadata from whichever side carries it (prefer remote if both exist)
+  const driveAudioSource = remote.audio?.driveAudioFileId
+    ? remote.audio
+    : local.audio?.driveAudioFileId
+      ? local.audio
+      : null;
+
+  if (driveAudioSource) {
+    base.audio = {
+      ...(base.audio ?? {
+        sourceType: driveAudioSource.sourceType,
+        url: driveAudioSource.url ?? driveAudioSource.localFileName ?? '',
+      }),
+      driveAudioFileId: driveAudioSource.driveAudioFileId,
+      driveAudioFileName: driveAudioSource.driveAudioFileName,
+      driveAudioMimeType: driveAudioSource.driveAudioMimeType,
+      driveAudioSizeBytes: driveAudioSource.driveAudioSizeBytes,
+      ...(driveAudioSource.localFileName && !base.audio?.localFileName
+        ? { localFileName: driveAudioSource.localFileName }
+        : {}),
+    };
+  }
+
+  // Keep device-local audio blob reference if present locally
+  if (local.audio?.sourceType === 'local' && local.audio.localAudioId && base.audio?.sourceType === 'local') {
+    base.audio.localAudioId = local.audio.localAudioId;
+    if (local.audio.localFileName) {
+      base.audio.localFileName = local.audio.localFileName;
+    }
+  }
+
+  // Keep the richer syncMap if one side has beat taps
+  const localTaps = local.audio?.syncMap?.timestampsMs?.length ?? 0;
+  const remoteTaps = remote.audio?.syncMap?.timestampsMs?.length ?? 0;
+  if (remoteTaps > localTaps && remote.audio?.syncMap && base.audio) {
+    base.audio.syncMap = remote.audio.syncMap;
+  } else if (localTaps > remoteTaps && local.audio?.syncMap && base.audio) {
+    base.audio.syncMap = local.audio.syncMap;
+  }
+
+  base.updatedAt = Math.max(local.updatedAt ?? 0, remote.updatedAt ?? 0);
+  return base;
+}
+
 export function computeSongSyncHash(
   song: SongDocument,
   includeDriveAudioRefs = false,
 ): string {
   const clean = stripLocalOnlyAudio(song, includeDriveAudioRefs);
-  // Ignore volatile timestamps/order when checking whether musical content actually differs
-  const { updatedAt: _u, createdAt: _c, ...content } = clean;
+  // Ignore volatile timestamps, legacy setlistId & order (membership lives in setlist files!)
+  const {
+    updatedAt: _u,
+    createdAt: _c,
+    order: _o,
+    setlistId: _sl,
+    ...content
+  } = clean;
   return computeCanonicalHash(content);
 }
 
@@ -377,7 +571,11 @@ function mergeConcurrentSetlists(
 export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycleResult> {
   const now = input.now ?? Date.now();
   const { storage, syncState, accountEmail, onProgress } = input;
-  const includeDriveAudioRefs = Boolean(input.includeDriveAudioRefs);
+  // Always preserve existing Drive audio references across devices during .cifra sync so
+  // devices with audio-upload disabled (e.g. Android/Windows) compute the EXACT same hash
+  // as devices with audio-upload enabled (e.g. Mac) and can download Drive MP3s on demand!
+  const preserveDriveAudioRefs =
+    input.includeDriveAudioRefs !== undefined ? Boolean(input.includeDriveAudioRefs) : true;
 
   onProgress?.({ phase: 'checking', done: 0, total: 1 });
 
@@ -484,7 +682,7 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     const base = baseSongs[id];
     const localTomb = localTombstones[id]?.type === 'song' ? localTombstones[id] : undefined;
 
-    const localHash = local ? computeSongSyncHash(local, includeDriveAudioRefs) : null;
+    const localHash = local ? computeSongSyncHash(local, preserveDriveAudioRefs) : null;
     const remoteActive = Boolean(remote && !remote.deletedAt);
     const remoteDeletedAt = remote?.deletedAt ?? null;
 
@@ -639,13 +837,13 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     existingFileId?: string,
   ): Promise<DriveManifestEntry> => {
     const fileName = buildSongDriveFileName(song.meta.title, song.id);
-    const json = serializeSongForDrive(song, includeDriveAudioRefs);
+    const json = serializeSongForDrive(song, preserveDriveAudioRefs);
     const up = await storage.upsertJsonFile(layout.songsFolderId, existingFileId, fileName, json);
     const entry: DriveManifestEntry = {
       driveFileId: up.fileId,
       fileName: up.fileName,
       updatedAt: song.updatedAt || now,
-      contentHash: computeSongSyncHash(song, includeDriveAudioRefs),
+      contentHash: computeSongSyncHash(song, preserveDriveAudioRefs),
       deletedAt: null,
     };
     nextManifestSongs[song.id] = entry;
@@ -683,8 +881,10 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
       const merged = preserveLocalAudioOnMerge(remoteSong, localSongsMap.get(action.id));
       finalSongsMap.set(merged.id, merged);
       deletedSongIds.delete(merged.id);
+      // Record remote manifest hash as base so an older manifest hash from another version
+      // never causes an infinite re-download loop on subsequent syncs!
       nextSyncedSongs[merged.id] = {
-        contentHash: computeSongSyncHash(merged, includeDriveAudioRefs),
+        contentHash: action.remote.contentHash,
         updatedAt: merged.updatedAt || action.remote.updatedAt,
         driveFileId: action.remote.driveFileId,
         fileName: action.remote.fileName,
@@ -698,6 +898,38 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     if (action.kind === 'conflict') {
       const raw = await storage.downloadJsonFile(action.remote.driveFileId);
       const remoteSong = parseSongFromDrive(raw);
+
+      // Guard against false conflicts: if musical content is identical (e.g. only differing in
+      // Drive/local audio refs, setlistId/order, timestamps, or a legacy manifest hash),
+      // silently merge metadata without ever spawning a "Conflito DD/MM" duplicate!
+      if (computeMusicalContentHash(action.local) === computeMusicalContentHash(remoteSong)) {
+        const merged = mergeIdenticalSongs(action.local, remoteSong);
+        finalSongsMap.set(merged.id, merged);
+        deletedSongIds.delete(merged.id);
+
+        const localChangedAfterMerge =
+          computeSongSyncHash(action.local, preserveDriveAudioRefs) !==
+          computeSongSyncHash(merged, preserveDriveAudioRefs);
+        if (localChangedAfterMerge) {
+          changedLocal = true;
+        }
+
+        const mergedHash = computeSongSyncHash(merged, preserveDriveAudioRefs);
+        if (mergedHash === action.remote.contentHash) {
+          nextSyncedSongs[merged.id] = {
+            contentHash: action.remote.contentHash,
+            updatedAt: merged.updatedAt || action.remote.updatedAt,
+            driveFileId: action.remote.driveFileId,
+            fileName: action.remote.fileName,
+          };
+        } else {
+          // Converge Drive manifest to the unified merged hash cleanly (zero conflict copy!)
+          await uploadSong(merged, action.remote.driveFileId);
+        }
+        tickProgress();
+        return;
+      }
+
       const localWins = (action.local.updatedAt ?? 0) > (remoteSong.updatedAt ?? 0);
 
       const primary = localWins
@@ -709,7 +941,7 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
         loserBase.updatedAt || now,
       );
       const conflictCopy: SongDocument = {
-        ...JSON.parse(JSON.stringify(stripLocalOnlyAudio(loserBase, includeDriveAudioRefs))),
+        ...JSON.parse(JSON.stringify(stripLocalOnlyAudio(loserBase, preserveDriveAudioRefs))),
         id: genId('song'),
         meta: {
           ...loserBase.meta,
@@ -727,7 +959,7 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
         await uploadSong(primary, action.remote.driveFileId);
       } else {
         nextSyncedSongs[primary.id] = {
-          contentHash: computeSongSyncHash(primary, includeDriveAudioRefs),
+          contentHash: action.remote.contentHash,
           updatedAt: primary.updatedAt || action.remote.updatedAt,
           driveFileId: action.remote.driveFileId,
           fileName: action.remote.fileName,

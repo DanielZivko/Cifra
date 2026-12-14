@@ -181,6 +181,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const rhythmEdit = useCifraStore((s) => s.rhythmEdit);
   const startRhythmEdit = useCifraStore((s) => s.startRhythmEdit);
   const closeRhythmEdit = useCifraStore((s) => s.closeRhythmEdit);
+  const staffEdit = useCifraStore((s) => s.staffEdit);
+  const startStaffEdit = useCifraStore((s) => s.startStaffEdit);
+  const closeStaffEdit = useCifraStore((s) => s.closeStaffEdit);
   const appendRhythmFigure = useCifraStore((s) => s.appendRhythmFigure);
   const toggleLastRhythmDot = useCifraStore((s) => s.toggleLastRhythmDot);
   const toggleLastRhythmTie = useCifraStore((s) => s.toggleLastRhythmTie);
@@ -767,6 +770,45 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 </div>
               )}
             </div>
+          );
+        })()}
+
+        {/* Occasional Staff (Ossia) Mode Toggle Button */}
+        {(() => {
+          const staffOpen = Boolean(staffEdit);
+          const hasOssiaOnCursor = Boolean(activeSong.measures[cursor.measureIndex]?.ossia);
+          return (
+            <button
+              type="button"
+              data-testid="staff-toolbar-btn"
+              title="Pauta ocasional (Ossia · notas, claves Sol/Fá, acordes e piano virtual)"
+              aria-label="Pauta ocasional"
+              aria-pressed={staffOpen}
+              onClick={() => {
+                setOpenMenu(null);
+                if (staffOpen) closeStaffEdit();
+                else startStaffEdit();
+              }}
+              className={`${btnCls} ${
+                staffOpen
+                  ? '!bg-amber-500 !text-neutral-950 !ring-amber-300/80 shadow-[0_0_10px_rgba(245,158,11,0.35)]'
+                  : hasOssiaOnCursor
+                    ? 'text-amber-300'
+                    : ''
+              }`}
+            >
+              {/* 5-line mini-staff + quarter note icon */}
+              <svg viewBox="0 0 20 20" className="h-[16px] w-[16px]" fill="none" stroke="currentColor" strokeLinecap="round">
+                <line x1="2.2" y1="5.5" x2="17.8" y2="5.5" strokeWidth="0.95" opacity="0.65" />
+                <line x1="2.2" y1="8.2" x2="17.8" y2="8.2" strokeWidth="0.95" opacity="0.65" />
+                <line x1="2.2" y1="10.9" x2="17.8" y2="10.9" strokeWidth="0.95" opacity="0.65" />
+                <line x1="2.2" y1="13.6" x2="17.8" y2="13.6" strokeWidth="0.95" opacity="0.65" />
+                <line x1="2.2" y1="16.3" x2="17.8" y2="16.3" strokeWidth="0.95" opacity="0.65" />
+                <ellipse cx="9.2" cy="13.4" rx="2.6" ry="1.8" fill="currentColor" stroke="none" transform="rotate(-18 9.2 13.4)" />
+                <line x1="11.5" y1="13" x2="11.5" y2="3.2" strokeWidth="1.65" />
+                <path d="M 11.5 3.4 Q 15 4.8 14.4 7.6" strokeWidth="1.45" />
+              </svg>
+            </button>
           );
         })()}
 

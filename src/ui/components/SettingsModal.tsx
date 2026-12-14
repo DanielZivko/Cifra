@@ -37,6 +37,8 @@ export const SettingsModal: React.FC = () => {
   const setOpen = useSettingsStore((s) => s.setSettingsModalOpen);
   const syncAudioWithDrive = useSettingsStore((s) => s.syncAudioWithDrive);
   const setSyncAudioWithDrive = useSettingsStore((s) => s.setSyncAudioWithDrive);
+  const autoDownloadDriveAudio = useSettingsStore((s) => s.autoDownloadDriveAudio);
+  const setAutoDownloadDriveAudio = useSettingsStore((s) => s.setAutoDownloadDriveAudio);
   const formHighlightColor = useSettingsStore((s) => s.formHighlightColor);
   const formHighlightGroups = useSettingsStore((s) => s.formHighlightGroups);
   const setFormHighlightColor = useSettingsStore((s) => s.setFormHighlightColor);
@@ -169,6 +171,45 @@ export const SettingsModal: React.FC = () => {
               <span
                 className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow transition ${
                   syncAudioWithDrive ? 'translate-x-5.5' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="flex items-start justify-between gap-3 pt-2 border-t border-white/10">
+            <div className="space-y-1">
+              <div className="text-xs font-semibold text-neutral-100">
+                Baixar MP3 do Google Drive automaticamente ao abrir cifra
+              </div>
+              <p className="text-[11px] leading-relaxed text-neutral-400">
+                Quando desligado (padrão), o áudio do Drive só é baixado se você der{' '}
+                <span className="text-neutral-200 font-medium">Play</span> (economiza dados no
+                Android/celular). Áudios já em cache offline abrem na hora.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              data-testid="settings-auto-download-drive-audio-toggle"
+              aria-checked={autoDownloadDriveAudio}
+              aria-label="Baixar MP3 do Google Drive automaticamente ao abrir cifra"
+              onClick={() => {
+                const next = !autoDownloadDriveAudio;
+                setAutoDownloadDriveAudio(next);
+                showToast(
+                  next
+                    ? 'Download automático de MP3 do Drive ativado.'
+                    : 'MP3 do Drive será baixado apenas ao dar Play.',
+                );
+              }}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition cursor-pointer ${
+                autoDownloadDriveAudio ? 'bg-emerald-500' : 'bg-[#3e3e3e]'
+              }`}
+            >
+              <span
+                className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow transition ${
+                  autoDownloadDriveAudio ? 'translate-x-5.5' : 'translate-x-1'
                 }`}
               />
             </button>

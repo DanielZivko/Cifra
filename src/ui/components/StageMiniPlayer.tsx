@@ -39,6 +39,7 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
     song.audio &&
       (song.audio.localFileName ||
         song.audio.localAudioId ||
+        song.audio.driveAudioFileId ||
         song.audio.videoId ||
         song.audio.resolvedYoutubeId ||
         song.audio.url),

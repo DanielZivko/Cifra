@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import type { PitchStep, RhythmDuration } from '../../core/model/types';
 import { useCifraStore } from '../../store/useCifraStore';
 import { parseChord } from '../../core/chord/chordEngine';
 import type { CifraAudioController } from '../../audio/audioController';
@@ -187,10 +188,16 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         return;
       }
 
-      // Escape cancels rhythm edit, anchor picking, ghost preview, or selection
+      // Escape clears multi-selection inside staff first, or exits staff edit / rhythm edit / anchor picking / selection
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (store.rhythmEdit) {
+        if (store.staffEdit) {
+          if (store.staffEdit.selection) {
+            store.clearStaffSelection();
+          } else {
+            store.closeStaffEdit();
+          }
+        } else if (store.rhythmEdit) {
           store.closeRhythmEdit();
         } else if (store.pickingAnchor) {
           store.setPickingAnchor(false);
@@ -200,6 +207,135 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
           store.clearSelection();
         }
         return;
+      }
+
+      // MODO PAUTA (Occasional Staff / Ossia): MuseScore-style fast note entry!
+      if (store.staffEdit && !e.altKey) {
+        // Ctrl/Cmd + 3 toggles Triplet mode
+        if (mod && (e.code === 'Digit3' || e.code === 'Numpad3')) {
+          e.preventDefault();
+          store.toggleStaffTriplet();
+          return;
+        }
+        // Ctrl/Cmd + A selects the entire contiguous ossia passage!
+        if (mod && e.code === 'KeyA') {
+          e.preventDefault();
+          store.selectAllStaffPassage();
+          return;
+        }
+        // Let Cmd/Ctrl+Z (undo/redo) fall through to global undo handler
+        if (!mod) {
+          const STAFF_DUR_MAP: Record<string, RhythmDuration> = {
+            Digit1: 'whole',
+            Digit2: 'half',
+            Digit3: 'quarter',
+            Digit4: 'eighth',
+            Digit5: 'sixteenth',
+            Numpad1: 'whole',
+            Numpad2: 'half',
+            Numpad3: 'quarter',
+            Numpad4: 'eighth',
+            Numpad5: 'sixteenth',
+          };
+          const STAFF_NOTE_MAP: Record<string, PitchStep> = {
+            KeyC: 'C',
+            KeyD: 'D',
+            KeyE: 'E',
+            KeyF: 'F',
+            KeyG: 'G',
+            KeyA: 'A',
+            KeyB: 'B',
+          };
+
+          if (e.key === '>') {
+            e.preventDefault();
+            store.toggleSelectedStaffArticulation('accent');
+            return;
+          }
+          if (e.key === '#' || e.key === '+') {
+            e.preventDefault();
+            store.setSelectedStaffAccidental(1);
+            return;
+          }
+          if (e.key === '-') {
+            e.preventDefault();
+            store.setSelectedStaffAccidental(-1);
+            return;
+          }
+          if (e.key === '=' || e.code === 'KeyN') {
+            e.preventDefault();
+            store.setSelectedStaffAccidental(0);
+            return;
+          }
+          if (e.key === '.') {
+            e.preventDefault();
+            store.toggleStaffDotted();
+            return;
+          }
+          if (!e.shiftKey && STAFF_DUR_MAP[e.code]) {
+            e.preventDefault();
+            store.setStaffDuration(STAFF_DUR_MAP[e.code]);
+            return;
+          }
+          if (STAFF_NOTE_MAP[e.code]) {
+            e.preventDefault();
+            store.inputStaffNote(STAFF_NOTE_MAP[e.code], e.shiftKey);
+            return;
+          }
+          if (e.code === 'Digit0' || e.code === 'Numpad0' || e.code === 'KeyR') {
+            e.preventDefault();
+            store.inputStaffRest();
+            return;
+          }
+          if (e.code === 'KeyT') {
+            e.preventDefault();
+            store.toggleSelectedStaffTie();
+            return;
+          }
+          if (e.code === 'KeyS') {
+            e.preventDefault();
+            store.toggleSelectedStaffArticulation('staccato');
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (e.shiftKey) store.shiftSelectedStaffPitchOctave(1);
+            else store.shiftSelectedStaffPitchSemitone(1);
+            return;
+          }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            if (e.shiftKey) store.shiftSelectedStaffPitchOctave(-1);
+            else store.shiftSelectedStaffPitchSemitone(-1);
+            return;
+          }
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            store.stepStaffCursor(-1, e.shiftKey);
+            return;
+          }
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            store.stepStaffCursor(1, e.shiftKey);
+            return;
+          }
+          if (e.key === 'Backspace') {
+            e.preventDefault();
+            store.backspaceStaffEvent();
+            return;
+          }
+          if (e.key === 'Delete') {
+            e.preventDefault();
+            if (e.shiftKey) store.deleteOssiaMeasure();
+            else store.backspaceStaffEvent();
+            return;
+          }
+          // Block printable keys from accidentally mutating chords while Modo Pauta is active
+          if (e.key.length === 1) {
+            e.preventDefault();
+            return;
+          }
+        }
       }
 
       // Alt/Option + Letter (I, A, B, C, D, E, V): Section Markers + Smart Section Paste!

@@ -757,4 +757,95 @@ describe('Google Drive Sync Engine (Meu Drive/Cifra)', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('never creates false conflict copies when two devices have musically identical songs differing only in Drive/local audio refs, order, setlistId, or legacy manifest hash', async () => {
+    const drive = new MockGoogleDriveStorage();
+    const macSong = makeSong('song_dona', 'Dona Encrenca', 'F7M', 10_000);
+    macSong.order = 0;
+    macSong.setlistId = 'sl_a';
+    macSong.audio = {
+      sourceType: 'youtube',
+      url: 'https://youtu.be/abc12345678',
+      videoId: 'abc12345678',
+      driveAudioFileId: 'drv_mp3_dona',
+      driveAudioFileName: 'yt__abc12345678.mp3',
+      driveAudioMimeType: 'audio/mpeg',
+      driveAudioSizeBytes: 4096,
+    };
+    const sl = makeSetlist('sl_a', 'Samba', ['song_dona']);
+
+    // Device A (Mac with audio sync ON) uploads to Drive
+    const macSync = await runDriveSyncCycle({
+      localSongs: [macSong],
+      localSetlists: [sl],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      includeDriveAudioRefs: true,
+      now: 10_000,
+    });
+    expect(macSync.conflicts).toHaveLength(0);
+
+    // Device B (Android/Windows without prior sync base, different order/setlistId, no driveAudioFileId yet)
+    const devBSong = makeSong('song_dona', 'Dona Encrenca', 'F7M', 9_000);
+    devBSong.order = 12;
+    devBSong.setlistId = 'sl_other';
+    devBSong.audio = {
+      sourceType: 'youtube',
+      url: 'https://youtu.be/abc12345678',
+      videoId: 'abc12345678',
+    };
+
+    const devBSync1 = await runDriveSyncCycle({
+      localSongs: [devBSong],
+      localSetlists: [sl],
+      syncState: createEmptySyncState(), // simulates fresh login / upgraded device without base!
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      includeDriveAudioRefs: true,
+      now: 11_000,
+    });
+
+    // ZERO false conflicts created, still only 1 song, and Drive MP3 ref cleanly merged onto Device B!
+    expect(devBSync1.conflicts).toHaveLength(0);
+    expect(devBSync1.songs).toHaveLength(1);
+    expect(devBSync1.songs[0].id).toBe('song_dona');
+    expect(devBSync1.songs[0].audio?.driveAudioFileId).toBe('drv_mp3_dona');
+
+    // Subsequent sync on Device B is a pure noop (zero uploads, zero downloads, zero conflicts)
+    const devBSync2 = await runDriveSyncCycle({
+      localSongs: devBSync1.songs,
+      localSetlists: devBSync1.setlists,
+      syncState: devBSync1.nextSyncState,
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      includeDriveAudioRefs: true,
+      now: 12_000,
+    });
+    expect(devBSync2.conflicts).toHaveLength(0);
+    expect(devBSync2.uploadedCount).toBe(0);
+    expect(devBSync2.downloadedCount).toBe(0);
+
+    // Simulate legacy manifest hash mismatch from an older app version on an identical song
+    const currentManifest = (await drive.readManifest())!;
+    currentManifest.manifest.songs['song_dona'].contentHash = 'h64:legacy00000000';
+    await drive.writeManifest('folder_root_cifra', currentManifest.fileId, currentManifest.manifest);
+    const devCSong = makeSong('song_dona', 'Dona Encrenca', 'F7M', 13_000);
+    devCSong.audio = {
+      sourceType: 'youtube',
+      url: 'https://youtu.be/abc12345678',
+      videoId: 'abc12345678',
+    };
+    const devCSync = await runDriveSyncCycle({
+      localSongs: [devCSong],
+      localSetlists: [sl],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      includeDriveAudioRefs: true,
+      now: 13_000,
+    });
+    expect(devCSync.conflicts).toHaveLength(0);
+    expect(devCSync.songs).toHaveLength(1);
+  });
 });

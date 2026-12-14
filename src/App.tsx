@@ -14,6 +14,7 @@ import { Sidebar } from './ui/components/Sidebar';
 import { Toolbar } from './ui/components/Toolbar';
 import { Inspector } from './ui/components/Inspector';
 import { PlayerDock } from './ui/components/PlayerDock';
+import { StaffDock } from './ui/components/StaffDock';
 import { StageViewBar } from './ui/components/StageViewBar';
 import { StageMiniPlayer } from './ui/components/StageMiniPlayer';
 import { UpdateCheckButton } from './ui/components/UpdateCheckButton';
@@ -463,6 +464,9 @@ export const App: React.FC = () => {
           )}
         </div>
       )}
+
+      {/* Occasional Staff (Ossia) Bottom Editor Dock with 2-octave Virtual Piano */}
+      <StaffDock />
 
       {/* Touch Chord Keyboard on narrow mobile/Android viewports */}
       <MobileChordBar />

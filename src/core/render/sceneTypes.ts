@@ -106,6 +106,28 @@ export interface RhythmHitBox {
   position: 'above' | 'below';
 }
 
+export interface OssiaEventHitBox {
+  eventId: string;
+  eventIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OssiaHitBox {
+  measureIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  staffTopY: number;
+  staffBottomY: number;
+  /** X coordinate where the next appended note will appear */
+  nextCaretX: number;
+  events: OssiaEventHitBox[];
+}
+
 export interface NavJumpHitBox {
   measureIndex: number;
   x: number;
@@ -129,6 +151,7 @@ export interface MeasureHitBox {
   slots: SlotHitBox[];
   annotations: AnnotationHitBox[];
   rhythmBoxes?: RhythmHitBox[];
+  ossiaBox?: OssiaHitBox;
   navJumpBox?: NavJumpHitBox;
 }
 

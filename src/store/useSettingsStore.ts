@@ -35,6 +35,8 @@ export function clampSidebarWidth(raw: number): number {
 export interface UserSettingsData {
   /** Opt-in: sync local audio files and cached YouTube MP3s to Google Drive (default: false) */
   syncAudioWithDrive: boolean;
+  /** Opt-in: auto-download Drive-backed MP3s when opening a chart instead of waiting for Play (default: false) */
+  autoDownloadDriveAudio: boolean;
   /** Visualization Mode highlighter color for form symbols (null = off) */
   formHighlightColor: FormHighlightColor | null;
   /** Toggleable form-symbol groups for Visualization Mode highlighter */
@@ -56,6 +58,7 @@ const LAST_VIEWED_STORAGE_KEY = 'cifra_song_last_viewed_v1';
 
 export const DEFAULT_USER_SETTINGS: UserSettingsData = {
   syncAudioWithDrive: false,
+  autoDownloadDriveAudio: false,
   formHighlightColor: null,
   formHighlightGroups: { ...DEFAULT_FORM_HIGHLIGHT_GROUPS },
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
@@ -76,6 +79,7 @@ function loadPersistedSettings(): UserSettingsData {
     const parsedGroups = parsed.formHighlightGroups;
     return {
       syncAudioWithDrive: Boolean(parsed.syncAudioWithDrive),
+      autoDownloadDriveAudio: Boolean(parsed.autoDownloadDriveAudio),
       formHighlightColor: validColors.includes(parsed.formHighlightColor ?? null)
         ? (parsed.formHighlightColor ?? null)
         : null,
@@ -151,6 +155,7 @@ interface SettingsStoreState extends UserSettingsData {
 
   setSettingsModalOpen: (open: boolean) => void;
   setSyncAudioWithDrive: (enabled: boolean) => void;
+  setAutoDownloadDriveAudio: (enabled: boolean) => void;
   setFormHighlightColor: (color: FormHighlightColor | null) => void;
   toggleFormHighlightGroup: (group: FormHighlightGroup) => void;
   setSidebarWidth: (width: number) => void;
@@ -169,6 +174,7 @@ const initialSettings = loadPersistedSettings();
 function extractData(s: SettingsStoreState): UserSettingsData {
   return {
     syncAudioWithDrive: s.syncAudioWithDrive,
+    autoDownloadDriveAudio: s.autoDownloadDriveAudio,
     formHighlightColor: s.formHighlightColor,
     formHighlightGroups: s.formHighlightGroups,
     sidebarWidth: s.sidebarWidth,
@@ -188,6 +194,11 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
 
   setSyncAudioWithDrive: (enabled) => {
     set({ syncAudioWithDrive: enabled });
+    persistSettings(extractData(get()));
+  },
+
+  setAutoDownloadDriveAudio: (enabled) => {
+    set({ autoDownloadDriveAudio: enabled });
     persistSettings(extractData(get()));
   },
 

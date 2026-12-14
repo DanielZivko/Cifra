@@ -298,7 +298,9 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
           syncState,
           storage: driveClient,
           accountEmail: activeSession.user.email,
-          includeDriveAudioRefs: useSettingsStore.getState().syncAudioWithDrive,
+          // Always preserve existing Drive audio refs on .cifra sync so devices with audio upload
+          // disabled (Android/Windows) compute the exact same song hash as devices with it enabled!
+          includeDriveAudioRefs: true,
           onProgress: (progress) => {
             if (activeSyncGeneration === gen) set({ progress });
           },

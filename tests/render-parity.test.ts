@@ -609,4 +609,125 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
       }
     }
   });
+
+  it('renders contiguous occasional staves (ossia) with left overhang, polyphony, triplets, volta elevation, and exports cleanly to PDF', async () => {
+    const { songs } = createDemoLibrary();
+    const ts44 = { beats: 4, beatType: 4 };
+    const ossiaSong = {
+      ...songs[0],
+      meta: { ...songs[0].meta, key: 'G', timeSignature: ts44, barsPerSystem: 4 },
+      measures: [
+        makeMeasure(['Cmaj7', '/B'], ts44, {
+          section: 'A',
+          leftBarline: 'repeat-start',
+          ossia: {
+            clef: 'treble',
+            keySignatureMode: 'auto',
+            events: [
+              { id: 'n1', duration: 'quarter', pitches: [{ step: 'E', alter: 0, octave: 4 }], articulations: ['staccato'] },
+              {
+                id: 'n2',
+                duration: 'quarter',
+                pitches: [
+                  { step: 'F', alter: 1, octave: 4 },
+                  { step: 'G', alter: 0, octave: 4 }, // adjacent 2nd on same stem!
+                ],
+                articulations: ['accent'],
+              },
+              { id: 'n3', duration: 'eighth', tuplet: 3, pitches: [{ step: 'C', alter: 0, octave: 4 }] },
+              { id: 'n4', duration: 'eighth', tuplet: 3, pitches: [{ step: 'D', alter: 0, octave: 4 }] },
+              { id: 'n5', duration: 'eighth', tuplet: 3, pitches: [{ step: 'E', alter: 0, octave: 4 }], tieToNext: true },
+              { id: 'n6', duration: 'quarter', pitches: [{ step: 'E', alter: 0, octave: 4 }], tieToNext: true },
+            ],
+          },
+        }),
+        makeMeasure(['Am7', '/G'], ts44, {
+          volta: 1,
+          ossia: {
+            clef: 'treble',
+            keySignatureMode: 'auto',
+            events: [
+              { id: 'n7', duration: 'quarter', pitches: [{ step: 'E', alter: 0, octave: 4 }] },
+              { id: 'n8', duration: 'quarter', isRest: true, pitches: [] },
+              { id: 'n9', duration: 'half', pitches: [{ step: 'B', alter: 0, octave: 4 }] },
+            ],
+          },
+        }),
+        makeMeasure(['A'], ts44, {
+          ossia: undefined,
+        }),
+        makeMeasure(['Fmaj7'], ts44, {
+          ossia: {
+            clef: 'bass',
+            keySignatureMode: 'custom',
+            customKey: 'Eb',
+            octaveShift: -1,
+            startBeatOffset: 2,
+            events: [
+              { id: 'b1', duration: 'quarter', pitches: [{ step: 'G', alter: 0, octave: 2 }] },
+              { id: 'b2', duration: 'quarter', pitches: [{ step: 'F', alter: 0, octave: 2 }] },
+            ],
+          },
+        }),
+      ],
+    };
+
+    const scene = layoutSongScene(ossiaSong);
+    const page = scene.pages[0];
+    const m0 = page.measureBoxes[0];
+    const m1 = page.measureBoxes[1];
+    const m2 = page.measureBoxes[2];
+    const m3 = page.measureBoxes[3];
+
+    expect(m0.ossiaBox).toBeTruthy();
+    expect(m1.ossiaBox).toBeTruthy();
+    expect(m2.ossiaBox).toBeUndefined();
+    expect(m3.ossiaBox).toBeTruthy();
+
+    // Bar 0 & Bar 3 start passages so their staves extend left of barX (left overhang for clef + keySig)
+    expect(m0.ossiaBox!.x).toBeLessThan(m0.x);
+    expect(m3.ossiaBox!.x).toBeLessThan(m3.x);
+    // Bar 1 continues from Bar 0 seamlessly with a crisp black barline NOT covered by any later white rect!
+    expect(m1.ossiaBox!.x).toBeCloseTo(m1.x, 1);
+    const interBarlineIdx = page.primitives.findIndex(
+      (p) =>
+        p.type === 'line' &&
+        Math.abs(p.x1 - m1.x) < 0.5 &&
+        Math.abs(p.x2 - m1.x) < 0.5 &&
+        Math.abs(p.y1 - m1.ossiaBox!.staffTopY) < 0.5 &&
+        Math.abs(p.y2 - m1.ossiaBox!.staffBottomY) < 0.5 &&
+        p.color !== '#ffffff',
+    );
+    expect(interBarlineIdx).toBeGreaterThan(-1);
+    const whiteRectOverBarline = page.primitives
+      .slice(interBarlineIdx + 1)
+      .some(
+        (p) =>
+          p.type === 'rect' &&
+          p.fill === '#ffffff' &&
+          p.x <= m1.x &&
+          p.x + p.width >= m1.x &&
+          p.y <= m1.ossiaBox!.staffBottomY &&
+          p.y + p.height >= m1.ossiaBox!.staffTopY,
+      );
+    expect(whiteRectOverBarline).toBe(false);
+
+    // Ossia staff sits snugly right above chords (~6pt clearance) without overlapping barTopY
+    expect(m0.ossiaBox!.staffBottomY).toBeLessThan(m0.y - 4);
+    expect(m0.ossiaBox!.staffBottomY).toBeGreaterThan(m0.y - 9);
+    expect(m0.ossiaBox!.events.length).toBe(6);
+
+    // Volta "1." on bar 1 is elevated cleanly ABOVE the ossia staff band
+    const voltaText = page.primitives.find((p) => p.type === 'text' && p.text === '1.');
+    expect(voltaText).toBeTruthy();
+    if (voltaText?.type === 'text') {
+      expect(voltaText.y).toBeLessThan(m1.ossiaBox!.staffTopY - 8);
+    }
+
+    // Export vector PDF containing Treble + Bass clefs, key sigs, polyphony, triplets, 8vb, ties
+    const fonts = loadLocalFontBytes();
+    const pdfBytes = await exportSongsToPdfBytes([ossiaSong], fonts);
+    const doc = await PDFDocument.load(pdfBytes);
+    expect(doc.getPageCount()).toBe(1);
+  });
 });

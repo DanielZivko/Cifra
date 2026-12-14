@@ -48,6 +48,49 @@ export interface RhythmAnnotation {
   events: RhythmEvent[];
 }
 
+export type ClefType = 'treble' | 'bass';
+export type KeySignatureMode = 'auto' | 'none' | 'custom';
+export type StaffOctaveShift = 0 | 1 | -1;
+export type StaffArticulation = 'staccato' | 'accent';
+export type PitchStep = 'C' | 'D' | 'E' | 'F' | 'G' | 'A' | 'B';
+
+export interface StaffPitch {
+  step: PitchStep;
+  /** -1 = flat, 0 = natural, 1 = sharp */
+  alter: -1 | 0 | 1;
+  /** Scientific pitch octave (C4 = middle C) */
+  octave: number;
+  /** Optional courtesy / forced accidental display */
+  forceAccidental?: boolean;
+}
+
+export interface StaffEvent {
+  id: string;
+  duration: RhythmDuration;
+  dotted?: boolean;
+  /** Triplet marker (3 notes in the time of 2) */
+  tuplet?: 3;
+  isRest?: boolean;
+  /** 1 pitch for melody, or 2+ pitches stacked on the same stem for intervals/chords */
+  pitches: StaffPitch[];
+  /** Tie to matching pitch(es) in the next sounding event (including across barlines) */
+  tieToNext?: boolean;
+  articulations?: StaffArticulation[];
+}
+
+export interface OssiaMeasure {
+  clef: ClefType;
+  /** 'auto' inherits song key (follows transpose), 'custom' uses customKey, 'none' shows accidentals only */
+  keySignatureMode: KeySignatureMode;
+  /** Used when keySignatureMode === 'custom' (e.g. 'F', 'Bb', 'D', 'Am') */
+  customKey?: string;
+  /** Optional 8va (+1) or 8vb (-1) display bracket */
+  octaveShift?: StaffOctaveShift;
+  /** Optional 0-based start offset in quarter-note beats inside the measure; auto-pads leading rests */
+  startBeatOffset?: number;
+  events: StaffEvent[];
+}
+
 export interface BeatSlot {
   id: string;
   /** 1-based beat position inside the measure (e.g. 1, 1.5, 2, 3, 4) */
@@ -93,6 +136,8 @@ export interface Measure {
   annotations: TextAnnotation[];
   /** Optional tablature-style rhythmic notation (stems + beams, no noteheads) above or below the measure */
   rhythmAnnotations?: RhythmAnnotation[];
+  /** Optional occasional musical staff (ossia) rendered directly above the measure */
+  ossia?: OssiaMeasure;
 }
 
 export interface BeatSyncMap {
