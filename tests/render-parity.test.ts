@@ -730,4 +730,63 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     const doc = await PDFDocument.load(pdfBytes);
     expect(doc.getPageCount()).toBe(1);
   });
+
+  it('uses compact top margin on ossia rows with no above-staff text or form markers, while preserving full clearance when form/text is present', () => {
+    const base = createDemoLibrary().songs[0];
+    const mkBar = (
+      id: string,
+      chord: string,
+      extra: Partial<(typeof base)['measures'][number]> = {},
+    ): (typeof base)['measures'][number] => ({
+      id,
+      annotations: [],
+      slots: [
+        { id: `${id}_s0`, beat: 1, rawText: chord },
+        { id: `${id}_s1`, beat: 2, rawText: '' },
+      ],
+      ...extra,
+    });
+    const sampleOssia = {
+      clef: 'treble' as const,
+      keySignatureMode: 'auto' as const,
+      events: [{ id: 'ev1', duration: 'half' as const, pitches: [{ step: 'G' as const, alter: 0 as const, octave: 4 }] }],
+    };
+
+    const makeSong = (row2HasFormOrText: boolean): typeof base => ({
+      ...base,
+      meta: { ...base.meta, barsPerSystem: 4, breakOnSection: false },
+      measures: [
+        // Row 1 (no below text)
+        mkBar('b0', 'E5', { section: 'In' }),
+        mkBar('b1', ''),
+        mkBar('b2', ''),
+        mkBar('b3', ''),
+        // Row 2 (ossia row, optionally with form marker)
+        mkBar('b4', 'E5', {
+          ossia: sampleOssia,
+          ...(row2HasFormOrText ? { section: 'A' } : {}),
+        }),
+        mkBar('b5', '', { ossia: sampleOssia }),
+        mkBar('b6', '', { ossia: sampleOssia }),
+        mkBar('b7', '', { ossia: sampleOssia }),
+      ],
+    });
+
+    const cleanScene = layoutSongScene(makeSong(false));
+    const formScene = layoutSongScene(makeSong(true));
+
+    const cleanRow1Bottom = cleanScene.pages[0].measureBoxes[0].y + cleanScene.pages[0].measureBoxes[0].height;
+    const cleanRow2StaffTop = cleanScene.pages[0].measureBoxes[4].ossiaBox!.staffTopY;
+    const cleanGapToStaff = cleanRow2StaffTop - cleanRow1Bottom;
+
+    const formRow1Bottom = formScene.pages[0].measureBoxes[0].y + formScene.pages[0].measureBoxes[0].height;
+    const formRow2StaffTop = formScene.pages[0].measureBoxes[4].ossiaBox!.staffTopY;
+    const formGapToStaff = formRow2StaffTop - formRow1Bottom;
+
+    // Clean ossia row should be significantly tighter (> 15pt less empty void above the staff)
+    // while still keeping comfortable non-overlapping room (> 12pt) below the previous row's barlines
+    expect(cleanGapToStaff).toBeGreaterThan(12);
+    expect(cleanGapToStaff).toBeLessThan(24);
+    expect(formGapToStaff - cleanGapToStaff).toBeGreaterThan(15);
+  });
 });

@@ -2848,4 +2848,178 @@ describe('Cifra App UI & KeyEngine integration', () => {
       1000, 3000, 5000,
     ]);
   });
+
+  it('navigates songs via ArrowDown/ArrowUp after clicking a song in Setlists or Todas as músicas, and returns arrows to editor when clicking the sheet', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+    });
+
+    const sl1 = useCifraStore.getState().setlists[0];
+    const entries = sl1.entries ?? [];
+    expect(entries.length).toBeGreaterThanOrEqual(2);
+    const firstId = entries[0].songId;
+    const secondId = entries[1].songId;
+
+    // Click first song in Setlists -> enables sidebar arrow-key navigation
+    fireEvent.click(screen.getByTestId(`setlist-song-card-${sl1.id}-${firstId}`));
+    expect(useCifraStore.getState().activeSongId).toBe(firstId);
+    expect(useCifraStore.getState().sidebarNavActive).toBe(true);
+
+    // ArrowDown navigates to the second song in the setlist (not the chord cursor!)
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(useCifraStore.getState().activeSongId).toBe(secondId);
+    expect(useCifraStore.getState().cursor.measureIndex).toBe(0);
+
+    // ArrowUp navigates back to the first song
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(useCifraStore.getState().activeSongId).toBe(firstId);
+
+    // Interacting with the sheet returns ArrowDown to moving the editor cursor
+    const sheetMeasure = document.querySelector('[data-testid="sheet-measure-0"]') as HTMLElement | null;
+    if (sheetMeasure) {
+      fireEvent.pointerDown(sheetMeasure);
+    } else {
+      act(() => {
+        useCifraStore.getState().setCursor({ measureIndex: 0, slotIndex: 0 });
+      });
+    }
+    expect(useCifraStore.getState().sidebarNavActive).toBe(false);
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(useCifraStore.getState().activeSongId).toBe(firstId);
+    expect(useCifraStore.getState().cursor.measureIndex).toBeGreaterThan(0);
+
+    // Switch to "Todas as músicas" tab and test ArrowDown / ArrowUp there too
+    fireEvent.click(screen.getByRole('tab', { name: /Todas as músicas/i }));
+    const allCards = Array.from(document.querySelectorAll('[data-testid^="all-song-card-"]'));
+    expect(allCards.length).toBeGreaterThanOrEqual(2);
+    const firstAllId = allCards[0].getAttribute('data-testid')!.replace('all-song-card-', '');
+    const secondAllId = allCards[1].getAttribute('data-testid')!.replace('all-song-card-', '');
+
+    fireEvent.click(allCards[0]);
+    expect(useCifraStore.getState().activeSongId).toBe(firstAllId);
+    expect(useCifraStore.getState().sidebarNavActive).toBe(true);
+
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(useCifraStore.getState().activeSongId).toBe(secondAllId);
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(useCifraStore.getState().activeSongId).toBe(firstAllId);
+  });
+
+  it('reorders playlists via click+drag on setlist headers', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSetlist('Setlist 3');
+    });
+
+    const initialSetlists = [...useCifraStore.getState().setlists].sort((a, b) => a.order - b.order);
+    expect(initialSetlists.length).toBeGreaterThanOrEqual(3);
+    const [sl1, sl2, sl3] = initialSetlists;
+
+    const header1 = document.querySelector(`[data-setlist-drop-header="${sl1.id}"]`) as HTMLElement;
+    const header3 = document.querySelector(`[data-setlist-drop-header="${sl3.id}"]`) as HTMLElement;
+    expect(header1).toBeTruthy();
+    expect(header3).toBeTruthy();
+
+    // Drag Setlist 3 above Setlist 1
+    const dt = {
+      effectAllowed: 'move',
+      dropEffect: 'move',
+      types: ['application/x-cifra-setlist-reorder'],
+      data: {} as Record<string, string>,
+      setData(k: string, v: string) {
+        this.data[k] = v;
+      },
+      getData(k: string) {
+        return this.data[k] ?? '';
+      },
+    };
+    fireEvent.dragStart(header3, { dataTransfer: dt });
+    vi.spyOn(header1, 'getBoundingClientRect').mockReturnValue({
+      top: 100,
+      bottom: 130,
+      height: 30,
+      left: 0,
+      right: 200,
+      width: 200,
+      x: 0,
+      y: 100,
+      toJSON: () => {},
+    });
+    fireEvent.dragOver(header1, { clientY: 105, dataTransfer: dt });
+    fireEvent.drop(header1, { clientY: 105, dataTransfer: dt });
+    fireEvent.dragEnd(header3, { dataTransfer: dt });
+
+    const reordered = [...useCifraStore.getState().setlists].sort((a, b) => a.order - b.order);
+    expect(reordered.map((s) => s.id).slice(0, 3)).toEqual([sl3.id, sl1.id, sl2.id]);
+  });
+
+  it('clamps floating setlist 3-dot menu inside viewport height when opened near the bottom of the screen', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+    });
+
+    const sl1 = useCifraStore.getState().setlists[0];
+    const menuBtn = screen.getByTestId(`setlist-menu-btn-${sl1.id}`);
+
+    // Simulate a 700px tall window and a playlist button sitting near the bottom (y = 660)
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 700 });
+    vi.spyOn(menuBtn, 'getBoundingClientRect').mockReturnValue({
+      top: 640,
+      bottom: 664,
+      height: 24,
+      left: 200,
+      right: 224,
+      width: 24,
+      x: 200,
+      y: 640,
+      toJSON: () => {},
+    });
+
+    try {
+      fireEvent.click(menuBtn);
+      const menu = screen.getByRole('menu', { name: new RegExp(`Opções da setlist ${sl1.name}`, 'i') });
+      const topPx = parseFloat(menu.style.top || '0');
+      // With a 480px menu estimate in a 700px window, top must be <= 700 - 480 - 8 = 212
+      expect(topPx).toBeLessThanOrEqual(700 - 480 - 8);
+      expect(topPx).toBeGreaterThanOrEqual(8);
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+    }
+  });
+
+  it('filters options inside Artist and Style dropdowns via inline search bar (accent-insensitive)', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong(undefined, 'Asa Branca Teste', 'Baião');
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /Todas as músicas/i }));
+    fireEvent.click(screen.getByTestId('all-songs-more-filters-btn'));
+
+    // Open Artist dropdown and type a search query
+    fireEvent.click(screen.getByRole('button', { name: /Filtrar por artista/i }));
+    const artistSearch = screen.getByPlaceholderText('Buscar artista...');
+    fireEvent.change(artistSearch, { target: { value: 'clara' } });
+    const artistOpts = screen.getAllByRole('option');
+    expect(artistOpts.length).toBe(1);
+    expect(artistOpts[0].textContent).toMatch(/Clara Nunes/i);
+    fireEvent.keyDown(artistSearch, { key: 'Enter' });
+    expect(useSettingsStore.getState().allSongsFilterArtist).toBe('clara nunes');
+
+    // Open Style dropdown and type an accent-insensitive search query
+    fireEvent.click(screen.getByRole('button', { name: /Filtrar por estilo/i }));
+    const styleSearch = screen.getByPlaceholderText('Buscar estilo...');
+    fireEvent.change(styleSearch, { target: { value: 'baiao' } });
+    const styleOpts = screen.getAllByRole('option');
+    expect(styleOpts.some((el) => /Baião/i.test(el.textContent ?? ''))).toBe(true);
+  });
 });

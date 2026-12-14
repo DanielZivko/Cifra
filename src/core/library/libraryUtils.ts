@@ -1,6 +1,6 @@
-import type { Setlist, SongDocument } from '../model/types';
-import { getSetlistEntries } from '../model/defaults';
-import { getSongWrittenKey } from '../chord/chordEngine';
+import type { Setlist, SetlistEntry, SongDocument } from '../model/types';
+import { genId, getSetlistEntries } from '../model/defaults';
+import { getSongWrittenKey, parseKeyLabel } from '../chord/chordEngine';
 import { normalizeSongTitleKey } from '../../store/useCifraStore';
 import { computeMusicalContentHashIgnoringVersion } from '../../sync/syncEngine';
 
@@ -225,4 +225,171 @@ export function pickBestIdenticalKeeper(items: DuplicateVersionItemInfo[]): Dupl
     if (diff !== 0) return diff;
     return (b.song.updatedAt ?? 0) - (a.song.updatedAt ?? 0);
   })[0];
+}
+
+export interface IrealPlaylistSongRef {
+  title: string;
+  composer?: string;
+  originalKey?: string;
+  transposition?: string | null;
+}
+
+export interface IrealPlaylistInput {
+  name: string;
+  songs: IrealPlaylistSongRef[];
+}
+
+export interface RecreateIrealPlaylistsSummary {
+  createdCount: number;
+  updatedCount: number;
+  totalMatchedEntries: number;
+  totalKeyOverrides: number;
+  unmatchedCount: number;
+  unmatchedSample: Array<{ playlist: string; title: string; composer: string }>;
+  changedSetlists: Setlist[];
+  nextSetlists: Setlist[];
+}
+
+/**
+ * Recreates or updates Setlists from external iReal playlists by matching against
+ * existing Cifra songs in memory (preserving original song keys and applying playlist-only
+ * `targetKey` overrides whenever iReal's effective key differs from the song's written key).
+ */
+export function matchAndBuildIrealPlaylists(
+  playlists: IrealPlaylistInput[],
+  existingSetlists: Setlist[],
+  songs: SongDocument[],
+): RecreateIrealPlaylistsSummary {
+  const byTitleKey = new Map<string, SongDocument[]>();
+  for (const s of songs) {
+    const k = normalizeSongTitleKey(s.meta.title);
+    if (!k) continue;
+    const arr = byTitleKey.get(k);
+    if (arr) arr.push(s);
+    else byTitleKey.set(k, [s]);
+  }
+
+  const pickBestMatch = (ref: IrealPlaylistSongRef): SongDocument | null => {
+    const titleKey = normalizeSongTitleKey(ref.title);
+    if (!titleKey) return null;
+    const candidates = byTitleKey.get(titleKey);
+    if (!candidates || candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+
+    const refLowerTitle = ref.title.trim().toLowerCase();
+    const refCompKey = normalizeSongTitleKey(ref.composer ?? '');
+    const refOrigKey = ref.originalKey?.trim() ? parseKeyLabel(ref.originalKey).label : '';
+
+    let best = candidates[0];
+    let bestScore = -Infinity;
+    for (const c of candidates) {
+      let score = 0;
+      if (c.meta.title.trim().toLowerCase() === refLowerTitle) score += 50;
+      if (refCompKey) {
+        const compKey = normalizeSongTitleKey(c.meta.composer ?? '');
+        if (compKey === refCompKey) score += 100;
+        else if (compKey && (compKey.includes(refCompKey) || refCompKey.includes(compKey))) score += 60;
+      }
+      if (refOrigKey && getSongWrittenKey(c).label === refOrigKey) score += 20;
+      if ((c.audio?.syncMap?.timestampsMs?.length ?? 0) > 0) score += 10;
+      else if (c.audio) score += 5;
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
+      }
+    }
+    return best;
+  };
+
+  const workingSetlists = [...existingSetlists];
+  const byNameLower = new Map<string, number>();
+  workingSetlists.forEach((sl, idx) => {
+    const k = sl.name.trim().toLowerCase();
+    if (!byNameLower.has(k)) byNameLower.set(k, idx);
+  });
+
+  const now = Date.now();
+  let createdCount = 0;
+  let updatedCount = 0;
+  let totalMatchedEntries = 0;
+  let totalKeyOverrides = 0;
+  let unmatchedCount = 0;
+  const unmatchedSample: Array<{ playlist: string; title: string; composer: string }> = [];
+  const changedSetlists: Setlist[] = [];
+
+  for (const pl of playlists) {
+    const cleanName = pl.name.trim();
+    if (!cleanName) continue;
+
+    const seenSongIds = new Set<string>();
+    const entries: SetlistEntry[] = [];
+
+    for (const ref of pl.songs) {
+      const matched = pickBestMatch(ref);
+      if (!matched) {
+        unmatchedCount += 1;
+        if (unmatchedSample.length < 40) {
+          unmatchedSample.push({
+            playlist: cleanName,
+            title: ref.title,
+            composer: ref.composer ?? '',
+          });
+        }
+        continue;
+      }
+      if (seenSongIds.has(matched.id)) continue;
+      seenSongIds.add(matched.id);
+
+      const effectiveRawKey = (ref.transposition ?? '').trim() || (ref.originalKey ?? '').trim();
+      let targetKey: string | undefined;
+      if (effectiveRawKey) {
+        const effectiveLabel = parseKeyLabel(effectiveRawKey).label;
+        const songWrittenLabel = getSongWrittenKey(matched).label;
+        if (effectiveLabel !== songWrittenLabel) {
+          targetKey = effectiveLabel;
+          totalKeyOverrides += 1;
+        }
+      }
+
+      entries.push(targetKey ? { songId: matched.id, targetKey } : { songId: matched.id });
+      totalMatchedEntries += 1;
+    }
+
+    const existingIdx = byNameLower.get(cleanName.toLowerCase());
+    if (existingIdx !== undefined) {
+      const prev = workingSetlists[existingIdx];
+      const updated: Setlist = {
+        ...prev,
+        updatedAt: now,
+        entries,
+      };
+      workingSetlists[existingIdx] = updated;
+      changedSetlists.push(updated);
+      updatedCount += 1;
+    } else {
+      const created: Setlist = {
+        id: genId('setlist'),
+        name: cleanName,
+        order: workingSetlists.length,
+        collapsed: true,
+        updatedAt: now,
+        entries,
+      };
+      byNameLower.set(cleanName.toLowerCase(), workingSetlists.length);
+      workingSetlists.push(created);
+      changedSetlists.push(created);
+      createdCount += 1;
+    }
+  }
+
+  return {
+    createdCount,
+    updatedCount,
+    totalMatchedEntries,
+    totalKeyOverrides,
+    unmatchedCount,
+    unmatchedSample,
+    changedSetlists,
+    nextSetlists: workingSetlists,
+  };
 }

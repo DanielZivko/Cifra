@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Headphones, Music, X } from 'lucide-react';
 import { useCifraStore } from './store/useCifraStore';
-import { cifraDb } from './store/db';
+import { cifraDb, flushPendingDbWrites } from './store/db';
+import type { IrealPlaylistInput } from './core/library/libraryUtils';
 import { isNativeMacApp } from './platform/tauriBridge';
 import { CifraAudioController } from './audio/audioController';
 import { useSongAudioLoader } from './audio/useSongAudioLoader';
@@ -105,10 +106,37 @@ export const App: React.FC = () => {
         const res = await fetch('/api/import-inbox', { cache: 'no-store' });
         if (res.status !== 200) return;
         const payload = (await res.json()) as {
+          action?: string;
+          playlists?: IrealPlaylistInput[];
           rawContent?: string;
           targetSetlistName?: string;
           skipExistingTitles?: boolean;
         };
+        if (payload.action === 'recreateIrealPlaylists' && Array.isArray(payload.playlists)) {
+          const summary = useCifraStore.getState().recreateIrealPlaylists(payload.playlists);
+          await flushPendingDbWrites();
+          const dbSongCount = await cifraDb.songs.count().catch(() => -1);
+          const stateAfter = useCifraStore.getState();
+          const setlistSnapshot = stateAfter.setlists.map((sl) => ({
+            id: sl.id,
+            name: sl.name,
+            count: sl.entries?.length ?? 0,
+          }));
+          await fetch('/api/import-inbox/result', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ok: true,
+              action: 'recreateIrealPlaylists',
+              ...summary,
+              dbSongCount,
+              setlists: setlistSnapshot,
+              importedAt: new Date().toISOString(),
+            }),
+          });
+          await fetch('/api/import-inbox', { method: 'DELETE' });
+          return;
+        }
         if (!payload.rawContent) return;
         const summary = useCifraStore.getState().importCifraBundle(payload.rawContent, {
           targetSetlistName: payload.targetSetlistName,

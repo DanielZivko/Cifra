@@ -37,6 +37,22 @@ function isInputFocused(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
+type SidebarSongStepper = (delta: -1 | 1) => boolean;
+let activeSidebarSongStepper: SidebarSongStepper | null = null;
+
+/**
+ * Registers the mounted Sidebar's arrow-key song stepper (respecting active filters,
+ * search, sort order, and setlist pagination). Returns an unregister cleanup function.
+ */
+export function registerSidebarSongStepper(fn: SidebarSongStepper | null): () => void {
+  activeSidebarSongStepper = fn;
+  return () => {
+    if (activeSidebarSongStepper === fn) {
+      activeSidebarSongStepper = null;
+    }
+  };
+}
+
 export function useKeyEngine(audioController: CifraAudioController | null): void {
   useEffect(() => {
     // Bridge for native macOS Edit menu (Cmd+C, Cmd+V, Cmd+A, Cmd+Z, Cmd+Shift+Z)
@@ -70,6 +86,16 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
           e.preventDefault();
           store.stepActiveSongInSetlist(-1);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (!activeSidebarSongStepper?.(1)) {
+            store.stepActiveSongInSetlist(1);
+          }
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (!activeSidebarSongStepper?.(-1)) {
+            store.stepActiveSongInSetlist(-1);
+          }
         }
         return;
       }
@@ -512,21 +538,35 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
 
       if (e.key === 'ArrowRight') {
         e.preventDefault();
+        if (store.sidebarNavActive) store.setSidebarNavActive(false);
         store.moveCursor('right', e.shiftKey);
         return;
       }
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
+        if (store.sidebarNavActive) store.setSidebarNavActive(false);
         store.moveCursor('left', e.shiftKey);
         return;
       }
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        if (store.sidebarNavActive && !mod && !e.altKey && !e.shiftKey) {
+          if (!activeSidebarSongStepper?.(1)) {
+            store.stepActiveSongInSetlist(1);
+          }
+          return;
+        }
         store.moveCursor('down', e.shiftKey);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
+        if (store.sidebarNavActive && !mod && !e.altKey && !e.shiftKey) {
+          if (!activeSidebarSongStepper?.(-1)) {
+            store.stepActiveSongInSetlist(-1);
+          }
+          return;
+        }
         store.moveCursor('up', e.shiftKey);
         return;
       }

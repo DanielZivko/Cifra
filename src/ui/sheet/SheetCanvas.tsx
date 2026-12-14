@@ -2089,6 +2089,11 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   return (
     <div
       ref={containerRef}
+      onPointerDownCapture={() => {
+        if (!readOnly && useCifraStore.getState().sidebarNavActive) {
+          useCifraStore.getState().setSidebarNavActive(false);
+        }
+      }}
       className={
         readOnly
           ? 'flex h-full w-full flex-row items-center justify-center gap-3 overflow-hidden p-2'

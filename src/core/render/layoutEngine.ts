@@ -49,7 +49,7 @@ import {
   type RenderedOssiaResult,
   type StaffTrailingTie,
 } from './staffRenderer';
-import { isSamePitch, resolveOssiaKeySignature } from '../staff/staffEngine';
+import { isSamePitch, pitchToStaffOffset, resolveOssiaKeySignature } from '../staff/staffEngine';
 
 const BLACK = '#111111';
 const MUTED = '#3a3a3a';
@@ -988,16 +988,86 @@ export function layoutSongScene(
     return 0;
   };
 
-  const rowExtraAbove = (row: SystemRow): number => {
-    let maxLvl = 0;
-    let hasOssia = false;
+  const rowHasBelowContent = (row: SystemRow | undefined): boolean => {
+    if (!row) return false;
     for (const mIdx of row.measureIndices) {
       const m = measures[mIdx];
-      const lvl = m?.spaceAbove ?? 0;
-      if (lvl > maxLvl) maxLvl = lvl;
-      if (m?.ossia) hasOssia = true;
+      if (!m) continue;
+      if (m.annotations?.some((a) => a.position === 'below' && a.text.trim().length > 0)) return true;
+      if (m.rhythmAnnotations?.some((r) => r.position === 'below')) return true;
+      if (
+        m.navJumpPosition === 'below' &&
+        m.navMarkers?.some((nm) => nm !== 'segno' && nm !== 'coda' && nm !== 'to-coda')
+      ) {
+        return true;
+      }
     }
-    return extraSpacePt(maxLvl) + (hasOssia ? OSSIA_BAND_HEIGHT : 0);
+    return false;
+  };
+
+  const rowExtraAbove = (row: SystemRow, prevRow?: SystemRow): number => {
+    let maxLvl = 0;
+    let hasOssia = false;
+    let hasAboveTextOrForm = false;
+    let maxOssiaNoteOffset = 0;
+
+    for (const mIdx of row.measureIndices) {
+      const m = measures[mIdx];
+      if (!m) continue;
+      const lvl = m.spaceAbove ?? 0;
+      if (lvl > maxLvl) maxLvl = lvl;
+
+      if (m.ossia) {
+        hasOssia = true;
+        if (m.ossia.octaveShift === 1) hasAboveTextOrForm = true;
+        for (const ev of m.ossia.events ?? []) {
+          if (ev.isRest) continue;
+          for (const p of ev.pitches) {
+            const off = pitchToStaffOffset(p, m.ossia.clef);
+            if (off > maxOssiaNoteOffset) maxOssiaNoteOffset = off;
+          }
+        }
+      }
+
+      if (m.section) hasAboveTextOrForm = true;
+      if (m.volta || (m.voltas && m.voltas.length > 0)) hasAboveTextOrForm = true;
+      if (m.rightBarline === 'repeat-end' && (m.repeatCount ?? 0) > 2) hasAboveTextOrForm = true;
+      if (m.annotations?.some((a) => a.position !== 'below' && a.text.trim().length > 0)) {
+        hasAboveTextOrForm = true;
+      }
+      if (m.rhythmAnnotations?.some((r) => r.position !== 'below')) {
+        hasAboveTextOrForm = true;
+      }
+      if (m.slots.some((s) => Boolean(s.secondaryChord?.trim()))) {
+        hasAboveTextOrForm = true;
+      }
+      if (m.navMarkers && m.navMarkers.length > 0) {
+        const hasAboveNav = m.navMarkers.some(
+          (nm) =>
+            nm === 'segno' ||
+            nm === 'coda' ||
+            nm === 'to-coda' ||
+            (m.navJumpPosition ?? 'above') !== 'below',
+        );
+        if (hasAboveNav) hasAboveTextOrForm = true;
+      }
+    }
+
+    let ossiaExtra = 0;
+    if (hasOssia) {
+      if (hasAboveTextOrForm) {
+        ossiaExtra = OSSIA_BAND_HEIGHT;
+      } else {
+        // Clean ossia row (no above-staff text, form badge, volta, or nav symbols):
+        // reuse `baseTopPad` instead of stacking the full OSSIA_BAND_HEIGHT on top of it!
+        const ledgerPad = maxOssiaNoteOffset > 10 ? Math.min(14, (maxOssiaNoteOffset - 10) * 2.1) : 0;
+        const prevBelowPad = rowHasBelowContent(prevRow) ? 11 : 0;
+        const desiredTotalAboveBar = OSSIA_BAND_HEIGHT + 4.5 + ledgerPad + prevBelowPad;
+        ossiaExtra = Math.max(0, desiredTotalAboveBar - baseTopPad);
+      }
+    }
+
+    return extraSpacePt(maxLvl) + ossiaExtra;
   };
 
   const songKeyLabel = getSongWrittenKey(song).label;
@@ -1006,14 +1076,20 @@ export function layoutSongScene(
   let currPageRows: Array<{ row: SystemRow; extraAbove: number }> = [];
   let accH = 0;
 
-  for (const row of rows) {
+  for (let rowIdx = 0; rowIdx < rows.length; rowIdx += 1) {
+    const row = rows[rowIdx];
     const limit = pagedRows.length === 0 ? usableFirstPageH : usableNextPageH;
-    const extraAbove = currPageRows.length === 0 && pagedRows.length === 0 ? rowExtraAbove(row) : rowExtraAbove(row);
+    const prevRowOnPage = currPageRows.length > 0 ? currPageRows[currPageRows.length - 1].row : undefined;
+    const extraAbove = rowExtraAbove(row, prevRowOnPage);
     const neededH = baseRowHeight + extraAbove;
     if (currPageRows.length > 0 && accH + neededH > limit) {
       pagedRows.push(currPageRows);
       currPageRows = [];
       accH = 0;
+      const firstOnNewPageExtra = rowExtraAbove(row, undefined);
+      currPageRows.push({ row, extraAbove: firstOnNewPageExtra });
+      accH += baseRowHeight + firstOnNewPageExtra;
+      continue;
     }
     currPageRows.push({ row, extraAbove });
     accH += neededH;

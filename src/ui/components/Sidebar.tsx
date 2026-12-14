@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -36,6 +36,7 @@ import {
   X,
 } from 'lucide-react';
 import { useLongPressController } from '../hooks/useLongPress';
+import { registerSidebarSongStepper } from '../keyboard/useKeyEngine';
 import { AppSelect } from './CustomControls';
 import { SidebarBatchBar } from './SidebarBatchBar';
 import { getEffectiveSongBpm } from '../../core/sync/beatSyncEngine';
@@ -74,6 +75,7 @@ import {
 } from '../../core/library/libraryUtils';
 
 const LIBRARY_DRAG_MIME = 'application/x-cifra-library-songs';
+const SETLIST_DRAG_MIME = 'application/x-cifra-setlist-reorder';
 const EMPTY_SONGS: SongDocument[] = [];
 const EMPTY_LAST_VIEWED: Record<string, number> = {};
 const ALL_SONGS_PAGE_SIZE = 100;
@@ -133,6 +135,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
   const duplicateSetlist = useCifraStore((s) => s.duplicateSetlist);
   const renameSetlist = useCifraStore((s) => s.renameSetlist);
   const moveSetlistOrder = useCifraStore((s) => s.moveSetlistOrder);
+  const reorderSetlist = useCifraStore((s) => s.reorderSetlist);
   const toggleSetlistPinned = useCifraStore((s) => s.toggleSetlistPinned);
   const toggleSetlistArchived = useCifraStore((s) => s.toggleSetlistArchived);
   const toggleSetlistCollapse = useCifraStore((s) => s.toggleSetlistCollapse);
@@ -140,6 +143,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
   const setPlaylistEntryKey = useCifraStore((s) => s.setPlaylistEntryKey);
   const importCifraBundle = useCifraStore((s) => s.importCifraBundle);
   const toggleSidebarExpanded = useCifraStore((s) => s.toggleSidebarExpanded);
+  const setSidebarNavActive = useCifraStore((s) => s.setSidebarNavActive);
   const setDuplicateModalOpen = useCifraStore((s) => s.setDuplicateModalOpen);
   const showToast = useCifraStore((s) => s.showToast);
 
@@ -254,6 +258,28 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
   const [libraryDragSongIds, setLibraryDragSongIds] = useState<string[] | null>(null);
   const [libraryDropSetlistId, setLibraryDropSetlistId] = useState<string | null>(null);
 
+  // Setlist (playlist) reorder drag state (click+drag & touch pointer drag)
+  const [setlistDrag, setSetlistDrag] = useState<{
+    setlistId: string;
+    bucket: 'pinned' | 'active' | 'archived';
+    fromIdx: number;
+  } | null>(null);
+  const [setlistDropTarget, setSetlistDropTarget] = useState<{
+    setlistId: string;
+    position: 'above' | 'below';
+  } | null>(null);
+  const setlistPointerDragRef = useRef<{
+    pointerId: number;
+    setlistId: string;
+    bucket: 'pinned' | 'active' | 'archived';
+    targetSetlistId: string | null;
+    position: 'above' | 'below';
+    moved: boolean;
+    startY: number;
+    lastClientY: number;
+    autoScrollRaf: number | null;
+  } | null>(null);
+
   const pointerDragRef = useRef<{
     pointerId: number;
     setlistId: string;
@@ -316,6 +342,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
     if (pd && pd.autoScrollRaf !== null) {
       cancelAnimationFrame(pd.autoScrollRaf);
       pd.autoScrollRaf = null;
+    }
+    const spd = setlistPointerDragRef.current;
+    if (spd && spd.autoScrollRaf !== null) {
+      cancelAnimationFrame(spd.autoScrollRaf);
+      spd.autoScrollRaf = null;
     }
   };
 
@@ -467,6 +498,59 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
+  }, [keyPicker]);
+
+  // Measure actual rendered height/width of floating popovers and clamp synchronously before paint
+  // so menus opened near the bottom/right edge are NEVER clipped outside the viewport.
+  useLayoutEffect(() => {
+    if (!setlistMenu || !setlistMenuRef.current) return;
+    const rect = setlistMenuRef.current.getBoundingClientRect();
+    const vh = window.innerHeight || 640;
+    const vw = window.innerWidth || 360;
+    const clampedTop = Math.max(8, Math.min(setlistMenu.top, vh - rect.height - 8));
+    const clampedLeft = Math.max(8, Math.min(setlistMenu.left, vw - rect.width - 8));
+    if (Math.abs(clampedTop - setlistMenu.top) >= 1 || Math.abs(clampedLeft - setlistMenu.left) >= 1) {
+      setSetlistMenu((prev) => (prev ? { ...prev, top: clampedTop, left: clampedLeft } : null));
+    }
+  }, [setlistMenu]);
+
+  useLayoutEffect(() => {
+    if (!songActionMenu || !songActionMenuRef.current) return;
+    const rect = songActionMenuRef.current.getBoundingClientRect();
+    const vh = window.innerHeight || 640;
+    const vw = window.innerWidth || 360;
+    const clampedTop = Math.max(8, Math.min(songActionMenu.top, vh - rect.height - 8));
+    const clampedLeft = Math.max(8, Math.min(songActionMenu.left, vw - rect.width - 8));
+    if (
+      Math.abs(clampedTop - songActionMenu.top) >= 1 ||
+      Math.abs(clampedLeft - songActionMenu.left) >= 1
+    ) {
+      setSongActionMenu((prev) => (prev ? { ...prev, top: clampedTop, left: clampedLeft } : null));
+    }
+  }, [songActionMenu]);
+
+  useLayoutEffect(() => {
+    if (!versionMenu || !versionMenuRef.current) return;
+    const rect = versionMenuRef.current.getBoundingClientRect();
+    const vh = window.innerHeight || 640;
+    const vw = window.innerWidth || 360;
+    const clampedTop = Math.max(8, Math.min(versionMenu.top, vh - rect.height - 8));
+    const clampedLeft = Math.max(8, Math.min(versionMenu.left, vw - rect.width - 8));
+    if (Math.abs(clampedTop - versionMenu.top) >= 1 || Math.abs(clampedLeft - versionMenu.left) >= 1) {
+      setVersionMenu((prev) => (prev ? { ...prev, top: clampedTop, left: clampedLeft } : null));
+    }
+  }, [versionMenu]);
+
+  useLayoutEffect(() => {
+    if (!keyPicker || !keyPickerRef.current) return;
+    const rect = keyPickerRef.current.getBoundingClientRect();
+    const vh = window.innerHeight || 640;
+    const vw = window.innerWidth || 360;
+    const clampedTop = Math.max(8, Math.min(keyPicker.top, vh - rect.height - 8));
+    const clampedLeft = Math.max(8, Math.min(keyPicker.left, vw - rect.width - 8));
+    if (Math.abs(clampedTop - keyPicker.top) >= 1 || Math.abs(clampedLeft - keyPicker.left) >= 1) {
+      setKeyPicker((prev) => (prev ? { ...prev, top: clampedTop, left: clampedLeft } : null));
+    }
   }, [keyPicker]);
 
   const startRenameSetlist = (sl: Setlist) => {
@@ -779,6 +863,111 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
     () => allSongsGroups.flatMap((g) => g.items.map((s) => s.id)),
     [allSongsGroups],
   );
+
+  // Select a song from the Sidebar and hand ArrowUp/ArrowDown focus to the Sidebar song list
+  const selectSongFromSidebar = (songId: string, setlistId: string | null) => {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    if (activeEl instanceof HTMLElement) {
+      const tag = activeEl.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable) {
+        activeEl.blur();
+      }
+    }
+    selectSong(songId, setlistId);
+    setSidebarNavActive(true);
+  };
+
+  // Register ArrowUp / ArrowDown song stepper for both Setlists and "Todas as músicas"
+  const sidebarStepperStateRef = useRef<() => boolean>(() => false);
+  const sidebarStepHandlerRef = useRef<(delta: -1 | 1) => boolean>(() => false);
+  sidebarStepperStateRef.current = () =>
+    Boolean(
+      keyPicker ||
+        versionMenu ||
+        setlistMenu ||
+        songActionMenu ||
+        pendingDelete ||
+        editingSetlistId ||
+        editingVersionSongId ||
+        irealPasteOpen,
+    );
+
+  sidebarStepHandlerRef.current = (delta: -1 | 1): boolean => {
+    if (sidebarStepperStateRef.current()) return true;
+
+    const scrollCardIntoView = (selector: string) => {
+      if (typeof document === 'undefined') return;
+      requestAnimationFrame(() => {
+        const el = document.querySelector(selector);
+        if (el && typeof el.scrollIntoView === 'function') {
+          el.scrollIntoView({ block: 'nearest' });
+        }
+      });
+    };
+
+    // Case 1: Active song was chosen in a Setlist (or Setlists pane is the only visible pane)
+    if (activeSetlistId !== null) {
+      const sl = setlists.find((s) => s.id === activeSetlistId);
+      if (sl) {
+        const allEntries = getSetlistEntries(sl, songs, songById);
+        const titleMatchesQ =
+          normalizedSetlistQ.length > 0 && sl.name.toLowerCase().includes(normalizedSetlistQ);
+        const filteredEntries =
+          !normalizedSetlistQ || titleMatchesQ
+            ? allEntries
+            : allEntries.filter(({ song }) => matchesText(song, normalizedSetlistQ));
+
+        if (filteredEntries.length === 0) return true;
+        const curIdx = filteredEntries.findIndex((e) => e.song.id === activeSongId);
+        const nextIdx =
+          curIdx === -1
+            ? 0
+            : Math.max(0, Math.min(filteredEntries.length - 1, curIdx + delta));
+        const nextSongId = filteredEntries[nextIdx].song.id;
+        if (nextSongId !== activeSongId) {
+          selectSong(nextSongId, sl.id);
+        }
+        setSidebarNavActive(true);
+        const curLimit = setlistVisibleCounts[sl.id] ?? SETLIST_PAGE_SIZE;
+        if (nextIdx >= curLimit) {
+          setSetlistVisibleCounts((prev) => ({
+            ...prev,
+            [sl.id]: Math.max(prev[sl.id] ?? SETLIST_PAGE_SIZE, nextIdx + 25),
+          }));
+        }
+        scrollCardIntoView(`[data-testid="setlist-song-card-${sl.id}-${nextSongId}"]`);
+        return true;
+      }
+    }
+
+    // Case 2: Active song is in "Todas as músicas"
+    if (showAllSongsPane && visibleAllSongIds.length > 0) {
+      const curIdx = visibleAllSongIds.indexOf(activeSongId);
+      const nextIdx =
+        curIdx === -1
+          ? 0
+          : Math.max(0, Math.min(visibleAllSongIds.length - 1, curIdx + delta));
+      const nextSongId = visibleAllSongIds[nextIdx];
+      if (nextSongId !== activeSongId || activeSetlistId !== null) {
+        selectSong(nextSongId, null);
+      }
+      setSidebarNavActive(true);
+      const groupIdx = allSongsGroups.findIndex((g) => g.items.some((s) => s.id === nextSongId));
+      if (groupIdx >= allVisibleGroupCount) {
+        setAllVisibleGroupCount(groupIdx + 25);
+      }
+      scrollCardIntoView(
+        `[data-testid="all-song-card-${nextSongId}"], [data-testid="all-song-version-${nextSongId}"]`,
+      );
+      return true;
+    }
+
+    return false;
+  };
+
+  useEffect(() => {
+    return registerSidebarSongStepper((delta) => sidebarStepHandlerRef.current(delta));
+  }, []);
 
   const selectedAllIdSet = useMemo(() => new Set(selectedAllIds), [selectedAllIds]);
   const selectedSetlistIdSet = useMemo(
@@ -1335,7 +1524,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                   onChange={(val) => setAllSongsFilterArtist(val)}
                   placement="bottom"
                   align="left"
-                  menuWidthClass="w-[210px] max-h-56 overflow-y-auto"
+                  menuWidthClass="w-[220px]"
+                  searchable
+                  searchPlaceholder="Buscar artista..."
                   groups={[{ label: 'Artista', options: artistOptions }]}
                   triggerClassName={`flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg px-2 text-[11px] outline-none ring-1 transition cursor-pointer ${
                     activeArtistFilter
@@ -1349,7 +1540,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                   onChange={(val) => setAllSongsFilterGenre(val)}
                   placement="bottom"
                   align="right"
-                  menuWidthClass="w-[190px] max-h-56 overflow-y-auto"
+                  menuWidthClass="w-[205px]"
+                  searchable
+                  searchPlaceholder="Buscar estilo..."
                   groups={[{ label: 'Estilo', options: genreOptions }]}
                   triggerClassName={`flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg px-2 text-[11px] outline-none ring-1 transition cursor-pointer ${
                     activeGenreFilter
@@ -1572,7 +1765,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                           handleToggleAllSongSelection(song.id, e.shiftKey);
                           return;
                         }
-                        selectSong(song.id, null);
+                        selectSongFromSidebar(song.id, null);
                       }}
                     >
                       {selectionMode && (
@@ -1715,7 +1908,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                                 handleToggleAllSongSelection(verSong.id, e.shiftKey);
                                 return;
                               }
-                              selectSong(verSong.id, null);
+                              selectSongFromSidebar(verSong.id, null);
                             }}
                           >
                             {selectionMode && (
@@ -2019,9 +2212,91 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
       pd.autoScrollRaf = requestAnimationFrame(step);
     };
 
+    const bucketKind: 'pinned' | 'active' | 'archived' = sl.archived
+      ? 'archived'
+      : sl.pinned
+        ? 'pinned'
+        : 'active';
+    const canReorderSetlist =
+      !normalizedSetlistQ && !searchActiveSetlistOnly && editingSetlistId !== sl.id && bucketLen > 1;
+    const isDraggingThisSetlist = setlistDrag?.setlistId === sl.id;
+    const showSetlistDropAbove =
+      setlistDropTarget?.setlistId === sl.id &&
+      setlistDropTarget.position === 'above' &&
+      setlistDrag?.setlistId !== sl.id;
+    const showSetlistDropBelow =
+      setlistDropTarget?.setlistId === sl.id &&
+      setlistDropTarget.position === 'below' &&
+      setlistDrag?.setlistId !== sl.id;
+
+    const resolveSetlistPointerDropTarget = (clientX: number, clientY: number) => {
+      let headerEl: HTMLElement | null = null;
+      if (typeof document.elementFromPoint === 'function') {
+        const hit = document
+          .elementFromPoint(clientX, clientY)
+          ?.closest('[data-setlist-drop-header]') as HTMLElement | null;
+        if (hit && hit.dataset.setlistReorderBucket === bucketKind) {
+          headerEl = hit;
+        }
+      }
+      if (!headerEl) {
+        const headers = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            `[data-setlist-drop-header][data-setlist-reorder-bucket="${bucketKind}"]`,
+          ),
+        );
+        for (const h of headers) {
+          const r = h.getBoundingClientRect();
+          if (clientY >= r.top && clientY <= r.bottom) {
+            headerEl = h;
+            break;
+          }
+        }
+        if (!headerEl && headers.length > 0) {
+          const firstRect = headers[0].getBoundingClientRect();
+          const lastRect = headers[headers.length - 1].getBoundingClientRect();
+          if (clientY < firstRect.top) headerEl = headers[0];
+          else if (clientY > lastRect.bottom) headerEl = headers[headers.length - 1];
+        }
+      }
+      if (!headerEl?.dataset.setlistDropHeader) return null;
+      const rect = headerEl.getBoundingClientRect();
+      const pos: 'above' | 'below' =
+        clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+      return { setlistId: headerEl.dataset.setlistDropHeader, pos };
+    };
+
+    const startSetlistAutoScrollIfNeeded = () => {
+      const spd = setlistPointerDragRef.current;
+      if (!spd || spd.autoScrollRaf !== null) return;
+      const step = () => {
+        const cur = setlistPointerDragRef.current;
+        const scroller = setlistsScrollRef.current;
+        if (!cur || !scroller) {
+          if (cur) cur.autoScrollRaf = null;
+          return;
+        }
+        const rect = scroller.getBoundingClientRect();
+        const edge = 48;
+        let delta = 0;
+        if (cur.lastClientY < rect.top + edge) {
+          delta = -Math.max(2, Math.round(((rect.top + edge - cur.lastClientY) / edge) * 9));
+        } else if (cur.lastClientY > rect.bottom - edge) {
+          delta = Math.max(2, Math.round(((cur.lastClientY - (rect.bottom - edge)) / edge) * 9));
+        }
+        if (delta !== 0) {
+          scroller.scrollTop += delta;
+          cur.autoScrollRaf = requestAnimationFrame(step);
+        } else {
+          cur.autoScrollRaf = null;
+        }
+      };
+      spd.autoScrollRaf = requestAnimationFrame(step);
+    };
+
     const openSetlistMenuAt = (clientX: number, clientY: number) => {
       closeAllFloatingMenus();
-      const { top, left } = clampMenuPosition(clientX, clientY, 224, 380);
+      const { top, left } = clampMenuPosition(clientX, clientY, 224, 480);
       setSetlistMenu({
         setlist: sl,
         canMoveUp: idxInBucket > 0,
@@ -2036,11 +2311,52 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
       editingSetlistId !== sl.id,
     );
 
+    const isSetlistReorderDragEvent = (e: React.DragEvent): boolean => {
+      if (setlistDrag && setlistDrag.bucket === bucketKind) return true;
+      try {
+        return Array.from(e.dataTransfer?.types ?? []).includes(SETLIST_DRAG_MIME);
+      } catch {
+        return false;
+      }
+    };
+
     return (
       <div key={sl.id} className="select-none">
         <div
           data-setlist-drop-header={sl.id}
+          data-setlist-reorder-bucket={bucketKind}
+          draggable={canReorderSetlist}
+          onDragStart={(e) => {
+            if (!canReorderSetlist) return;
+            longPress.cancel();
+            setSetlistDrag({ setlistId: sl.id, bucket: bucketKind, fromIdx: idxInBucket });
+            setSetlistDropTarget(null);
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData(SETLIST_DRAG_MIME, sl.id);
+            e.dataTransfer.setData('text/plain', sl.name);
+          }}
           onDragOver={(e) => {
+            if (canReorderSetlist && isSetlistReorderDragEvent(e)) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'move';
+              if (libraryDropSetlistId) setLibraryDropSetlistId(null);
+              const rect = e.currentTarget.getBoundingClientRect();
+              const hasY = Number.isFinite(e.clientY) && e.clientY !== 0 && rect.height > 0;
+              const pos: 'above' | 'below' = hasY
+                ? e.clientY < rect.top + rect.height / 2
+                  ? 'above'
+                  : 'below'
+                : setlistDrag && idxInBucket < setlistDrag.fromIdx
+                  ? 'above'
+                  : 'below';
+              if (
+                setlistDropTarget?.setlistId !== sl.id ||
+                setlistDropTarget.position !== pos
+              ) {
+                setSetlistDropTarget({ setlistId: sl.id, position: pos });
+              }
+              return;
+            }
             if (!isLibraryDragActive(e)) return;
             e.preventDefault();
             e.dataTransfer.dropEffect = 'copy';
@@ -2053,20 +2369,155 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
             if (libraryDropSetlistId === sl.id) {
               setLibraryDropSetlistId(null);
             }
+            if (setlistDropTarget?.setlistId === sl.id) {
+              setSetlistDropTarget(null);
+            }
           }}
           onDrop={(e) => {
+            const fromSetlistId =
+              setlistDrag?.setlistId ||
+              (() => {
+                try {
+                  return e.dataTransfer.getData(SETLIST_DRAG_MIME) || '';
+                } catch {
+                  return '';
+                }
+              })();
+            if (fromSetlistId && (!setlistDrag || setlistDrag.bucket === bucketKind)) {
+              e.preventDefault();
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              const hasY = Number.isFinite(e.clientY) && e.clientY !== 0 && rect.height > 0;
+              const pos: 'above' | 'below' =
+                setlistDropTarget?.setlistId === sl.id
+                  ? setlistDropTarget.position
+                  : hasY
+                    ? e.clientY < rect.top + rect.height / 2
+                      ? 'above'
+                      : 'below'
+                    : setlistDrag && idxInBucket < setlistDrag.fromIdx
+                      ? 'above'
+                      : 'below';
+              if (fromSetlistId !== sl.id) {
+                reorderSetlist(fromSetlistId, sl.id, pos);
+              }
+              setSetlistDrag(null);
+              setSetlistDropTarget(null);
+              return;
+            }
             const ids = extractDraggedLibrarySongIds(e);
             if (!ids) return;
             e.preventDefault();
             e.stopPropagation();
             handleLibraryDropOntoSetlist(sl.id, ids);
           }}
-          className={`group flex items-center justify-between rounded-lg px-1.5 py-1 transition ${
+          onDragEnd={() => {
+            setSetlistDrag(null);
+            setSetlistDropTarget(null);
+          }}
+          className={`relative group flex items-center justify-between rounded-lg px-1.5 py-1 transition ${
+            isDraggingThisSetlist ? 'opacity-45' : ''
+          } ${
             isLibraryHeaderHover
               ? 'bg-amber-400/20 ring-1 ring-amber-400'
               : 'hover:bg-white/5'
           }`}
         >
+          {showSetlistDropAbove && (
+            <div className="pointer-events-none absolute -top-[2px] left-1 right-1 h-[2px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)]" />
+          )}
+          {showSetlistDropBelow && (
+            <div className="pointer-events-none absolute -bottom-[2px] left-1 right-1 h-[2px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)]" />
+          )}
+          {canReorderSetlist && (
+            <span
+              data-testid={`setlist-drag-handle-${sl.id}`}
+              data-no-longpress="true"
+              title="Arraste para reordenar esta playlist"
+              onPointerDown={(e) => {
+                if (e.pointerType === 'mouse') return;
+                e.stopPropagation();
+                longPress.cancel();
+                try {
+                  e.currentTarget.setPointerCapture?.(e.pointerId);
+                } catch {
+                  // Ignore capture errors in synthetic tests
+                }
+                setlistPointerDragRef.current = {
+                  pointerId: e.pointerId,
+                  setlistId: sl.id,
+                  bucket: bucketKind,
+                  targetSetlistId: sl.id,
+                  position: 'above',
+                  moved: false,
+                  startY: e.clientY,
+                  lastClientY: e.clientY,
+                  autoScrollRaf: null,
+                };
+                setSetlistDrag({ setlistId: sl.id, bucket: bucketKind, fromIdx: idxInBucket });
+              }}
+              onPointerMove={(e) => {
+                const spd = setlistPointerDragRef.current;
+                if (!spd || spd.setlistId !== sl.id || spd.pointerId !== e.pointerId) return;
+                e.stopPropagation();
+                spd.lastClientY = e.clientY;
+                if (!spd.moved && Math.abs(e.clientY - spd.startY) >= 4) {
+                  spd.moved = true;
+                }
+                const hit = resolveSetlistPointerDropTarget(e.clientX, e.clientY);
+                if (hit) {
+                  spd.targetSetlistId = hit.setlistId;
+                  spd.position = hit.pos;
+                  setSetlistDropTarget((prev) =>
+                    prev?.setlistId === hit.setlistId && prev.position === hit.pos
+                      ? prev
+                      : { setlistId: hit.setlistId, position: hit.pos },
+                  );
+                }
+                startSetlistAutoScrollIfNeeded();
+              }}
+              onPointerUp={(e) => {
+                const spd = setlistPointerDragRef.current;
+                if (!spd || spd.setlistId !== sl.id || spd.pointerId !== e.pointerId) return;
+                e.stopPropagation();
+                stopPointerDragAutoScroll();
+                setlistPointerDragRef.current = null;
+                try {
+                  e.currentTarget.releasePointerCapture?.(e.pointerId);
+                } catch {
+                  // Ignore
+                }
+                if (spd.moved && spd.targetSetlistId && spd.targetSetlistId !== sl.id) {
+                  reorderSetlist(sl.id, spd.targetSetlistId, spd.position);
+                }
+                setSetlistDrag(null);
+                setSetlistDropTarget(null);
+              }}
+              onPointerCancel={(e) => {
+                const spd = setlistPointerDragRef.current;
+                if (!spd || spd.pointerId !== e.pointerId) return;
+                stopPointerDragAutoScroll();
+                setlistPointerDragRef.current = null;
+                setSetlistDrag(null);
+                setSetlistDropTarget(null);
+              }}
+              className="mr-0.5 flex shrink-0 items-center justify-center rounded py-0.5 px-0.5 text-neutral-500/60 opacity-60 group-hover:opacity-100 hover:text-neutral-200 cursor-grab active:cursor-grabbing touch-none transition"
+            >
+              <svg
+                viewBox="0 0 8 14"
+                className="h-3 w-[7px]"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <circle cx="2" cy="2.5" r="1.15" />
+                <circle cx="6" cy="2.5" r="1.15" />
+                <circle cx="2" cy="7" r="1.15" />
+                <circle cx="6" cy="7" r="1.15" />
+                <circle cx="2" cy="11.5" r="1.15" />
+                <circle cx="6" cy="11.5" r="1.15" />
+              </svg>
+            </span>
+          )}
           {editingSetlistId === sl.id ? (
             <div className="flex flex-1 items-center gap-1.5 min-w-0">
               {isCollapsed ? (
@@ -2360,7 +2811,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                         );
                         return;
                       }
-                      selectSong(song.id, sl.id);
+                      selectSongFromSidebar(song.id, sl.id);
                     }}
                   >
                     {showDropAbove && (
@@ -3150,7 +3601,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
           role="menu"
           aria-label={`Opções da setlist ${setlistMenu.setlist.name}`}
           style={{ top: setlistMenu.top, left: setlistMenu.left }}
-          className="fixed z-50 w-[224px] rounded-xl bg-[#252525] p-1.5 shadow-2xl ring-1 ring-white/15 space-y-0.5 max-h-[82vh] overflow-y-auto"
+          className="fixed z-50 w-[224px] rounded-xl bg-[#252525] p-1.5 shadow-2xl ring-1 ring-white/15 space-y-0.5 max-h-[calc(100vh-16px)] overflow-y-auto"
           onPointerDown={(e) => e.stopPropagation()}
         >
           <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-amber-300 truncate">
@@ -3348,7 +3799,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
           role="menu"
           aria-label={`Ações para ${songActionMenu.song.meta.title || 'Sem Título'} na setlist ${songActionMenu.setlist.name}`}
           style={{ top: songActionMenu.top, left: songActionMenu.left }}
-          className="fixed z-50 w-[224px] rounded-xl bg-[#252525] p-1.5 shadow-2xl ring-1 ring-white/15 space-y-0.5"
+          className="fixed z-50 w-[224px] rounded-xl bg-[#252525] p-1.5 shadow-2xl ring-1 ring-white/15 space-y-0.5 max-h-[calc(100vh-16px)] overflow-y-auto"
           onPointerDown={(e) => e.stopPropagation()}
         >
           <div className="px-2 py-1">

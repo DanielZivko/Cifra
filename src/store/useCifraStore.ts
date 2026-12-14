@@ -58,6 +58,11 @@ import {
   parseIrealToCifraBundle,
 } from '../core/import/irealImporter';
 import {
+  matchAndBuildIrealPlaylists,
+  type IrealPlaylistInput,
+  type RecreateIrealPlaylistsSummary,
+} from '../core/library/libraryUtils';
+import {
   effectiveEventQuarterBeats,
   measureCapacityInQuarterBeats,
   slotToStartBeatOffset,
@@ -350,6 +355,8 @@ interface CifraStoreState {
   sidebarOpen: boolean;
   /** Expanded 2-column library mode (2/3 width showing Todas as músicas & Setlists side-by-side) */
   sidebarExpanded: boolean;
+  /** True after clicking a song in the Sidebar until the user interacts with the sheet editor */
+  sidebarNavActive: boolean;
   inspectorOpen: boolean;
   commandPaletteOpen: boolean;
   patternModalOpen: boolean;
@@ -428,11 +435,19 @@ interface CifraStoreState {
   duplicateSetlist: (setlistId: string) => Setlist | null;
   renameSetlist: (setlistId: string, name: string) => void;
   moveSetlistOrder: (setlistId: string, direction: 'up' | 'down') => void;
+  reorderSetlist: (
+    fromSetlistId: string,
+    targetSetlistId: string,
+    position: 'above' | 'below',
+  ) => void;
   toggleSetlistPinned: (setlistId: string) => void;
   toggleSetlistArchived: (setlistId: string) => void;
   toggleSetlistCollapse: (setlistId: string) => void;
   deleteSetlist: (setlistId: string) => void;
   setPlaylistEntryKey: (setlistId: string, songId: string, targetKey: string | undefined) => void;
+  recreateIrealPlaylists: (
+    playlists: IrealPlaylistInput[],
+  ) => Omit<RecreateIrealPlaylistsSummary, 'changedSetlists' | 'nextSetlists'>;
 
   // UI toggles
   setEditorMode: (mode: EditorMode) => void;
@@ -445,6 +460,7 @@ interface CifraStoreState {
   toggleSidebar: () => void;
   toggleSidebarExpanded: () => void;
   setSidebarExpanded: (expanded: boolean) => void;
+  setSidebarNavActive: (active: boolean) => void;
   toggleInspector: () => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setPatternModalOpen: (open: boolean) => void;
@@ -748,6 +764,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     set({
       songs: nextSongs,
       liveSuggestions: suggestions,
+      sidebarNavActive: false,
       ghostSectionPaste: clearGhost ? null : state.ghostSectionPaste,
       rhythmEdit: keepRhythmEdit ? state.rhythmEdit : null,
       staffEdit: keepStaffEdit ? state.staffEdit : null,
@@ -776,6 +793,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     stagePreferFlat: false,
     sidebarOpen: true,
     sidebarExpanded: false,
+    sidebarNavActive: false,
     inspectorOpen: true,
     commandPaletteOpen: false,
     patternModalOpen: false,
@@ -2034,6 +2052,55 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       for (const sl of changed) void saveSetlistToDb(sl);
     },
 
+    reorderSetlist: (fromSetlistId, targetSetlistId, position) => {
+      if (fromSetlistId === targetSetlistId) return;
+      const state = get();
+      const groupOf = (sl: Setlist): 'pinned' | 'active' | 'archived' =>
+        sl.archived ? 'archived' : sl.pinned ? 'pinned' : 'active';
+      const fromSl = state.setlists.find((sl) => sl.id === fromSetlistId);
+      const targetSl = state.setlists.find((sl) => sl.id === targetSetlistId);
+      if (!fromSl || !targetSl) return;
+
+      const fromGroup = groupOf(fromSl);
+      const targetGroup = groupOf(targetSl);
+      if (fromGroup !== targetGroup) return;
+
+      const pinned = state.setlists
+        .filter((sl) => groupOf(sl) === 'pinned')
+        .sort((a, b) => a.order - b.order);
+      const active = state.setlists
+        .filter((sl) => groupOf(sl) === 'active')
+        .sort((a, b) => a.order - b.order);
+      const archived = state.setlists
+        .filter((sl) => groupOf(sl) === 'archived')
+        .sort((a, b) => a.order - b.order);
+
+      const bucket =
+        fromGroup === 'pinned' ? pinned : fromGroup === 'archived' ? archived : active;
+      const fromIdx = bucket.findIndex((sl) => sl.id === fromSetlistId);
+      const targetIdx = bucket.findIndex((sl) => sl.id === targetSetlistId);
+      if (fromIdx === -1 || targetIdx === -1) return;
+
+      const rawInsert = position === 'below' ? targetIdx + 1 : targetIdx;
+      const toIdx = rawInsert > fromIdx ? rawInsert - 1 : rawInsert;
+      if (toIdx === fromIdx) return;
+
+      const [moved] = bucket.splice(fromIdx, 1);
+      bucket.splice(toIdx, 0, moved);
+
+      const now = Date.now();
+      const combined = [...pinned, ...active, ...archived];
+      const changed: Setlist[] = [];
+      const nextSetlists = combined.map((sl, i) => {
+        if (sl.order === i) return sl;
+        const updated = { ...sl, order: i, updatedAt: now };
+        changed.push(updated);
+        return updated;
+      });
+      set({ setlists: nextSetlists });
+      for (const sl of changed) void saveSetlistToDb(sl);
+    },
+
     toggleSetlistPinned: (setlistId) => {
       const state = get();
       const target = state.setlists.find((sl) => sl.id === setlistId);
@@ -2138,6 +2205,28 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       }
     },
 
+    recreateIrealPlaylists: (playlists) => {
+      const state = get();
+      const res = matchAndBuildIrealPlaylists(playlists, state.setlists, state.songs);
+      if (res.changedSetlists.length > 0) {
+        set({ setlists: res.nextSetlists });
+        for (const sl of res.changedSetlists) {
+          void saveSetlistToDb(sl);
+        }
+        get().showToast(
+          `Playlists do iReal recriadas: ${res.createdCount} criadas, ${res.updatedCount} atualizadas (${res.totalKeyOverrides} tons ajustados).`,
+        );
+      }
+      return {
+        createdCount: res.createdCount,
+        updatedCount: res.updatedCount,
+        totalMatchedEntries: res.totalMatchedEntries,
+        totalKeyOverrides: res.totalKeyOverrides,
+        unmatchedCount: res.unmatchedCount,
+        unmatchedSample: res.unmatchedSample,
+      };
+    },
+
     setEditorMode: (mode) => set({ editorMode: mode }),
     setSheetZoom: (zoom) => {
       const clamped = Math.max(0.6, Math.min(2.0, Math.round(zoom * 100) / 100));
@@ -2204,6 +2293,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
     toggleSidebarExpanded: () => set((s) => ({ sidebarExpanded: !s.sidebarExpanded })),
     setSidebarExpanded: (expanded) => set({ sidebarExpanded: expanded }),
+    setSidebarNavActive: (active) => set({ sidebarNavActive: active }),
     toggleInspector: () => set((s) => ({ inspectorOpen: !s.inspectorOpen })),
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
     setPatternModalOpen: (open) => set({ patternModalOpen: open }),
@@ -3964,12 +4054,14 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
             endMeasure: Math.max(prevAnchor, mIdx),
           },
           ghostSectionPaste: null,
+          sidebarNavActive: false,
         });
       } else {
         set({
           cursor: { measureIndex: mIdx, slotIndex: sIdx },
           selection: null,
           ghostSectionPaste: null,
+          sidebarNavActive: false,
         });
       }
     },
