@@ -18,6 +18,7 @@ import {
   trashAllDriveAudioFiles,
 } from '../src/sync/audioDriveSync';
 import {
+  computeCanonicalHash,
   computeMusicalContentHashIgnoringVersion,
   computeSetlistSyncHash,
   computeSongSyncHash,
@@ -1011,5 +1012,120 @@ describe('Google Drive Sync Engine (Meu Drive/Cifra)', () => {
     expect(cycle3WithoutTombstone.songs.map((s) => s.id)).toEqual(['song_e']);
     expect(cycle3WithoutTombstone.trashedRemoteCount).toBe(1);
     expect(cycle3WithoutTombstone.downloadedCount).toBe(0);
+  });
+});
+
+describe('large library sync resilience', () => {
+  it('checkpoints the manifest and survives per-file failures without re-uploading from zero', async () => {
+    const storage = new MockGoogleDriveStorage();
+    const songs: SongDocument[] = Array.from({ length: 450 }, (_, i) => {
+      const s = createNewSong("sl", i, `Música ${i}`);
+      return { ...s, id: `bulk_${i}` };
+    });
+    const realUpsert = storage.upsertJsonFile.bind(storage);
+    let failNext = new Set(['bulk_7', 'bulk_300']);
+    storage.upsertJsonFile = async (parent, existing, fileName, json) => {
+      for (const id of failNext) {
+        if (fileName.includes(`__${id}.`)) throw new Error('Erro Google Drive (429)');
+      }
+      return realUpsert(parent, existing, fileName, json);
+    };
+
+    const r1 = await runDriveSyncCycle({
+      localSongs: songs,
+      localSetlists: [],
+      syncState: createEmptySyncState(),
+      storage,
+      accountEmail: 'a@b.c',
+    });
+    expect(r1.failedCount).toBe(2);
+    expect(r1.uploadedCount).toBe(448);
+    // 450 actions -> 3 batches -> checkpoints + final manifest
+    expect(storage.writeManifestCalls).toBeGreaterThanOrEqual(3);
+
+    failNext = new Set();
+    const before = storage.upsertCalls;
+    const r2 = await runDriveSyncCycle({
+      localSongs: songs,
+      localSetlists: [],
+      syncState: r1.nextSyncState,
+      storage,
+      accountEmail: 'a@b.c',
+    });
+    expect(r2.failedCount).toBe(0);
+    expect(r2.uploadedCount).toBe(2);
+    expect(storage.upsertCalls - before).toBe(2);
+  });
+
+  it('resumes from the manifest checkpoint when the cycle is aborted mid-way', async () => {
+    const storage = new MockGoogleDriveStorage();
+    const songs: SongDocument[] = Array.from({ length: 450 }, (_, i) => ({
+      ...createNewSong("sl", i, `Faixa ${i}`),
+      id: `res_${i}`,
+    }));
+    const realUpsert = storage.upsertJsonFile.bind(storage);
+    let count = 0;
+    storage.upsertJsonFile = async (...args) => {
+      count += 1;
+      if (count > 250) throw new Error('Sincronização cancelada.');
+      return realUpsert(...args);
+    };
+    await expect(
+      runDriveSyncCycle({
+        localSongs: songs,
+        localSetlists: [],
+        syncState: createEmptySyncState(),
+        storage,
+        accountEmail: 'a@b.c',
+      }),
+    ).rejects.toThrow();
+
+    storage.upsertJsonFile = realUpsert;
+    const before = storage.upsertCalls;
+    const r = await runDriveSyncCycle({
+      localSongs: songs,
+      localSetlists: [],
+      syncState: createEmptySyncState(),
+      storage,
+      accountEmail: 'a@b.c',
+    });
+    // First batch (200) was checkpointed; only the rest is uploaded again.
+    expect(r.uploadedCount).toBeLessThanOrEqual(250);
+    expect(storage.upsertCalls - before).toBe(r.uploadedCount);
+  });
+
+  it('streaming computeCanonicalHash stays 100% bit-for-bit identical to canonical JSON hashing', () => {
+    const refStringify = (value: unknown): string => {
+      if (value === null || typeof value !== 'object') return JSON.stringify(value);
+      if (Array.isArray(value)) return `[${value.map((item) => refStringify(item)).join(',')}]`;
+      const obj = value as Record<string, unknown>;
+      const keys = Object.keys(obj)
+        .filter((k) => obj[k] !== undefined)
+        .sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${refStringify(obj[k])}`).join(',')}}`;
+    };
+    const refHash = (value: unknown): string => {
+      const str = refStringify(value);
+      let h1 = 0x811c9dc5;
+      let h2 = 0x9e3779b9;
+      for (let i = 0; i < str.length; i += 1) {
+        const c = str.charCodeAt(i);
+        h1 ^= c;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= c + (i & 0xff);
+        h2 = Math.imul(h2, 0x85ebca6b);
+      }
+      return `h64:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+    };
+
+    const song = createNewSong('sl_1', 0, 'Aquarela "do" Brasil \\ 🎵', 'Samba');
+    const tricky = {
+      song,
+      nested: { z: true, a: false, m: null, skip: undefined, num: 42.5, nan: Number.NaN },
+      arr: [1, 'a"b\\c\nd', null, undefined, { k: 'ãéç' }],
+    };
+
+    expect(computeCanonicalHash(song)).toBe(refHash(song));
+    expect(computeCanonicalHash(tricky)).toBe(refHash(tricky));
   });
 });

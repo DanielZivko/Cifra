@@ -120,6 +120,7 @@ import {
   saveLastActiveSongId,
   saveSetlistToDb,
   saveSongToDb,
+  saveSongsToDb,
 } from './db';
 import { isNativeMacApp } from '../platform/tauriBridge';
 
@@ -814,8 +815,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     initLibrary: async () => {
       try {
-        const { setlists, songs } = await loadOrSeedLibrary();
-        const normalizedSetlists = normalizeLibrarySetlists(setlists, songs);
+        // loadOrSeedLibrary() already returns normalized setlists and ordered songs
+        const { setlists: normalizedSetlists, songs } = await loadOrSeedLibrary();
         const savedId = loadLastActiveSongId();
         const restoredSong = (savedId ? songs.find((s) => s.id === savedId) : undefined) ?? songs[0];
         const matchingSetlist =
@@ -1170,7 +1171,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         });
 
         void saveSetlistToDb(updatedTargetSetlist);
-        for (const s of songsToAdd) void saveSongToDb(s);
+        void saveSongsToDb(songsToAdd);
         saveLastActiveSongId(firstSong.id);
 
         get().showToast(
@@ -1243,7 +1244,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       });
 
       for (const sl of newSetlists) void saveSetlistToDb(sl);
-      for (const s of newSongs) void saveSongToDb(s);
+      void saveSongsToDb(newSongs);
       saveLastActiveSongId(firstSong.id);
 
       if (newSetlists.length > 0) {

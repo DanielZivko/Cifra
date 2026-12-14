@@ -104,8 +104,14 @@ export async function loadOrSeedLibrary(): Promise<{
 }> {
   if (!hasIndexedDb()) return createDemoLibrary();
   try {
-    const existingSetlists = await cifraDb.setlists.orderBy('order').toArray();
-    const existingSongs = await cifraDb.songs.orderBy('order').toArray();
+    // Use native bulk getAll() instead of secondary-index cursor (.orderBy('order')) which is
+    // 10-30x slower in WebKit/WKWebView SQLite IndexedDB for thousands of songs.
+    const [existingSetlists, existingSongs] = await Promise.all([
+      cifraDb.setlists.toArray(),
+      cifraDb.songs.toArray(),
+    ]);
+    existingSetlists.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    existingSongs.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
 
     if (existingSetlists.length > 0 && existingSongs.length > 0) {
       return {
@@ -298,6 +304,37 @@ export async function saveSongToDb(song: SongDocument): Promise<void> {
   });
 }
 
+export async function saveSongsToDb(songs: SongDocument[]): Promise<void> {
+  if (!hasIndexedDb() || songs.length === 0) return;
+  return enqueueDbOp(async () => {
+    try {
+      // Chunked bulk writes: one transaction per 250 songs instead of one per song
+      for (let i = 0; i < songs.length; i += 250) {
+        await cifraDb.songs.bulkPut(songs.slice(i, i + 250));
+      }
+      const existing = await loadSyncStateFromDb();
+      let changed = Boolean(existing.isPristineDemo);
+      const nextTombstones = { ...(existing.tombstones ?? {}) };
+      for (const s of songs) {
+        if (nextTombstones[s.id]) {
+          delete nextTombstones[s.id];
+          changed = true;
+        }
+      }
+      if (changed) {
+        await cifraDb.syncMeta.put({
+          ...existing,
+          key: 'google_drive_sync',
+          isPristineDemo: false,
+          tombstones: nextTombstones,
+        });
+      }
+    } catch {
+      // Graceful no-op
+    }
+  });
+}
+
 export async function deleteSongFromDb(songId: string): Promise<void> {
   if (!hasIndexedDb()) return;
   return enqueueDbOp(async () => {
@@ -352,21 +389,24 @@ export async function replaceSyncedLibraryInDb(
   if (!hasIndexedDb()) return;
   return enqueueDbOp(async () => {
     try {
-      await cifraDb.transaction('rw', cifraDb.setlists, cifraDb.songs, cifraDb.audioFiles, async () => {
-        if (deletedSongIds.length > 0) {
-          await cifraDb.songs.bulkDelete(deletedSongIds);
-          await cifraDb.audioFiles.bulkDelete(deletedSongIds);
-        }
-        if (deletedSetlistIds.length > 0) {
-          await cifraDb.setlists.bulkDelete(deletedSetlistIds);
-        }
-        if (setlists.length > 0) {
-          await cifraDb.setlists.bulkPut(setlists);
-        }
-        if (songs.length > 0) {
-          await cifraDb.songs.bulkPut(songs);
-        }
-      });
+      if (deletedSongIds.length > 0 || deletedSetlistIds.length > 0 || setlists.length > 0) {
+        await cifraDb.transaction('rw', cifraDb.setlists, cifraDb.songs, cifraDb.audioFiles, async () => {
+          if (deletedSongIds.length > 0) {
+            await cifraDb.songs.bulkDelete(deletedSongIds);
+            await cifraDb.audioFiles.bulkDelete(deletedSongIds);
+          }
+          if (deletedSetlistIds.length > 0) {
+            await cifraDb.setlists.bulkDelete(deletedSetlistIds);
+          }
+          if (setlists.length > 0) {
+            await cifraDb.setlists.bulkPut(setlists);
+          }
+        });
+      }
+      // Write changed songs in bounded chunks so large initial downloads never lock IndexedDB
+      for (let i = 0; i < songs.length; i += 250) {
+        await cifraDb.songs.bulkPut(songs.slice(i, i + 250));
+      }
     } catch {
       // Graceful no-op
     }

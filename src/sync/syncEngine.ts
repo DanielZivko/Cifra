@@ -53,6 +53,9 @@ export interface SyncCycleResult {
   conflicts: SyncConflictInfo[];
   changedLocal: boolean;
   changedRemote: boolean;
+  /** Items that failed to sync (kept for the next cycle; progress of the others is saved). */
+  failedCount?: number;
+  firstError?: string;
 }
 
 /**
@@ -146,35 +149,111 @@ export function preserveLocalAudioOnMerge(
   return merged;
 }
 
-function canonicalStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalStringify(item)).join(',')}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(obj[k])}`).join(',')}}`;
-}
-
 /**
  * Fast, synchronous, deterministic 64-bit dual-hash fingerprint over canonical JSON.
- * Works identically across macOS/Windows/iOS/Android/Web and test environments.
+ * Streams characters directly into FNV/dual accumulators without allocating intermediate
+ * concatenated JSON strings — 100% bit-for-bit identical to canonicalStringify hashing,
+ * while being several times faster and GC-friendly for 4,000+ song libraries.
  */
 export function computeCanonicalHash(value: unknown): string {
-  const str = canonicalStringify(value);
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
-  for (let i = 0; i < str.length; i += 1) {
-    const c = str.charCodeAt(i);
+  let idx = 0;
+
+  const feedChar = (c: number) => {
     h1 ^= c;
     h1 = Math.imul(h1, 0x01000193);
-    h2 ^= c + (i & 0xff);
+    h2 ^= c + (idx & 0xff);
     h2 = Math.imul(h2, 0x85ebca6b);
-  }
+    idx += 1;
+  };
+
+  const feedStr = (s: string) => {
+    for (let i = 0; i < s.length; i += 1) {
+      const c = s.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= c + (idx & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b);
+      idx += 1;
+    }
+  };
+
+  const feedJsonString = (s: string) => {
+    // Fast-path: plain strings without quotes, backslashes, or control characters
+    let needsEscape = false;
+    for (let i = 0; i < s.length; i += 1) {
+      const c = s.charCodeAt(i);
+      if (c === 34 || c === 92 || c < 32 || (c >= 0xd800 && c <= 0xdfff)) {
+        needsEscape = true;
+        break;
+      }
+    }
+    if (!needsEscape) {
+      feedChar(34); // '"'
+      feedStr(s);
+      feedChar(34); // '"'
+      return;
+    }
+    feedStr(JSON.stringify(s));
+  };
+
+  const visit = (v: unknown): void => {
+    if (v === null) {
+      feedStr('null');
+      return;
+    }
+    const t = typeof v;
+    if (t === 'string') {
+      feedJsonString(v as string);
+      return;
+    }
+    if (t === 'number') {
+      feedStr(Number.isFinite(v as number) ? String(v) : 'null');
+      return;
+    }
+    if (t === 'boolean') {
+      feedStr(v ? 'true' : 'false');
+      return;
+    }
+    if (t !== 'object') {
+      // Matches Array.prototype.join behavior where undefined becomes ""
+      if (v !== undefined) {
+        const s = JSON.stringify(v);
+        if (s !== undefined) feedStr(s);
+      }
+      return;
+    }
+    if (Array.isArray(v)) {
+      feedChar(91); // '['
+      for (let i = 0; i < v.length; i += 1) {
+        if (i > 0) feedChar(44); // ','
+        visit(v[i]);
+      }
+      feedChar(93); // ']'
+      return;
+    }
+    const obj = v as Record<string, unknown>;
+    const rawKeys = Object.keys(obj);
+    const keys: string[] = [];
+    for (let i = 0; i < rawKeys.length; i += 1) {
+      const k = rawKeys[i];
+      if (obj[k] !== undefined) keys.push(k);
+    }
+    keys.sort();
+    feedChar(123); // '{'
+    for (let i = 0; i < keys.length; i += 1) {
+      if (i > 0) feedChar(44); // ','
+      const k = keys[i];
+      feedJsonString(k);
+      feedChar(58); // ':'
+      visit(obj[k]);
+    }
+    feedChar(125); // '}'
+  };
+
+  visit(value);
+
   const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
   const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
   return `h64:${hex1}${hex2}`;
@@ -371,7 +450,28 @@ function mergeIdenticalSongs(local: SongDocument, remote: SongDocument): SongDoc
   return base;
 }
 
+const songSyncHashCache = new WeakMap<
+  SongDocument,
+  { updatedAt: number; withRefs?: string; withoutRefs?: string }
+>();
+
 export function computeSongSyncHash(
+  song: SongDocument,
+  includeDriveAudioRefs = false,
+): string {
+  // Big libraries (thousands of songs) re-hash on every cycle: memoize per immutable object.
+  const cached = songSyncHashCache.get(song);
+  const stamp = song.updatedAt ?? 0;
+  const key = includeDriveAudioRefs ? 'withRefs' : 'withoutRefs';
+  if (cached && cached.updatedAt === stamp && cached[key]) return cached[key] as string;
+  const hash = computeSongSyncHashUncached(song, includeDriveAudioRefs);
+  const entry = cached && cached.updatedAt === stamp ? cached : { updatedAt: stamp };
+  entry[key] = hash;
+  songSyncHashCache.set(song, entry);
+  return hash;
+}
+
+function computeSongSyncHashUncached(
   song: SongDocument,
   includeDriveAudioRefs = false,
 ): string {
@@ -691,7 +791,13 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
 
   const songActions: SongAction[] = [];
 
+  let plannedSongsCount = 0;
   for (const id of allSongIds) {
+    plannedSongsCount += 1;
+    // Yield periodically on huge libraries so hashing thousands of songs never freezes UI input
+    if (plannedSongsCount % 200 === 0) {
+      await new Promise<void>((r) => setTimeout(r, 0));
+    }
     const local = localSongsMap.get(id);
     const remote = remoteManifest.songs[id];
     const base = baseSongs[id];
@@ -880,7 +986,13 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     return entry;
   };
 
-  await runWithConcurrency(songActions, 5, async (action) => {
+  const checkpointSongs: Record<string, DriveManifestEntry> = {};
+  let uploadsSinceCheckpoint = 0;
+  let failedCount = 0;
+  let firstError: string | undefined;
+  const failedTombstones: Record<string, SyncTombstone> = {};
+
+  const runSongAction = async (action: SongAction): Promise<void> => {
     if (action.kind === 'noop') {
       nextSyncedSongs[action.id] = {
         contentHash: action.remote.contentHash,
@@ -892,7 +1004,9 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     }
 
     if (action.kind === 'upload') {
-      await uploadSong(action.song, action.existingFileId);
+      const upEntry = await uploadSong(action.song, action.existingFileId);
+      checkpointSongs[action.id] = upEntry;
+      uploadsSinceCheckpoint += 1;
       tickProgress();
       return;
     }
@@ -1025,7 +1139,70 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
       changedRemote = true;
       tickProgress();
     }
-  });
+  };
+
+  const isCancelError = (err: unknown) =>
+    err instanceof Error && /cancelad/i.test(err.message);
+
+  // Failures of individual files never discard the progress of the others.
+  const runSongActionSafely = async (action: SongAction): Promise<boolean> => {
+    try {
+      await runSongAction(action);
+      return true;
+    } catch (err) {
+      if (isCancelError(err)) throw err;
+      failedCount += 1;
+      if (!firstError) firstError = err instanceof Error ? err.message : String(err);
+      // Keep the previous base so the next cycle retries instead of seeing a fake conflict.
+      const base = baseSongs[action.id];
+      if (base) nextSyncedSongs[action.id] = base;
+      if (action.kind === 'trash-remote') {
+        failedTombstones[action.id] = localTombstones[action.id] ?? {
+          id: action.id,
+          type: 'song',
+          deletedAt: action.deletedAt,
+          driveFileId: action.remote?.driveFileId,
+        };
+      }
+      tickProgress();
+      return false;
+    }
+  };
+
+  // Checkpoint: persist the Drive manifest every batch so an interrupted/failed cycle
+  // resumes where it stopped instead of re-uploading thousands of files from zero.
+  const writeCheckpoint = async () => {
+    if (uploadsSinceCheckpoint === 0) return;
+    uploadsSinceCheckpoint = 0;
+    manifestFileId = await storage.writeManifest(layout.rootFolderId, manifestFileId, {
+      schemaVersion: 1,
+      updatedAt: now,
+      songsFolderId: layout.songsFolderId,
+      setlistsFolderId: layout.setlistsFolderId,
+      songs: { ...remoteManifest.songs, ...checkpointSongs },
+      setlists: remoteManifest.setlists,
+    });
+  };
+
+  const SONG_BATCH_SIZE = 200;
+  for (let start = 0; start < songActions.length; start += SONG_BATCH_SIZE) {
+    const batch = songActions.slice(start, start + SONG_BATCH_SIZE);
+    const failedBefore = failedCount;
+    let lastBatchError: string | undefined;
+    await runWithConcurrency(batch, 6, async (action) => {
+      const ok = await runSongActionSafely(action);
+      if (!ok) lastBatchError = firstError;
+    });
+    // The last batch is followed by the final manifest write, so skip the redundant checkpoint.
+    if (start + SONG_BATCH_SIZE < songActions.length) await writeCheckpoint();
+    const batchFailed = failedCount - failedBefore;
+    const batchWork = batch.filter((a) => a.kind !== 'noop').length;
+    // Whole batch failed (offline / quota exhausted): stop early; progress is already saved.
+    if (batchWork >= 5 && batchFailed >= batchWork) {
+      await writeCheckpoint();
+      throw new Error(lastBatchError || 'Falha ao comunicar com o Google Drive.');
+    }
+  }
 
   // ---- 4. Execute Setlist Actions (max 5 parallel requests) ----
   const uploadSetlist = async (
@@ -1195,7 +1372,7 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     lastSyncedAt: now,
     syncedSongs: nextSyncedSongs,
     syncedSetlists: nextSyncedSetlists,
-    tombstones: {},
+    tombstones: failedTombstones,
     isPristineDemo: false,
   };
 
@@ -1212,6 +1389,8 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     conflicts,
     changedLocal,
     changedRemote,
+    failedCount,
+    firstError,
   };
 }
 

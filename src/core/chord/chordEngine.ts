@@ -886,7 +886,17 @@ function scoreChordInMajorField(chord: ExtractedChord, fieldRoot: number): numbe
  *  2. Tonic count: Major tonic (e.g. C) vs relative minor tonic (e.g. Am)
  * Defaults to C major ('C') for empty charts.
  */
+const detectSongKeyCache = new WeakMap<Measure[], ParsedKeyInfo>();
+
 export function detectSongKey(measures: Measure[]): ParsedKeyInfo {
+  const cached = detectSongKeyCache.get(measures);
+  if (cached) return cached;
+  const computed = detectSongKeyUncached(measures);
+  detectSongKeyCache.set(measures, computed);
+  return computed;
+}
+
+function detectSongKeyUncached(measures: Measure[]): ParsedKeyInfo {
   const chords = extractChordsFromMeasures(measures);
   if (chords.length === 0) {
     return { semitone: 0, label: 'C', isMinor: false, preferFlat: false };
@@ -993,16 +1003,33 @@ export function detectSongKey(measures: Measure[]): ParsedKeyInfo {
   };
 }
 
+const writtenKeyCache = new WeakMap<
+  Pick<SongDocument, 'meta' | 'measures'>,
+  {
+    rawKey: string | undefined;
+    measures: Measure[];
+    result: ParsedKeyInfo & { isAuto: boolean };
+  }
+>();
+
 /**
  * Resolves the written key of a song: manual `meta.key` if set, otherwise auto-detected (or 'C' if empty).
+ * Memoized per immutable SongDocument reference (validated against `meta.key` and `measures` ref).
  */
 export function getSongWrittenKey(
   song: Pick<SongDocument, 'meta' | 'measures'>,
 ): ParsedKeyInfo & { isAuto: boolean } {
-  if (song.meta.key && song.meta.key.trim()) {
-    return { ...parseKeyLabel(song.meta.key), isAuto: false };
+  const rawKey = song.meta.key;
+  const cached = writtenKeyCache.get(song);
+  if (cached && cached.rawKey === rawKey && cached.measures === song.measures) {
+    return cached.result;
   }
-  return { ...detectSongKey(song.measures), isAuto: true };
+  const result: ParsedKeyInfo & { isAuto: boolean } =
+    rawKey && rawKey.trim()
+      ? { ...parseKeyLabel(rawKey), isAuto: false }
+      : { ...detectSongKey(song.measures), isAuto: true };
+  writtenKeyCache.set(song, { rawKey, measures: song.measures, result });
+  return result;
 }
 
 /**

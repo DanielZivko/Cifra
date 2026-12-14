@@ -6,6 +6,57 @@ import { computeMusicalContentHashIgnoringVersion } from '../../sync/syncEngine'
 
 export type SongAudioStatus = 'synced' | 'has-audio' | 'none';
 
+/** Shared Intl.Collator instances — 10-50x faster than repeated `str.localeCompare(other, locale)` in WebKit/JSC */
+export const PT_BR_COLLATOR = new Intl.Collator('pt-BR', { sensitivity: 'base' });
+export const EN_COLLATOR = new Intl.Collator('en');
+
+export interface SongIndexMeta {
+  normTitle: string;
+  titleForSort: string;
+  lowerTitle: string;
+  lowerComposer: string;
+  lowerGenre: string;
+  lowerVersion: string;
+  artistLabel: string;
+  artistKey: string;
+  genreLabel: string;
+  genreKey: string;
+  audioStatus: SongAudioStatus;
+}
+
+const songIndexMetaCache = new WeakMap<SongDocument, SongIndexMeta>();
+
+/**
+ * Returns memoized lightweight search/filter/sort metadata for an immutable SongDocument.
+ * Eliminates repeated NFKD Unicode normalization and lowercasing across 4,000+ songs.
+ * Written key is resolved lazily via WeakMap-cached `getSongWrittenKey(song)` only where needed.
+ */
+export function getSongIndexMeta(song: SongDocument): SongIndexMeta {
+  const cached = songIndexMetaCache.get(song);
+  if (cached) return cached;
+
+  const title = song.meta.title || '';
+  const composer = (song.meta.composer || '').trim();
+  const genre = (song.meta.genre || '').trim();
+  const version = song.meta.version || '';
+
+  const meta: SongIndexMeta = {
+    normTitle: normalizeSongTitleKey(title),
+    titleForSort: title,
+    lowerTitle: title.toLowerCase(),
+    lowerComposer: composer.toLowerCase(),
+    lowerGenre: genre.toLowerCase(),
+    lowerVersion: version.toLowerCase(),
+    artistLabel: composer,
+    artistKey: composer.toLowerCase(),
+    genreLabel: genre,
+    genreKey: genre.toLowerCase(),
+    audioStatus: getSongAudioStatus(song),
+  };
+  songIndexMetaCache.set(song, meta);
+  return meta;
+}
+
 /** Formats a setlist for sharing on WhatsApp / messaging apps: "1. Título [Tom]" */
 export function formatSetlistAsWhatsAppText(
   setlist: Setlist,
@@ -151,7 +202,7 @@ export function buildDuplicateVersionGroups(
   groups.sort((a, b) => {
     if (a.allIdentical !== b.allIdentical) return a.allIdentical ? -1 : 1;
     if (a.hasAnyIdenticalPair !== b.hasAnyIdenticalPair) return a.hasAnyIdenticalPair ? -1 : 1;
-    return a.title.localeCompare(b.title, 'pt-BR', { sensitivity: 'base' });
+    return PT_BR_COLLATOR.compare(a.title, b.title);
   });
 
   return groups;

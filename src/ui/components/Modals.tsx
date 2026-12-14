@@ -220,6 +220,13 @@ export const PatternCompactorModal: React.FC = () => {
 /** Global Command Palette (Ctrl/Cmd + K) */
 export const CommandPaletteModal: React.FC = () => {
   const open = useCifraStore((s) => s.commandPaletteOpen);
+  if (!open) return null;
+  return <CommandPaletteModalInner />;
+};
+
+const MAX_COMMAND_PALETTE_RESULTS = 60;
+
+const CommandPaletteModalInner: React.FC = () => {
   const setOpen = useCifraStore((s) => s.setCommandPaletteOpen);
   const songs = useCifraStore((s) => s.songs);
   const selectSong = useCifraStore((s) => s.selectSong);
@@ -239,13 +246,10 @@ export const CommandPaletteModal: React.FC = () => {
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setQ('');
-      setTimeout(() => inputRef.current?.focus(), 20);
-    }
-  }, [open]);
-
-  if (!open) return null;
+    setQ('');
+    const t = setTimeout(() => inputRef.current?.focus(), 20);
+    return () => clearTimeout(t);
+  }, []);
 
   const actions = [
     {
@@ -400,7 +404,7 @@ export const CommandPaletteModal: React.FC = () => {
         </div>
 
         <div className="max-h-72 overflow-y-auto p-1.5">
-          {filtered.map((item) => (
+          {filtered.slice(0, MAX_COMMAND_PALETTE_RESULTS).map((item) => (
             <button
               key={item.id}
               type="button"
@@ -414,6 +418,11 @@ export const CommandPaletteModal: React.FC = () => {
               <span className="text-[10px] opacity-70">{item.hint}</span>
             </button>
           ))}
+          {filtered.length > MAX_COMMAND_PALETTE_RESULTS && (
+            <div className="px-3 py-1.5 text-center text-[10.5px] text-neutral-400">
+              Mostrando {MAX_COMMAND_PALETTE_RESULTS} de {filtered.length} resultados — digite para filtrar
+            </div>
+          )}
         </div>
       </div>
     </div>

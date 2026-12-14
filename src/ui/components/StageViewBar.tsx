@@ -80,16 +80,22 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
     [songs, activeSongId],
   );
 
-  const setlistSongs = useMemo(() => {
+  const { totalSongsInScope, currentPosInSetlist } = useMemo(() => {
     const sl = activeSetlistId ? setlists.find((item) => item.id === activeSetlistId) : undefined;
+    if (sl?.entries && sl.entries.length > 0) {
+      const idx = sl.entries.findIndex((e) => e.songId === song.id);
+      return {
+        totalSongsInScope: sl.entries.length,
+        currentPosInSetlist: Math.max(0, idx),
+      };
+    }
     const list = sl ? getSetlistEntries(sl, songs).map((e) => e.song) : songs;
-    return list.length > 0 ? list : songs;
-  }, [songs, setlists, activeSetlistId]);
-
-  const currentPosInSetlist = useMemo(
-    () => Math.max(0, setlistSongs.findIndex((s) => s.id === song.id)),
-    [setlistSongs, song.id],
-  );
+    const safeList = list.length > 0 ? list : songs;
+    return {
+      totalSongsInScope: safeList.length,
+      currentPosInSetlist: Math.max(0, safeList.findIndex((s) => s.id === song.id)),
+    };
+  }, [songs, setlists, activeSetlistId, song.id]);
 
   const baseKey = useMemo(() => getSongWrittenKey(song), [song]);
   const effectiveSemitone = (((baseKey.semitone + stageTransposeSemitones) % 12) + 12) % 12;
@@ -132,7 +138,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
     handleSelectTargetSemitone(nextSemitone);
   };
 
-  const hasMultipleSongs = setlistSongs.length > 1;
+  const hasMultipleSongs = totalSongsInScope > 1;
 
   return (
     <header
@@ -273,7 +279,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
               {song.meta.title || 'Sem Título'}
             </div>
             <div className="text-[10px] leading-tight text-neutral-400 tabular-nums">
-              {currentPosInSetlist + 1} / {setlistSongs.length}
+              {currentPosInSetlist + 1} / {totalSongsInScope}
             </div>
           </div>
 

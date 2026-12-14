@@ -34,6 +34,11 @@ const HIGHLIGHT_OPTIONS: Array<{
 
 export const SettingsModal: React.FC = () => {
   const open = useSettingsStore((s) => s.settingsModalOpen);
+  if (!open) return null;
+  return <SettingsModalInner />;
+};
+
+const SettingsModalInner: React.FC = () => {
   const setOpen = useSettingsStore((s) => s.setSettingsModalOpen);
   const syncAudioWithDrive = useSettingsStore((s) => s.syncAudioWithDrive);
   const setSyncAudioWithDrive = useSettingsStore((s) => s.setSyncAudioWithDrive);
@@ -63,25 +68,18 @@ export const SettingsModal: React.FC = () => {
   const isBusy = Boolean(audioSyncProgress);
 
   useEffect(() => {
-    if (!open) {
-      setConfirmDisableOpen(false);
-      return;
-    }
     if (session) {
       void refreshDriveAudioUsage();
     }
-  }, [open, session, refreshDriveAudioUsage]);
+  }, [session, refreshDriveAudioUsage]);
 
   useEffect(() => {
-    if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, setOpen]);
-
-  if (!open) return null;
+  }, [setOpen]);
 
   const handleToggleAudioSync = () => {
     if (isBusy) return;

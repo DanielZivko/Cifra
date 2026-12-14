@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -47,11 +47,7 @@ import {
   type AllSongsAudioFilter,
   type AllSongsSortBy,
 } from '../../store/useSettingsStore';
-import {
-  getSongVersions,
-  normalizeSongTitleKey,
-  useCifraStore,
-} from '../../store/useCifraStore';
+import { useCifraStore } from '../../store/useCifraStore';
 import {
   computeKeyTransposition,
   getSongWrittenKey,
@@ -68,14 +64,20 @@ import {
   triggerDownload,
 } from '../../core/pdf/pdfExporter';
 import {
-  buildDuplicateVersionGroups,
   buildSongSetlistMap,
+  EN_COLLATOR,
   formatSetlistAsWhatsAppText,
   getSongAudioStatus,
+  getSongIndexMeta,
   partitionSetlistsForDisplay,
+  PT_BR_COLLATOR,
 } from '../../core/library/libraryUtils';
 
 const LIBRARY_DRAG_MIME = 'application/x-cifra-library-songs';
+const EMPTY_SONGS: SongDocument[] = [];
+const EMPTY_LAST_VIEWED: Record<string, number> = {};
+const ALL_SONGS_PAGE_SIZE = 100;
+const SETLIST_PAGE_SIZE = 100;
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
@@ -107,7 +109,7 @@ interface SidebarProps {
   resizable?: boolean;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
+export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true }) => {
   const setlists = useCifraStore((s) => s.setlists);
   const songs = useCifraStore((s) => s.songs);
   const activeSongId = useCifraStore((s) => s.activeSongId);
@@ -170,6 +172,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   const [searchActiveSetlistOnly, setSearchActiveSetlistOnly] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [extraFiltersOpen, setExtraFiltersOpen] = useState(false);
+  const [setlistVisibleCounts, setSetlistVisibleCounts] = useState<Record<string, number>>({});
+  const deferredAllQuery = useDeferredValue(allQuery);
+  const deferredSetlistQuery = useDeferredValue(setlistQuery);
 
   // Batch Selection Mode (works in both "Todas as músicas" and "Setlists", + Ctrl/Cmd+Click)
   const [selectionMode, setSelectionMode] = useState(false);
@@ -330,10 +335,12 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectionMode]);
 
-  // Prune deleted songs from active batch selections
+  // Prune deleted songs from active batch selections (skip O(N) Set build when nothing is selected)
   useEffect(() => {
+    if (selectedAllIds.length === 0 && !selectedSetlistScope) return;
     const validIds = new Set(songs.map((s) => s.id));
     setSelectedAllIds((prev) => {
+      if (prev.length === 0) return prev;
       const next = prev.filter((id) => validIds.has(id));
       return next.length === prev.length ? prev : next;
     });
@@ -346,7 +353,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
       if (nextIds.length === prev.songIds.length) return prev;
       return nextIds.length > 0 ? { ...prev, songIds: nextIds } : null;
     });
-  }, [songs, setlists]);
+  }, [songs, setlists, selectedAllIds.length, selectedSetlistScope]);
 
   useEffect(() => {
     if (!activeSetlistId) {
@@ -487,33 +494,75 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     setEditingVersionSongId(null);
   };
 
-  const normalizedAllQ = allQuery.trim().toLowerCase();
-  const normalizedSetlistQ = setlistQuery.trim().toLowerCase();
+  const normalizedAllQ = deferredAllQuery.trim().toLowerCase();
+  const normalizedSetlistQ = deferredSetlistQuery.trim().toLowerCase();
+  const showAllSongsPane = isExpanded || tab === 'all';
 
-  const matchesText = (s: SongDocument, q: string) =>
-    !q ||
-    s.meta.title.toLowerCase().includes(q) ||
-    s.meta.composer.toLowerCase().includes(q) ||
-    s.meta.genre.toLowerCase().includes(q) ||
-    (s.meta.version ?? '').toLowerCase().includes(q);
+  const matchesText = (s: SongDocument, q: string) => {
+    if (!q) return true;
+    const idx = getSongIndexMeta(s);
+    return (
+      idx.lowerTitle.includes(q) ||
+      idx.lowerComposer.includes(q) ||
+      idx.lowerGenre.includes(q) ||
+      idx.lowerVersion.includes(q)
+    );
+  };
+
+  // Single O(N) index built once per `songs` change: replaces O(N²) getSongVersions() scans
+  // and O(N) per-setlist Map rebuilds across 4,000+ song libraries!
+  const { songById, versionsByTitleKey, multiVersionTitleKeys, duplicateGroupCount } = useMemo(() => {
+    const byId = new Map<string, SongDocument>();
+    const byTitle = new Map<string, SongDocument[]>();
+    const multiKeys = new Set<string>();
+    for (const s of songs) {
+      byId.set(s.id, s);
+      const normTitle = getSongIndexMeta(s).normTitle;
+      if (!normTitle) continue;
+      let list = byTitle.get(normTitle);
+      if (!list) {
+        list = [s];
+        byTitle.set(normTitle, list);
+      } else {
+        list.push(s);
+        if (list.length === 2) multiKeys.add(normTitle);
+      }
+    }
+    return {
+      songById: byId,
+      versionsByTitleKey: byTitle,
+      multiVersionTitleKeys: multiKeys,
+      duplicateGroupCount: multiKeys.size,
+    };
+  }, [songs]);
 
   const songSetlistMap = useMemo(() => buildSongSetlistMap(setlists), [setlists]);
-
-  const duplicateGroups = useMemo(
-    () => buildDuplicateVersionGroups(songs, setlists),
-    [songs, setlists],
-  );
-  const multiVersionTitleKeys = useMemo(
-    () => new Set(duplicateGroups.map((g) => g.key)),
-    [duplicateGroups],
-  );
 
   const partitionedSetlists = useMemo(
     () => partitionSetlistsForDisplay(setlists),
     [setlists],
   );
 
+  // Reset per-setlist expanded page sizes when search query changes
+  useEffect(() => {
+    setSetlistVisibleCounts({});
+  }, [normalizedSetlistQ]);
+
+  const needFilterOptions =
+    showAllSongsPane &&
+    (extraFiltersOpen ||
+      Boolean(allSongsFilterArtist) ||
+      Boolean(allSongsFilterGenre) ||
+      Boolean(allSongsFilterKey));
+
   const { artistOptions, genreOptions, keyOptions } = useMemo(() => {
+    if (!needFilterOptions) {
+      return {
+        artistOptions: [{ value: '', label: 'Todos artistas' }],
+        genreOptions: [{ value: '', label: 'Todos estilos' }],
+        keyOptions: [{ value: '', label: 'Todos os tons' }],
+      };
+    }
     const artistMap = new Map<string, string>();
     const genreMap = new Map<string, string>();
     const keySet = new Set<string>();
@@ -521,20 +570,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     let hasEmptyGenre = false;
 
     for (const s of songs) {
-      const a = (s.meta.composer || '').trim();
-      if (!a) {
+      const idx = getSongIndexMeta(s);
+      if (!idx.artistLabel) {
         hasEmptyArtist = true;
-      } else {
-        const key = a.toLowerCase();
-        if (!artistMap.has(key)) artistMap.set(key, a);
+      } else if (!artistMap.has(idx.artistKey)) {
+        artistMap.set(idx.artistKey, idx.artistLabel);
       }
 
-      const g = (s.meta.genre || '').trim();
-      if (!g) {
+      if (!idx.genreLabel) {
         hasEmptyGenre = true;
-      } else {
-        const key = g.toLowerCase();
-        if (!genreMap.has(key)) genreMap.set(key, g);
+      } else if (!genreMap.has(idx.genreKey)) {
+        genreMap.set(idx.genreKey, idx.genreLabel);
       }
 
       const k = getSongWrittenKey(s).label;
@@ -542,17 +588,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     }
 
     const sortedArtists = Array.from(artistMap.entries())
-      .sort((a, b) => a[1].localeCompare(b[1], 'pt-BR'))
+      .sort((a, b) => PT_BR_COLLATOR.compare(a[1], b[1]))
       .map(([value, label]) => ({ value, label }));
     if (hasEmptyArtist) sortedArtists.push({ value: '__none__', label: 'Sem artista' });
 
     const sortedGenres = Array.from(genreMap.entries())
-      .sort((a, b) => a[1].localeCompare(b[1], 'pt-BR'))
+      .sort((a, b) => PT_BR_COLLATOR.compare(a[1], b[1]))
       .map(([value, label]) => ({ value, label }));
     if (hasEmptyGenre) sortedGenres.push({ value: '__none__', label: 'Sem estilo' });
 
     const sortedKeys = Array.from(keySet)
-      .sort((a, b) => a.localeCompare(b, 'en'))
+      .sort((a, b) => EN_COLLATOR.compare(a, b))
       .map((label) => ({ value: label, label }));
 
     return {
@@ -560,7 +606,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
       genreOptions: [{ value: '', label: 'Todos estilos' }, ...sortedGenres],
       keyOptions: [{ value: '', label: 'Todos os tons' }, ...sortedKeys],
     };
-  }, [songs]);
+  }, [songs, needFilterOptions]);
 
   const activeArtistFilter = useMemo(() => {
     if (!allSongsFilterArtist) return '';
@@ -587,24 +633,37 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
 
   const hasAnyAllSongsFilter = totalActiveFilterCount > 0;
 
+  // Only invalidate sorting on song clicks when actually sorting by "Última visualizada"
+  const effectiveLastViewed =
+    allSongsSortBy === 'lastViewed' ? lastViewedBySongId : EMPTY_LAST_VIEWED;
+
   const filteredAllSongs = useMemo(() => {
+    if (!showAllSongsPane) return EMPTY_SONGS;
     const dir = allSongsSortDir === 'desc' ? -1 : 1;
 
     const filtered = songs.filter((s) => {
-      if (!matchesText(s, normalizedAllQ)) return false;
+      const idx = getSongIndexMeta(s);
+      if (normalizedAllQ) {
+        if (
+          !idx.lowerTitle.includes(normalizedAllQ) &&
+          !idx.lowerComposer.includes(normalizedAllQ) &&
+          !idx.lowerGenre.includes(normalizedAllQ) &&
+          !idx.lowerVersion.includes(normalizedAllQ)
+        ) {
+          return false;
+        }
+      }
       if (activeArtistFilter) {
-        const artistKey = (s.meta.composer || '').trim().toLowerCase();
         if (activeArtistFilter === '__none__') {
-          if (artistKey !== '') return false;
-        } else if (artistKey !== activeArtistFilter) {
+          if (idx.artistKey !== '') return false;
+        } else if (idx.artistKey !== activeArtistFilter) {
           return false;
         }
       }
       if (activeGenreFilter) {
-        const genreKey = (s.meta.genre || '').trim().toLowerCase();
         if (activeGenreFilter === '__none__') {
-          if (genreKey !== '') return false;
-        } else if (genreKey !== activeGenreFilter) {
+          if (idx.genreKey !== '') return false;
+        } else if (idx.genreKey !== activeGenreFilter) {
           return false;
         }
       }
@@ -612,7 +671,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         if (getSongWrittenKey(s).label !== activeKeyFilter) return false;
       }
       if (allSongsFilterAudio) {
-        const st = getSongAudioStatus(s);
+        const st = idx.audioStatus;
         if (allSongsFilterAudio === 'has-audio' && st === 'none') return false;
         if (allSongsFilterAudio === 'synced' && st !== 'synced') return false;
         if (allSongsFilterAudio === 'no-audio' && st !== 'none') return false;
@@ -621,8 +680,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         if ((songSetlistMap.get(s.id)?.length ?? 0) > 0) return false;
       }
       if (allSongsFilterMultiVersion) {
-        const normKey = normalizeSongTitleKey(s.meta.title);
-        if (!normKey || !multiVersionTitleKeys.has(normKey)) return false;
+        if (!idx.normTitle || !multiVersionTitleKeys.has(idx.normTitle)) return false;
       }
       return true;
     });
@@ -635,7 +693,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         : null;
 
     return [...filtered].sort((a, b) => {
-      const titleCmp = (a.meta.title || '').localeCompare(b.meta.title || '', 'pt-BR');
+      const titleCmp = PT_BR_COLLATOR.compare(a.meta.title || '', b.meta.title || '');
 
       if (allSongsSortBy === 'alpha') {
         return titleCmp * dir;
@@ -654,8 +712,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
       }
 
       if (allSongsSortBy === 'lastViewed') {
-        const va = lastViewedBySongId[a.id] ?? 0;
-        const vb = lastViewedBySongId[b.id] ?? 0;
+        const va = effectiveLastViewed[a.id] ?? 0;
+        const vb = effectiveLastViewed[b.id] ?? 0;
         const hasA = va > 0;
         const hasB = vb > 0;
         if (!hasA && !hasB) return titleCmp;
@@ -674,8 +732,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
       if (ea !== eb) return (ea - eb) * dir;
       return titleCmp;
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    showAllSongsPane,
     songs,
     normalizedAllQ,
     activeArtistFilter,
@@ -688,15 +746,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     multiVersionTitleKeys,
     allSongsSortBy,
     allSongsSortDir,
-    lastViewedBySongId,
+    effectiveLastViewed,
   ]);
 
   // Group filteredAllSongs by normalized title preserving sort order
+  const [allVisibleGroupCount, setAllVisibleGroupCount] = useState(ALL_SONGS_PAGE_SIZE);
   const allSongsGroups = useMemo(() => {
+    if (!showAllSongsPane) return [];
     const groups: Array<{ key: string; title: string; items: SongDocument[] }> = [];
     const byKey = new Map<string, { key: string; title: string; items: SongDocument[] }>();
     for (const song of filteredAllSongs) {
-      const k = normalizeSongTitleKey(song.meta.title) || `__id_${song.id}`;
+      const k = getSongIndexMeta(song).normTitle || `__id_${song.id}`;
       let grp = byKey.get(k);
       if (!grp) {
         grp = { key: k, title: song.meta.title || 'Sem Título', items: [] };
@@ -706,7 +766,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
       grp.items.push(song);
     }
     return groups;
-  }, [filteredAllSongs]);
+  }, [filteredAllSongs, showAllSongsPane]);
+
+  // New filter/search result -> restart progressive rendering from the top
+  useEffect(() => {
+    setAllVisibleGroupCount(ALL_SONGS_PAGE_SIZE);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filteredAllSongs.length, filteredAllSongs[0]?.id]);
 
   // Flat visible order of song IDs in "Todas as músicas" for Shift+Click range selection & Select All
   const visibleAllSongIds = useMemo(
@@ -843,7 +909,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   };
 
   const handleExportSetlistPdf = async (sl: Setlist) => {
-    const entries = getSetlistEntries(sl, songs);
+    const entries = getSetlistEntries(sl, songs, songById);
     if (entries.length === 0) {
       showToast('Setlist vazia.');
       return;
@@ -868,7 +934,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   };
 
   const handleExportSetlistCifra = (sl: Setlist) => {
-    const entries = getSetlistEntries(sl, songs);
+    const entries = getSetlistEntries(sl, songs, songById);
     if (entries.length === 0) {
       showToast('Setlist vazia.');
       return;
@@ -1440,7 +1506,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
           )}
 
           {/* Review duplicate versions quick trigger when any multi-version group exists */}
-          {duplicateGroups.length > 0 && (
+          {duplicateGroupCount > 0 && (
             <button
               type="button"
               data-testid="open-duplicate-versions-btn"
@@ -1452,20 +1518,31 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
                 <span className="truncate">Revisar versões / duplicatas</span>
               </span>
               <span className="shrink-0 rounded-full bg-amber-400/20 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-300">
-                {duplicateGroups.length}
+                {duplicateGroupCount}
               </span>
             </button>
           )}
         </div>
 
         {/* Scrollable "Todas as músicas" list */}
-        <div className="min-h-0 flex-1 overflow-y-auto pr-0.5 space-y-1">
+        <div
+          className="min-h-0 flex-1 overflow-y-auto pr-0.5 space-y-1"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            if (
+              allVisibleGroupCount < allSongsGroups.length &&
+              el.scrollHeight - el.scrollTop - el.clientHeight < 600
+            ) {
+              setAllVisibleGroupCount((c) => c + ALL_SONGS_PAGE_SIZE);
+            }
+          }}
+        >
           {filteredAllSongs.length === 0 ? (
             <div className="px-2 py-4 text-center text-xs italic text-neutral-500">
               Nenhuma música encontrada
             </div>
           ) : (
-            allSongsGroups.map((group) => {
+            allSongsGroups.slice(0, allVisibleGroupCount).map((group) => {
               if (group.items.length === 1) {
                 const song = group.items[0];
                 const active = song.id === activeSongId && activeSetlistId === null;
@@ -1776,6 +1853,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
               );
             })
           )}
+          {allVisibleGroupCount < allSongsGroups.length && (
+            <button
+              type="button"
+              onClick={() => setAllVisibleGroupCount((c) => c + ALL_SONGS_PAGE_SIZE)}
+              className="mt-1 w-full rounded-lg bg-[#252525] px-2 py-1.5 text-center text-[11px] font-medium text-amber-300/90 ring-1 ring-white/8 hover:bg-amber-400/15 hover:text-amber-200 transition cursor-pointer"
+            >
+              Mostrar mais ({allSongsGroups.length - allVisibleGroupCount} restantes)
+            </button>
+          )}
         </div>
 
         {/* Batch selection action bar for "Todas as músicas" */}
@@ -1801,22 +1887,61 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     sl: Setlist,
     idxInBucket: number,
     bucketLen: number,
+    truncatedSetlistIds?: string[],
   ) => {
-    const allEntries = getSetlistEntries(sl, songs);
-    const titleMatchesQ =
-      normalizedSetlistQ.length > 0 && sl.name.toLowerCase().includes(normalizedSetlistQ);
-    const entries = allEntries
-      .map((item, origIdx) => ({ ...item, position: origIdx + 1, origIdx }))
-      .filter(({ song }) => titleMatchesQ || matchesText(song, normalizedSetlistQ));
+    const isCollapsed = Boolean(sl.collapsed) && !normalizedSetlistQ;
+    let totalEntryCount = 0;
+    let entries: Array<{
+      entry: NonNullable<Setlist['entries']>[number];
+      song: SongDocument;
+      position: number;
+      origIdx: number;
+    }> = [];
 
-    // When searching, hide setlists that have zero matching songs (unless title matched)
-    if (normalizedSetlistQ && entries.length === 0 && !titleMatchesQ) {
-      return null;
+    if (isCollapsed) {
+      // Fast O(entries) count without allocating entry objects when setlist is collapsed
+      if (sl.entries !== undefined) {
+        for (const e of sl.entries) {
+          if (songById.has(e.songId)) totalEntryCount += 1;
+        }
+      } else {
+        totalEntryCount = getSetlistEntries(sl, songs, songById).length;
+      }
+    } else {
+      const allEntries = getSetlistEntries(sl, songs, songById);
+      totalEntryCount = allEntries.length;
+      const titleMatchesQ =
+        normalizedSetlistQ.length > 0 && sl.name.toLowerCase().includes(normalizedSetlistQ);
+      if (!normalizedSetlistQ || titleMatchesQ) {
+        entries = allEntries.map((item, origIdx) => ({
+          ...item,
+          position: origIdx + 1,
+          origIdx,
+        }));
+      } else {
+        for (let origIdx = 0; origIdx < allEntries.length; origIdx += 1) {
+          const item = allEntries[origIdx];
+          if (matchesText(item.song, normalizedSetlistQ)) {
+            entries.push({ ...item, position: origIdx + 1, origIdx });
+          }
+        }
+      }
+
+      // When searching, hide setlists that have zero matching songs (unless title matched)
+      if (normalizedSetlistQ && entries.length === 0 && !titleMatchesQ) {
+        return null;
+      }
     }
 
-    const isCollapsed = Boolean(sl.collapsed) && !normalizedSetlistQ;
-    const canReorder = !normalizedSetlistQ && !selectionMode && allEntries.length > 1;
-    const visibleIdsInSetlist = entries.map((e) => e.song.id);
+    const canReorder = !normalizedSetlistQ && !selectionMode && totalEntryCount > 1;
+    const visibleLimit = setlistVisibleCounts[sl.id] ?? SETLIST_PAGE_SIZE;
+    const visibleEntries =
+      !isCollapsed && entries.length > visibleLimit ? entries.slice(0, visibleLimit) : entries;
+    const hasMoreEntries = !isCollapsed && entries.length > visibleEntries.length;
+    if (hasMoreEntries && truncatedSetlistIds) {
+      truncatedSetlistIds.push(sl.id);
+    }
+    const visibleIdsInSetlist = !isCollapsed && selectionMode ? entries.map((e) => e.song.id) : [];
     const isLibraryHeaderHover = libraryDropSetlistId === sl.id;
 
     const commitDrop = (fromIdx: number, targetIdx: number, pos: 'above' | 'below') => {
@@ -2002,7 +2127,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
               )}
               <span className="truncate">{sl.name}</span>
               <span className="shrink-0 text-[10px] font-normal text-neutral-500">
-                {allEntries.length}
+                {totalEntryCount}
               </span>
             </button>
           )}
@@ -2052,14 +2177,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
                 {isLibraryHeaderHover ? 'Solte para adicionar aqui' : 'Nenhuma música'}
               </div>
             ) : (
-              entries.map(({ entry, song, position, origIdx }) => {
+              visibleEntries.map(({ entry, song, position, origIdx }) => {
                 const active = song.id === activeSongId && activeSetlistId === sl.id;
                 const isSelectedInThisSl =
                   selectedSetlistScope?.setlistId === sl.id && selectedSetlistIdSet.has(song.id);
                 const written = getSongWrittenKey(song);
                 const hasOverride =
                   Boolean(entry.targetKey) && entry.targetKey !== written.label;
-                const songVersions = getSongVersions(songs, song.meta.title);
+                const normTitle = getSongIndexMeta(song).normTitle;
+                const songVersions = (normTitle ? versionsByTitleKey.get(normTitle) : undefined) ?? EMPTY_SONGS;
                 const hasMultipleVersions = songVersions.length > 1;
                 const isDragging =
                   dragState?.setlistId === sl.id && dragState.fromIdx === origIdx;
@@ -2097,7 +2223,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
                     setlist: sl,
                     song,
                     origIdx,
-                    totalCount: allEntries.length,
+                    totalCount: totalEntryCount,
                     canReorder,
                     writtenLabel: written.label,
                     isMinor: written.isMinor,
@@ -2468,6 +2594,20 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
                 );
               })
             )}
+            {hasMoreEntries && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSetlistVisibleCounts((prev) => ({
+                    ...prev,
+                    [sl.id]: (prev[sl.id] ?? SETLIST_PAGE_SIZE) + SETLIST_PAGE_SIZE,
+                  }))
+                }
+                className="mt-1 w-full rounded-lg bg-[#252525] px-2 py-1.5 text-center text-[11px] font-medium text-amber-300/90 ring-1 ring-white/8 hover:bg-amber-400/15 hover:text-amber-200 transition cursor-pointer"
+              >
+                Mostrar mais ({entries.length - visibleEntries.length} restantes)
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -2488,24 +2628,37 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     const activeToRender = filterByScope(partitionedSetlists.active);
     const archivedToRender = filterByScope(partitionedSetlists.archived);
 
+    const archivedIsExpanded = archivedOpen || Boolean(normalizedSetlistQ);
+    const truncatedSetlistIds: string[] = [];
+
     const renderedPinned = pinnedToRender
-      .map((sl, i) => renderSetlistSection(sl, i, partitionedSetlists.pinned.length))
+      .map((sl, i) =>
+        renderSetlistSection(sl, i, partitionedSetlists.pinned.length, truncatedSetlistIds),
+      )
       .filter(Boolean);
     const renderedActive = activeToRender
-      .map((sl, i) => renderSetlistSection(sl, i, partitionedSetlists.active.length))
+      .map((sl, i) =>
+        renderSetlistSection(sl, i, partitionedSetlists.active.length, truncatedSetlistIds),
+      )
       .filter(Boolean);
-    const renderedArchived = archivedToRender
-      .map((sl, i) => renderSetlistSection(sl, i, partitionedSetlists.archived.length))
-      .filter(Boolean);
+    const renderedArchived = archivedIsExpanded
+      ? archivedToRender
+          .map((sl, i) =>
+            renderSetlistSection(sl, i, partitionedSetlists.archived.length, truncatedSetlistIds),
+          )
+          .filter(Boolean)
+      : [];
 
     const totalVisibleSections =
-      renderedPinned.length + renderedActive.length + renderedArchived.length;
+      renderedPinned.length +
+      renderedActive.length +
+      (archivedIsExpanded ? renderedArchived.length : archivedToRender.length);
 
     const selectedSlObj = selectedSetlistScope
       ? setlists.find((sl) => sl.id === selectedSetlistScope.setlistId) ?? null
       : null;
     const selectedSlVisibleIds = selectedSlObj
-      ? getSetlistEntries(selectedSlObj, songs)
+      ? getSetlistEntries(selectedSlObj, songs, songById)
           .filter(({ song }) => matchesText(song, normalizedSetlistQ))
           .map(({ song }) => song.id)
       : [];
@@ -2513,7 +2666,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     const showArchivedSection = archivedToRender.length > 0 && (
       !normalizedSetlistQ || renderedArchived.length > 0
     );
-    const archivedIsExpanded = archivedOpen || Boolean(normalizedSetlistQ);
 
     return (
       <div
@@ -2580,6 +2732,17 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
 
         <div
           ref={setlistsScrollRef}
+          onScroll={(e) => {
+            if (truncatedSetlistIds.length === 0) return;
+            const el = e.currentTarget;
+            if (el.scrollHeight - el.scrollTop - el.clientHeight < 600) {
+              const targetId = truncatedSetlistIds[truncatedSetlistIds.length - 1];
+              setSetlistVisibleCounts((prev) => ({
+                ...prev,
+                [targetId]: (prev[targetId] ?? SETLIST_PAGE_SIZE) + SETLIST_PAGE_SIZE,
+              }));
+            }
+          }}
           className="min-h-0 flex-1 overflow-y-auto pr-0.5 space-y-2.5"
         >
           {totalVisibleSections === 0 ? (
@@ -3493,4 +3656,4 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
       )}
     </aside>
   );
-};
+});

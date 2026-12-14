@@ -322,17 +322,19 @@ export function normalizeLibrarySetlists(setlists: Setlist[], songs: SongDocumen
 
 /**
  * Resolves ordered SongDocuments paired with their SetlistEntry for a given Setlist.
+ * Accepts an optional prebuilt `songMap` to avoid O(N) Map reconstruction when called repeatedly.
  */
 export function getSetlistEntries(
   setlist: Setlist | undefined,
   songs: SongDocument[],
+  songMap?: ReadonlyMap<string, SongDocument>,
 ): Array<{ entry: SetlistEntry; song: SongDocument }> {
   if (!setlist) return [];
-  const songMap = new Map(songs.map((s) => [s.id, s]));
   if (setlist.entries !== undefined) {
+    const map = songMap ?? new Map(songs.map((s) => [s.id, s]));
     const out: Array<{ entry: SetlistEntry; song: SongDocument }> = [];
     for (const entry of setlist.entries) {
-      const song = songMap.get(entry.songId);
+      const song = map.get(entry.songId);
       if (song) out.push({ entry, song });
     }
     return out;

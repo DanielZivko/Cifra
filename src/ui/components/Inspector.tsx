@@ -4,7 +4,6 @@ import { useCifraStore } from '../../store/useCifraStore';
 import {
   GENRE_TEMPLATES,
   getMeasureLineBreakState,
-  getSetlistEntries,
 } from '../../core/model/defaults';
 import {
   detectSongKey,
@@ -101,11 +100,8 @@ export const Inspector: React.FC = () => {
     [setlists, activeSetlistId],
   );
   const activePlaylistEntry = useMemo(
-    () =>
-      activeSetlist
-        ? getSetlistEntries(activeSetlist, songs).find((e) => e.song.id === song.id)?.entry
-        : undefined,
-    [activeSetlist, songs, song.id],
+    () => activeSetlist?.entries?.find((e) => e.songId === song.id),
+    [activeSetlist, song.id],
   );
   const [keyChangeMode, setKeyChangeMode] = useState<'nominal' | 'transpose'>('transpose');
 

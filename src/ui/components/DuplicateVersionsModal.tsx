@@ -32,6 +32,11 @@ function formatShortDate(epochMs: number | undefined): string {
 
 export const DuplicateVersionsModal: React.FC = () => {
   const open = useCifraStore((s) => s.duplicateModalOpen);
+  if (!open) return null;
+  return <DuplicateVersionsModalInner />;
+};
+
+const DuplicateVersionsModalInner: React.FC = () => {
   const setOpen = useCifraStore((s) => s.setDuplicateModalOpen);
   const songs = useCifraStore((s) => s.songs);
   const setlists = useCifraStore((s) => s.setlists);
@@ -47,16 +52,14 @@ export const DuplicateVersionsModal: React.FC = () => {
   } | null>(null);
 
   const groups = useMemo(
-    () => (open ? buildDuplicateVersionGroups(songs, setlists) : []),
-    [open, songs, setlists],
+    () => buildDuplicateVersionGroups(songs, setlists),
+    [songs, setlists],
   );
 
   const identicalGroups = useMemo(
     () => groups.filter((g) => g.allIdentical),
     [groups],
   );
-
-  if (!open) return null;
 
   const handleCleanAllIdentical = () => {
     if (identicalGroups.length === 0) return;

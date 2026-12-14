@@ -74,6 +74,8 @@ interface GoogleSyncStoreState {
 }
 
 const DEBOUNCE_MS = 3000;
+// Inactivity limit: the timer restarts on every progress tick/checkpoint, so big libraries
+// (thousands of songs) can take as long as needed as long as they keep advancing.
 const SYNC_CYCLE_TIMEOUT_MS = 90_000;
 const DB_FLUSH_TIMEOUT_MS = 5_000;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -84,6 +86,7 @@ let applyingRemoteState = false;
 let activeSyncAbortController: AbortController | null = null;
 let activeSyncGeneration = 0;
 let localMutationSeq = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -149,7 +152,12 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
     });
 
     if (isNavigatorOnline()) {
-      void get().syncNow('boot');
+      // Defer initial boot sync briefly so startup UI renders and responds immediately
+      setTimeout(() => {
+        if (get().session && isNavigatorOnline()) {
+          void get().syncNow('boot');
+        }
+      }, 1500);
     }
   },
 
@@ -255,10 +263,17 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
     isSyncRunning = true;
     set({ status: 'syncing', error: null, progress: { phase: 'checking', done: 0, total: 1 } });
 
-    const watchdog = setTimeout(() => {
-      if (activeSyncGeneration !== gen) return;
-      controller?.abort();
-    }, SYNC_CYCLE_TIMEOUT_MS);
+    let stalled = false;
+    let watchdog: ReturnType<typeof setTimeout> = setTimeout(() => undefined, 0);
+    const armWatchdog = () => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        if (activeSyncGeneration !== gen) return;
+        stalled = true;
+        controller?.abort();
+      }, SYNC_CYCLE_TIMEOUT_MS);
+    };
+    armWatchdog();
 
     try {
       let activeSession = currentSession;
@@ -299,7 +314,7 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
       const snapshotSongs = cifraSnapshot.songs;
       const snapshotSetlists = cifraSnapshot.setlists;
 
-      const result = await withTimeout(
+      const result = await (
         runDriveSyncCycle({
           localSongs: snapshotSongs,
           localSetlists: snapshotSetlists,
@@ -310,11 +325,10 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
           // disabled (Android/Windows) compute the exact same song hash as devices with it enabled!
           includeDriveAudioRefs: true,
           onProgress: (progress) => {
+            armWatchdog();
             if (activeSyncGeneration === gen) set({ progress });
           },
-        }),
-        SYNC_CYCLE_TIMEOUT_MS,
-        'Sincronização demorou demais e foi interrompida. Tente novamente.',
+        })
       );
 
       if (activeSyncGeneration !== gen || controller?.signal.aborted) return;
@@ -348,9 +362,15 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
       });
 
       if (result.changedLocal) {
+        // Only write songs that were actually added/updated by remote sync instead of
+        // rewriting all 4,000+ unchanged songs into IndexedDB on every single sync!
+        const liveSongById = new Map(liveState.songs.map((s) => [s.id, s]));
+        const changedSongsToPersist = reconciled.songs.filter(
+          (s) => liveSongById.get(s.id) !== s,
+        );
         await replaceSyncedLibraryInDb(
           reconciled.setlists,
-          reconciled.songs,
+          changedSongsToPersist,
           reconciled.deletedSongIds,
           reconciled.deletedSetlistIds,
         );
@@ -371,16 +391,27 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
 
       // If more deletes/edits happened while this sync cycle was in flight, keep pendingChanges > 0
       // and ensure a follow-up sync runs cleanly (respecting any active debounce timer for rapid bursts).
-      if (hasRemainingLocalMutations && !debounceTimer) {
+      const failedCount = result.failedCount ?? 0;
+      if (failedCount > 0) {
+        // Partial success: progress is saved. Retry the leftovers later (no tight loop).
+        if (retryTimer) clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (get().session && isNavigatorOnline()) void get().syncNow('retry-failed');
+        }, 30_000);
+      } else if (hasRemainingLocalMutations && !debounceTimer) {
         syncQueued = true;
       }
 
       set((s) => ({
-        status: 'idle',
+        status: failedCount > 0 ? 'error' : 'idle',
         lastSyncedAt: committedSyncState.lastSyncedAt ?? Date.now(),
         rootFolderId: committedSyncState.rootFolderId ?? null,
         pendingChanges: hasRemainingLocalMutations ? Math.max(1, s.pendingChanges) : 0,
-        error: null,
+        error:
+          failedCount > 0
+            ? `${failedCount} música(s) não sincronizaram (${result.firstError ?? 'erro de rede'}). O restante foi salvo; nova tentativa automática em 30 s.`
+            : null,
         progress: null,
         lastConflicts: result.conflicts,
       }));
@@ -408,7 +439,11 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
       }
     } catch (err) {
       if (activeSyncGeneration !== gen) return;
-      const msg = err instanceof Error ? err.message : 'Erro ao sincronizar com Google Drive.';
+      const msg = stalled
+        ? 'Sincronização sem resposta por muito tempo e foi interrompida. O progresso já enviado foi salvo; tente novamente.'
+        : err instanceof Error
+          ? err.message
+          : 'Erro ao sincronizar com Google Drive.';
       set({
         status: isNavigatorOnline() ? 'error' : 'offline',
         error: msg,

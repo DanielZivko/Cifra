@@ -219,8 +219,19 @@ export class GoogleDriveClient implements DriveSyncStorage {
       return this.request(url, init, attempt, true, timeoutOverrideMs);
     }
 
-    if ((res.status === 429 || res.status >= 500) && attempt < 3) {
-      const delayMs = 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 180);
+    let rateLimited = res.status === 429 || res.status >= 500;
+    if (!rateLimited && res.status === 403) {
+      // Drive reports quota bursts as 403 userRateLimitExceeded / rateLimitExceeded
+      const peek = await res.clone().text().catch(() => '');
+      rateLimited = /ratelimit/i.test(peek);
+    }
+    if (rateLimited && attempt < 6) {
+      const retryAfterSec = Number(res.headers.get('Retry-After') ?? '');
+      const backoff = 500 * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
+      const delayMs = Math.min(
+        20_000,
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : backoff,
+      );
       await new Promise((r) => setTimeout(r, delayMs));
       return this.request(url, init, attempt + 1, refreshedAuth, timeoutOverrideMs);
     }
