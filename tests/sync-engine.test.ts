@@ -18,10 +18,15 @@ import {
   trashAllDriveAudioFiles,
 } from '../src/sync/audioDriveSync';
 import {
+  computeMusicalContentHashIgnoringVersion,
+  computeSetlistSyncHash,
   computeSongSyncHash,
+  parseSetlistFromDrive,
   parseSongFromDrive,
   preserveLocalAudioOnMerge,
+  reconcileSyncResultWithLiveState,
   runDriveSyncCycle,
+  serializeSetlistForDrive,
   stripLocalOnlyAudio,
 } from '../src/sync/syncEngine';
 import { getValidGoogleAccessToken, type GoogleAuthSession } from '../src/sync/googleAuth';
@@ -847,5 +852,164 @@ describe('Google Drive Sync Engine (Meu Drive/Cifra)', () => {
     });
     expect(devCSync.conflicts).toHaveLength(0);
     expect(devCSync.songs).toHaveLength(1);
+  });
+
+  it('syncs Setlist pinned & archived flags without churning legacy hashes and compares musical content ignoring version', () => {
+    const legacySl: Setlist = {
+      id: 'sl_1',
+      name: 'Show Sábado',
+      order: 0,
+      entries: [{ songId: 'song_a', targetKey: 'D' }],
+      updatedAt: 1000,
+    };
+    const explicitFalseSl: Setlist = {
+      ...legacySl,
+      pinned: false,
+      archived: false,
+    };
+    // Falsy defaults MUST produce the exact same hash as legacy setlists (zero false sync churn)
+    expect(computeSetlistSyncHash(explicitFalseSl)).toBe(computeSetlistSyncHash(legacySl));
+
+    // Pinned & archived round-trip cleanly through Drive JSON serialization
+    const pinnedSl: Setlist = { ...legacySl, pinned: true };
+    expect(computeSetlistSyncHash(pinnedSl)).not.toBe(computeSetlistSyncHash(legacySl));
+    const parsedPinned = parseSetlistFromDrive(serializeSetlistForDrive(pinnedSl));
+    expect(parsedPinned.pinned).toBe(true);
+    expect(parsedPinned.archived).toBeUndefined();
+
+    const archivedSl: Setlist = { ...legacySl, archived: true };
+    const parsedArchived = parseSetlistFromDrive(serializeSetlistForDrive(archivedSl));
+    expect(parsedArchived.archived).toBe(true);
+    expect(parsedArchived.pinned).toBeUndefined();
+
+    // Musical content hash ignoring meta.version detects identical vs different versions
+    const v1 = makeSong('s1', 'Verdade', 'Cmaj7', 1000);
+    v1.meta.version = 'Versão 1';
+    const v2 = makeSong('s2', 'Verdade', 'Cmaj7', 2000);
+    v2.meta.version = 'Conflito 10/12';
+    const vDiff = makeSong('s3', 'Verdade', 'Dm7', 3000);
+    vDiff.meta.version = 'Arranjo B';
+
+    expect(computeMusicalContentHashIgnoringVersion(v1)).toBe(
+      computeMusicalContentHashIgnoringVersion(v2),
+    );
+    expect(computeMusicalContentHashIgnoringVersion(v1)).not.toBe(
+      computeMusicalContentHashIgnoringVersion(vDiff),
+    );
+  });
+
+  it('never resurrects songs deleted rapidly during an in-flight sync cycle or when a tombstone is missing on an unchanged base', async () => {
+    const drive = new MockGoogleDriveStorage();
+    const songA = makeSong('song_a', 'Música A', 'Cmaj7', 1000);
+    const songB = makeSong('song_b', 'Música B', 'Dm7', 1000);
+    const songC = makeSong('song_c', 'Música C', 'G7', 1000);
+    const songD = makeSong('song_d', 'Música D', 'Fmaj7', 1000);
+    const sl: Setlist = {
+      id: 'sl_1',
+      name: 'Repertório',
+      order: 0,
+      entries: [
+        { songId: 'song_a' },
+        { songId: 'song_b' },
+        { songId: 'song_c' },
+        { songId: 'song_d' },
+      ],
+      updatedAt: 1000,
+    };
+
+    // Initial sync: A, B, C, D all synced to Drive
+    const init = await runDriveSyncCycle({
+      localSongs: [songA, songB, songC, songD],
+      localSetlists: [sl],
+      syncState: createEmptySyncState(),
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 2000,
+    });
+    expect(init.songs).toHaveLength(4);
+
+    // Scenario 1: Cycle 1 starts after user deletes A (snapshot still has B, C, D).
+    // WHILE Cycle 1 is in flight, user rapidly deletes B & C, edits D, and adds E!
+    const snapshotSongs = [songB, songC, songD];
+    const snapshotSetlists: Setlist[] = [
+      { ...sl, entries: [{ songId: 'song_b' }, { songId: 'song_c' }, { songId: 'song_d' }], updatedAt: 3000 },
+    ];
+    const cycle1 = await runDriveSyncCycle({
+      localSongs: snapshotSongs,
+      localSetlists: snapshotSetlists,
+      syncState: {
+        ...init.nextSyncState,
+        tombstones: {
+          song_a: { id: 'song_a', type: 'song', deletedAt: 3000 },
+        },
+      },
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 3500,
+    });
+    expect(cycle1.trashedRemoteCount).toBe(1);
+
+    // Simulate live UI state after rapid user actions during Cycle 1:
+    // B & C deleted, D edited locally, E created locally, and tombstones for B & C preserved!
+    const liveSongD = makeSong('song_d', 'Música D Editada', 'Am7', 3400);
+    const liveSongE = makeSong('song_e', 'Música E Nova', 'E7', 3450);
+    const liveSetlist: Setlist = {
+      ...sl,
+      entries: [{ songId: 'song_d' }, { songId: 'song_e' }],
+      updatedAt: 3450,
+    };
+    const preservedTombstones = {
+      song_b: { id: 'song_b', type: 'song' as const, deletedAt: 3200 },
+      song_c: { id: 'song_c', type: 'song' as const, deletedAt: 3300 },
+    };
+
+    const reconciled = reconcileSyncResultWithLiveState({
+      snapshotSongs,
+      snapshotSetlists,
+      liveSongs: [liveSongD, liveSongE],
+      liveSetlists: [liveSetlist],
+      syncResult: cycle1,
+      preservedTombstones,
+    });
+
+    // B & C MUST NOT be resurrected; D's edit & E's creation MUST be preserved!
+    expect(reconciled.hasInFlightLocalChanges).toBe(true);
+    expect(reconciled.songs.map((s) => s.id)).toEqual(['song_d', 'song_e']);
+    expect(reconciled.songs.find((s) => s.id === 'song_d')?.meta.title).toBe('Música D Editada');
+    expect(reconciled.deletedSongIds).toContain('song_b');
+    expect(reconciled.deletedSongIds).toContain('song_c');
+    expect(reconciled.setlists[0].entries?.map((e) => e.songId)).toEqual(['song_d', 'song_e']);
+
+    // Follow-up Cycle 2 runs with preserved tombstones -> trashes B & C on Drive cleanly!
+    const cycle2 = await runDriveSyncCycle({
+      localSongs: reconciled.songs,
+      localSetlists: reconciled.setlists,
+      syncState: {
+        ...cycle1.nextSyncState,
+        tombstones: preservedTombstones,
+      },
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 4000,
+    });
+    expect(cycle2.songs.map((s) => s.id)).toEqual(['song_d', 'song_e']);
+    expect(cycle2.trashedRemoteCount).toBe(2);
+
+    // Scenario 2 (belt-and-suspenders): even if tombstone for D is somehow missing on next cycle,
+    // because `base` exists & remote D has NOT changed since `base`, D is trashed remotely instead of resurrected!
+    const cycle3WithoutTombstone = await runDriveSyncCycle({
+      localSongs: [liveSongE],
+      localSetlists: [{ ...liveSetlist, entries: [{ songId: 'song_e' }], updatedAt: 5000 }],
+      syncState: {
+        ...cycle2.nextSyncState,
+        tombstones: {}, // deliberately empty tombstone!
+      },
+      storage: drive,
+      accountEmail: 'musico@gmail.com',
+      now: 5000,
+    });
+    expect(cycle3WithoutTombstone.songs.map((s) => s.id)).toEqual(['song_e']);
+    expect(cycle3WithoutTombstone.trashedRemoteCount).toBe(1);
+    expect(cycle3WithoutTombstone.downloadedCount).toBe(0);
   });
 });

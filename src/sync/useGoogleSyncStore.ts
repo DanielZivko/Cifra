@@ -3,10 +3,11 @@ import { Capacitor } from '@capacitor/core';
 import { create } from 'zustand';
 import {
   clearSyncMetadataForLogout,
+  commitSyncCycleStateToDb,
   flushPendingDbWrites,
   loadSyncStateFromDb,
+  patchSyncFolderIdsInDb,
   replaceSyncedLibraryInDb,
-  saveSyncStateToDb,
 } from '../store/db';
 import type { Setlist, SongDocument } from '../core/model/types';
 import { useCifraStore } from '../store/useCifraStore';
@@ -21,6 +22,7 @@ import {
 } from './googleAuth';
 import { GoogleDriveClient } from './googleDriveClient';
 import {
+  reconcileSyncResultWithLiveState,
   runDriveSyncCycle,
   type SyncConflictInfo,
   type SyncProgress,
@@ -81,6 +83,7 @@ let syncQueued = false;
 let applyingRemoteState = false;
 let activeSyncAbortController: AbortController | null = null;
 let activeSyncGeneration = 0;
+let localMutationSeq = 0;
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -217,6 +220,7 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
     const { session } = get();
     if (!session) return;
 
+    localMutationSeq += 1;
     set((s) => ({
       pendingChanges: s.pendingChanges + 1,
       status: isNavigatorOnline() ? s.status : 'offline',
@@ -288,13 +292,17 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
       const driveClient = new GoogleDriveClient(getToken, undefined, {
         signal: controller?.signal,
       });
+      const startMutationSeq = localMutationSeq;
       const syncState = await loadSyncStateFromDb();
-      const cifraState = useCifraStore.getState();
+      const processedTombstones = { ...(syncState.tombstones ?? {}) };
+      const cifraSnapshot = useCifraStore.getState();
+      const snapshotSongs = cifraSnapshot.songs;
+      const snapshotSetlists = cifraSnapshot.setlists;
 
       const result = await withTimeout(
         runDriveSyncCycle({
-          localSongs: cifraState.songs,
-          localSetlists: cifraState.setlists,
+          localSongs: snapshotSongs,
+          localSetlists: snapshotSetlists,
           syncState,
           storage: driveClient,
           accountEmail: activeSession.user.email,
@@ -311,21 +319,44 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
 
       if (activeSyncGeneration !== gen || controller?.signal.aborted) return;
 
-      await saveSyncStateToDb({
-        ...result.nextSyncState,
-        audioFolderId: syncState.audioFolderId,
+      // Flush any IndexedDB deletes/saves triggered while Drive requests were in flight
+      // BEFORE merging tombstones and reconciling against live UI state!
+      await withTimeout(
+        flushPendingDbWrites(),
+        DB_FLUSH_TIMEOUT_MS,
+        'Tempo esgotado aguardando gravação local.',
+      ).catch(() => {});
+
+      if (activeSyncGeneration !== gen || controller?.signal.aborted) return;
+
+      const committedSyncState = await commitSyncCycleStateToDb(
+        {
+          ...result.nextSyncState,
+          audioFolderId: syncState.audioFolderId,
+        },
+        processedTombstones,
+      );
+
+      const liveState = useCifraStore.getState();
+      const reconciled = reconcileSyncResultWithLiveState({
+        snapshotSongs,
+        snapshotSetlists,
+        liveSongs: liveState.songs,
+        liveSetlists: liveState.setlists,
+        syncResult: result,
+        preservedTombstones: committedSyncState.tombstones,
       });
 
       if (result.changedLocal) {
         await replaceSyncedLibraryInDb(
-          result.setlists,
-          result.songs,
-          result.deletedSongIds,
-          result.deletedSetlistIds,
+          reconciled.setlists,
+          reconciled.songs,
+          reconciled.deletedSongIds,
+          reconciled.deletedSetlistIds,
         );
         applyingRemoteState = true;
         try {
-          useCifraStore.getState().applySyncedLibrary(result.setlists, result.songs);
+          useCifraStore.getState().applySyncedLibrary(reconciled.setlists, reconciled.songs);
         } finally {
           applyingRemoteState = false;
         }
@@ -333,15 +364,26 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
 
       if (activeSyncGeneration !== gen) return;
 
-      set({
+      const hasRemainingLocalMutations =
+        localMutationSeq !== startMutationSeq ||
+        reconciled.hasInFlightLocalChanges ||
+        Object.keys(committedSyncState.tombstones).length > 0;
+
+      // If more deletes/edits happened while this sync cycle was in flight, keep pendingChanges > 0
+      // and ensure a follow-up sync runs cleanly (respecting any active debounce timer for rapid bursts).
+      if (hasRemainingLocalMutations && !debounceTimer) {
+        syncQueued = true;
+      }
+
+      set((s) => ({
         status: 'idle',
-        lastSyncedAt: result.nextSyncState.lastSyncedAt ?? Date.now(),
-        rootFolderId: result.nextSyncState.rootFolderId ?? null,
-        pendingChanges: 0,
+        lastSyncedAt: committedSyncState.lastSyncedAt ?? Date.now(),
+        rootFolderId: committedSyncState.rootFolderId ?? null,
+        pendingChanges: hasRemainingLocalMutations ? Math.max(1, s.pendingChanges) : 0,
         error: null,
         progress: null,
         lastConflicts: result.conflicts,
-      });
+      }));
 
       if (result.conflicts.length > 0) {
         const msg =
@@ -430,8 +472,7 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
         onProgress: (p) => set({ audioSyncProgress: p }),
       });
 
-      await saveSyncStateToDb({
-        ...syncState,
+      await patchSyncFolderIdsInDb({
         rootFolderId: layout.rootFolderId,
         songsFolderId: layout.songsFolderId,
         setlistsFolderId: layout.setlistsFolderId,
@@ -583,7 +624,7 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
         syncState.audioFolderId,
       );
       if (audioFolderId && audioFolderId !== syncState.audioFolderId) {
-        await saveSyncStateToDb({ ...syncState, rootFolderId, audioFolderId });
+        await patchSyncFolderIdsInDb({ rootFolderId, audioFolderId });
       }
       set({ audioUsage: usage });
     } catch {
@@ -675,6 +716,8 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
           a.id !== b.id ||
           a.name !== b.name ||
           a.order !== b.order ||
+          Boolean(a.pinned) !== Boolean(b.pinned) ||
+          Boolean(a.archived) !== Boolean(b.archived) ||
           a.updatedAt !== b.updatedAt ||
           a.entries !== b.entries
         ) {

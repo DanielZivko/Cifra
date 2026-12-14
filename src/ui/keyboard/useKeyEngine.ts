@@ -134,17 +134,23 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
       if (e.key === 'F9') {
         e.preventDefault();
         if (store.syncMode === 'recording') {
-          store.setSyncMode('off');
+          const usedMeasureClicks = store.syncCheckpoints.length > 0;
           audioController?.pause();
           const taps = store.getActiveSong().audio?.syncMap?.timestampsMs.length ?? 0;
-          if (taps > 0) {
-            store.setPickingAnchor(true);
-            store.showToast(`${taps} batidas gravadas! Clique no compasso inicial para ancorar.`);
+          if (usedMeasureClicks && taps > 0) {
+            store.setSyncMode('active');
+            store.showToast(`${taps} pontos sincronizados nos compassos! Modo Sincronia ativo.`);
+          } else {
+            store.setSyncMode('off');
+            if (taps > 0) {
+              store.setPickingAnchor(true);
+              store.showToast(`${taps} batidas gravadas! Clique no compasso inicial para ancorar.`);
+            }
           }
         } else {
           store.setSyncMode('recording');
           audioController?.play();
-          store.showToast('Gravando sincronia: aperte "." a cada tempo! (Esc para parar)');
+          store.showToast('Sincronizando: clique nos compassos na folha (ou aperte ".")!');
         }
         return;
       }
@@ -176,12 +182,18 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         }
         if (e.key === 'Escape') {
           e.preventDefault();
-          store.setSyncMode('off');
+          const usedMeasureClicks = store.syncCheckpoints.length > 0;
           audioController?.pause();
           const taps = store.getActiveSong().audio?.syncMap?.timestampsMs.length ?? 0;
-          if (taps > 0) {
-            store.setPickingAnchor(true);
-            store.showToast(`${taps} batidas gravadas! Clique no compasso âncora na folha.`);
+          if (usedMeasureClicks && taps > 0) {
+            store.setSyncMode('active');
+            store.showToast(`${taps} pontos sincronizados nos compassos! Modo Sincronia ativo.`);
+          } else {
+            store.setSyncMode('off');
+            if (taps > 0) {
+              store.setPickingAnchor(true);
+              store.showToast(`${taps} batidas gravadas! Clique no compasso âncora na folha.`);
+            }
           }
           return;
         }

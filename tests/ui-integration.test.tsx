@@ -1840,6 +1840,11 @@ describe('Cifra App UI & KeyEngine integration', () => {
     const sidebar = filterBar.closest('aside')!;
     expect(filterBar).toBeTruthy();
 
+    // Artist & Style filters start collapsed inside the unified "Filtros" menu
+    expect(within(filterBar).queryByRole('button', { name: 'Filtrar por artista' })).toBeNull();
+    expect(within(filterBar).queryByRole('button', { name: 'Filtrar por estilo' })).toBeNull();
+    fireEvent.click(within(filterBar).getByTestId('all-songs-more-filters-btn'));
+
     // Filter by artist = Tom Jobim
     fireEvent.click(within(filterBar).getByRole('button', { name: 'Filtrar por artista' }));
     fireEvent.click(screen.getByRole('option', { name: 'Tom Jobim' }));
@@ -2322,5 +2327,525 @@ describe('Cifra App UI & KeyEngine integration', () => {
         downloadDriveAudioOnDemand: origDownloadOnDemand,
       });
     }
+  });
+
+  it('duplicates a song from "Todas as músicas" with the exact same title as an independent new version', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong(null, 'Samba de Duplicar', 'Samba');
+      st.setSlotText(0, 0, 'Cmaj7', false);
+    });
+
+    const originalSong = useCifraStore
+      .getState()
+      .songs.find((s) => s.meta.title === 'Samba de Duplicar')!;
+    expect(originalSong).toBeTruthy();
+
+    // Switch sidebar tab to "Todas as músicas"
+    fireEvent.click(screen.getByRole('tab', { name: /Todas as músicas/i }));
+
+    // Click "Duplicar música" button on the single-song row
+    const dupBtn = screen.getByTestId(`all-song-duplicate-btn-${originalSong.id}`);
+    fireEvent.click(dupBtn);
+
+    const stateAfterFirstDup = useCifraStore.getState();
+    const versionsAfterFirst = stateAfterFirstDup.songs.filter(
+      (s) => s.meta.title === 'Samba de Duplicar',
+    );
+    expect(versionsAfterFirst).toHaveLength(2);
+
+    const duplicated = versionsAfterFirst.find((s) => s.id !== originalSong.id)!;
+    expect(duplicated).toBeTruthy();
+    expect(duplicated.meta.title).toBe('Samba de Duplicar');
+    expect(duplicated.meta.version).toBe('Versão 2');
+    expect(duplicated.measures[0].slots[0].rawText).toBe('Cmaj7');
+    expect(stateAfterFirstDup.activeSongId).toBe(duplicated.id);
+
+    // Editing the duplicated version does NOT modify the original song
+    act(() => {
+      useCifraStore.getState().setSlotText(0, 0, 'Dm7', false);
+    });
+    const origAfterEdit = useCifraStore.getState().songs.find((s) => s.id === originalSong.id)!;
+    const dupAfterEdit = useCifraStore.getState().songs.find((s) => s.id === duplicated.id)!;
+    expect(origAfterEdit.measures[0].slots[0].rawText).toBe('Cmaj7');
+    expect(dupAfterEdit.measures[0].slots[0].rawText).toBe('Dm7');
+
+    // Both versions are grouped together in "Todas as músicas" and the duplicate button also works on grouped sub-items
+    const groupCard = screen.getByTestId('all-song-group-samba de duplicar');
+    expect(within(groupCard).getByText('2 versões')).toBeTruthy();
+    fireEvent.click(within(groupCard).getByTestId(`all-song-duplicate-btn-${duplicated.id}`));
+
+    const versionsAfterSecond = useCifraStore
+      .getState()
+      .songs.filter((s) => s.meta.title === 'Samba de Duplicar');
+    expect(versionsAfterSecond).toHaveLength(3);
+    expect(versionsAfterSecond.map((v) => v.meta.version)).toContain('Versão 3');
+  });
+
+  it('supports setlist tools: WhatsApp copy ("1. Title [Key]"), duplicate, pin, move up/down, archive/restore, and scoped search', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    const origClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    try {
+      render(<App />);
+
+      act(() => {
+        const st = useCifraStore.getState();
+        if (st.focusMode) st.toggleFocusMode();
+        st.addSetlist('Show Domingo');
+        const domId = useCifraStore
+          .getState()
+          .setlists.find((s) => s.name === 'Show Domingo')!.id;
+        st.addSong(domId, 'Verdade', 'Samba');
+        const verdadeId = useCifraStore.getState().activeSongId;
+        st.setPlaylistEntryKey(domId, verdadeId, 'D');
+        st.addSong(domId, 'Coisa de Pele', 'Samba');
+        st.updateMeta({ key: 'F' });
+      });
+
+      const domSl = useCifraStore
+        .getState()
+        .setlists.find((s) => s.name === 'Show Domingo')!;
+
+      // Copy WhatsApp text via setlist menu -> "1. Verdade [D]\n2. Coisa de Pele [F]"
+      fireEvent.click(screen.getByTestId(`setlist-menu-btn-${domSl.id}`));
+      fireEvent.click(screen.getByTestId('setlist-copy-whatsapp-btn'));
+      expect(writeTextMock).toHaveBeenCalledTimes(1);
+      const copiedText = writeTextMock.mock.calls[0][0] as string;
+      expect(copiedText).toContain('Show Domingo');
+      expect(copiedText).toContain('1. Verdade [D]');
+      expect(copiedText).toContain('2. Coisa de Pele [F]');
+
+      // Duplicate setlist -> preserves entries & targetKey
+      fireEvent.click(screen.getByTestId(`setlist-menu-btn-${domSl.id}`));
+      fireEvent.click(screen.getByTestId('setlist-duplicate-btn'));
+      const dupSl = useCifraStore
+        .getState()
+        .setlists.find((s) => s.name === 'Show Domingo (cópia)')!;
+      expect(dupSl).toBeTruthy();
+      expect(dupSl.entries?.length).toBe(2);
+      expect(dupSl.entries?.[0].targetKey).toBe('D');
+
+      // Pin "Show Domingo" -> pinned icon appears in pinned group
+      fireEvent.click(screen.getByTestId(`setlist-menu-btn-${domSl.id}`));
+      fireEvent.click(screen.getByTestId('setlist-pin-btn'));
+      expect(screen.getByTestId(`setlist-pinned-icon-${domSl.id}`)).toBeTruthy();
+
+      // Reorder active setlist via menu (move duplicate up above its immediate neighbor)
+      const neighborBeforeMove = useCifraStore
+        .getState()
+        .setlists.filter((s) => !s.pinned && !s.archived)
+        .sort((a, b) => a.order - b.order);
+      const neighborAboveId =
+        neighborBeforeMove[neighborBeforeMove.findIndex((s) => s.id === dupSl.id) - 1]!.id;
+      fireEvent.click(screen.getByTestId(`setlist-menu-btn-${dupSl.id}`));
+      const moveUpBtn = screen.queryByTestId('setlist-move-up-btn');
+      expect(moveUpBtn).toBeTruthy();
+      fireEvent.click(moveUpBtn!);
+      const reorderedDup = useCifraStore
+        .getState()
+        .setlists.find((s) => s.id === dupSl.id)!;
+      expect(reorderedDup.order).toBeLessThan(
+        useCifraStore.getState().setlists.find((s) => s.id === neighborAboveId)!.order,
+      );
+
+      // Archive duplicate setlist -> moves into collapsible "Arquivadas (1)" section
+      fireEvent.click(screen.getByTestId(`setlist-menu-btn-${dupSl.id}`));
+      fireEvent.click(screen.getByTestId('setlist-archive-btn'));
+      expect(screen.getByTestId('setlists-archived-section')).toBeTruthy();
+      expect(screen.getByText('Arquivadas (1)')).toBeTruthy();
+
+      // Search hides non-matching setlists, and scope toggle restricts to active setlist
+      const searchInput = screen.getByPlaceholderText('Buscar...');
+      fireEvent.change(searchInput, { target: { value: 'Coisa de Pele' } });
+      expect(screen.queryByTestId('setlist-header-setlist_1')).toBeNull();
+      expect(screen.getByTestId(`setlist-header-${domSl.id}`)).toBeTruthy();
+      fireEvent.change(searchInput, { target: { value: '' } });
+
+      fireEvent.click(screen.getByTestId('setlist-search-scope-toggle'));
+      expect(screen.queryByTestId('setlist-header-setlist_1')).toBeNull();
+      expect(screen.getByTestId(`setlist-header-${domSl.id}`)).toBeTruthy();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: origClipboard,
+        configurable: true,
+      });
+    }
+  });
+
+  it('supports batch selection mode (+ Ctrl/Cmd+Click) in both Todas as músicas and Setlists', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSetlist('Show Lote A');
+      st.addSetlist('Show Lote B');
+      st.addSong(null, 'Batch Alpha', 'Samba');
+      st.addSong(null, 'Batch Beta', 'Samba');
+    });
+
+    const st0 = useCifraStore.getState();
+    const slA = st0.setlists.find((s) => s.name === 'Show Lote A')!;
+    const slB = st0.setlists.find((s) => s.name === 'Show Lote B')!;
+    const songAlpha = st0.songs.find((s) => s.meta.title === 'Batch Alpha')!;
+    const songBeta = st0.songs.find((s) => s.meta.title === 'Batch Beta')!;
+
+    // Switch to Todas as músicas -> Ctrl+Click enters selection mode & selects 2 songs
+    fireEvent.click(screen.getByRole('tab', { name: /Todas as músicas/i }));
+    fireEvent.click(screen.getByTestId(`all-song-card-${songAlpha.id}`), { ctrlKey: true });
+    fireEvent.click(screen.getByTestId(`all-song-card-${songBeta.id}`));
+    expect(screen.getByTestId('batch-action-bar-all')).toBeTruthy();
+
+    // Add both selected songs to Show Lote A in one batch
+    fireEvent.click(screen.getByTestId('batch-add-to-setlist-btn'));
+    fireEvent.click(screen.getByTestId(`batch-target-setlist-${slA.id}`));
+
+    const slAAfterAdd = useCifraStore.getState().setlists.find((s) => s.id === slA.id)!;
+    expect(slAAfterAdd.entries?.map((e) => e.songId)).toEqual([songAlpha.id, songBeta.id]);
+
+    // Assign a custom key to Batch Alpha inside Show Lote A
+    act(() => {
+      useCifraStore.getState().setPlaylistEntryKey(slA.id, songAlpha.id, 'Eb');
+    });
+
+    // Switch to Setlists tab -> Ctrl+Click both songs in Show Lote A -> Move to Show Lote B preserving targetKey!
+    fireEvent.click(screen.getByRole('tab', { name: /Setlists/i }));
+    fireEvent.click(screen.getByTestId(`setlist-song-card-${slA.id}-${songAlpha.id}`), {
+      metaKey: true,
+    });
+    fireEvent.click(screen.getByTestId(`setlist-song-card-${slA.id}-${songBeta.id}`));
+    expect(screen.getByTestId('batch-action-bar-setlist')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('batch-move-to-setlist-btn'));
+    fireEvent.click(screen.getByTestId(`batch-target-setlist-${slB.id}`));
+
+    const slAAfterMove = useCifraStore.getState().setlists.find((s) => s.id === slA.id)!;
+    const slBAfterMove = useCifraStore.getState().setlists.find((s) => s.id === slB.id)!;
+    expect(slAAfterMove.entries).toHaveLength(0);
+    expect(slBAfterMove.entries?.map((e) => e.songId)).toEqual([songAlpha.id, songBeta.id]);
+    expect(slBAfterMove.entries?.[0].targetKey).toBe('Eb');
+  });
+
+  it('filters by Key, Audio/Sync, Orphan, Multi-version, shows card badges, renames versions inline, and merges duplicates safely', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong(null, 'Órfã Sincronizada', 'Samba');
+      st.updateMeta({ key: 'Ab' });
+      st.setAudioConfig({
+        sourceType: 'youtube',
+        url: 'https://youtu.be/abc12345678',
+        videoId: 'abc12345678',
+        syncMap: {
+          mode: 'per-bar',
+          anchorUnrolledIndex: 0,
+          anchorBeat: 1,
+          latencyOffsetMs: 0,
+          timestampsMs: [1000, 3000],
+        },
+      });
+      // Create a song with 2 identical versions, putting the 2nd version in setlist_1 with a targetKey
+      st.addSong(null, 'Música Duplicada Teste', 'Samba');
+      const v1Id = useCifraStore.getState().activeSongId;
+      st.setSlotText(0, 0, 'G7', false);
+      const v2 = st.duplicateSong(v1Id)!;
+      st.addSongToSetlist('setlist_1', v2.id);
+      st.setPlaylistEntryKey('setlist_1', v2.id, 'A');
+    });
+
+    const st = useCifraStore.getState();
+    const orphanSong = st.songs.find((s) => s.meta.title === 'Órfã Sincronizada')!;
+    const dupVersions = st.songs.filter((s) => s.meta.title === 'Música Duplicada Teste');
+    const [v1, v2] = dupVersions;
+
+    fireEvent.click(screen.getByRole('tab', { name: /Todas as músicas/i }));
+
+    // Card indicators: audio badge on Órfã Sincronizada, setlists badge on v2
+    expect(screen.getByTestId(`song-audio-badge-${orphanSong.id}`)).toBeTruthy();
+    expect(screen.getByTestId(`song-setlists-badge-${v2.id}`).textContent).toContain('1');
+
+    // Open collapsible extra filters drawer
+    fireEvent.click(screen.getByTestId('all-songs-more-filters-btn'));
+    expect(screen.getByTestId('all-songs-extra-filters-panel')).toBeTruthy();
+
+    // Filter by Key = Ab -> shows Órfã Sincronizada only in sidebar
+    const sidebar = screen.getByTestId('sidebar-panel');
+    fireEvent.click(screen.getByRole('button', { name: 'Filtrar por tom' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Ab' }));
+    expect(within(sidebar).getByText('Órfã Sincronizada')).toBeTruthy();
+    expect(within(sidebar).queryByText('Música Duplicada Teste')).toBeNull();
+    fireEvent.click(screen.getByTestId('all-songs-clear-filters-btn'));
+
+    // Filter by Sem setlist (orphan)
+    fireEvent.click(screen.getByTestId('filter-orphan-toggle'));
+    expect(within(sidebar).getByText('Órfã Sincronizada')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('all-songs-clear-filters-btn'));
+
+    // Filter by Múltiplas versões
+    fireEvent.click(screen.getByTestId('filter-multiversion-toggle'));
+    expect(within(sidebar).getByText('Música Duplicada Teste')).toBeTruthy();
+    expect(within(sidebar).queryByText('Órfã Sincronizada')).toBeNull();
+
+    // Inline version rename on v2
+    fireEvent.click(screen.getByTestId(`all-song-rename-version-btn-${v2.id}`));
+    const verInput = screen.getByTestId(`all-song-rename-version-input-${v2.id}`);
+    fireEvent.change(verInput, { target: { value: 'Ao Vivo 2026' } });
+    fireEvent.keyDown(verInput, { key: 'Enter' });
+    expect(
+      useCifraStore.getState().songs.find((s) => s.id === v2.id)?.meta.version,
+    ).toBe('Ao Vivo 2026');
+
+    // Open Duplicate Versions Modal -> keep v1 -> setlist_1 redirects from v2 to v1 preserving targetKey 'A'!
+    fireEvent.click(screen.getByTestId('open-duplicate-versions-btn'));
+    const modal = screen.getByTestId('duplicate-versions-modal');
+    expect(within(modal).getByText('Idênticas')).toBeTruthy();
+    fireEvent.click(within(modal).getByTestId(`duplicate-keep-btn-${v1.id}`));
+    fireEvent.click(within(modal).getByTestId(`duplicate-confirm-merge-${v1.id}`));
+
+    const afterMerge = useCifraStore.getState();
+    expect(afterMerge.songs.some((s) => s.id === v2.id)).toBe(false);
+    const sl1Entry = afterMerge.setlists
+      .find((s) => s.id === 'setlist_1')!
+      .entries?.find((e) => e.songId === v1.id);
+    expect(sl1Entry).toBeTruthy();
+    expect(sl1Entry?.targetKey).toBe('A');
+  });
+
+  it('expands sidebar to 2/3 dual-column mode (hiding Inspector in Editor) and allows dragging songs directly from Todas as músicas into a Setlist', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSetlist('Show Drag Destino');
+      st.addSong(null, 'Música Para Arrastar', 'Samba');
+    });
+
+    const st0 = useCifraStore.getState();
+    const targetSl = st0.setlists.find((s) => s.name === 'Show Drag Destino')!;
+    const dragSong = st0.songs.find((s) => s.meta.title === 'Música Para Arrastar')!;
+
+    // Inspector is visible before expanding
+    expect(screen.getByTestId('editor-inspector-panel')).toBeTruthy();
+    expect(screen.queryByTestId('sidebar-dual-pane')).toBeNull();
+
+    // Click Expand button -> 2/3 width dual-column mode, Inspector hidden, both panes visible simultaneously!
+    fireEvent.click(screen.getByTestId('sidebar-expand-btn'));
+    expect(screen.queryByTestId('editor-inspector-panel')).toBeNull();
+    expect(screen.getByTestId('editor-sidebar-panel').className).toContain('md:w-2/3');
+    expect(screen.getByTestId('sidebar-dual-pane')).toBeTruthy();
+    expect(screen.getByTestId('sidebar-pane-all')).toBeTruthy();
+    expect(screen.getByTestId('sidebar-pane-setlists')).toBeTruthy();
+
+    // Drag "Música Para Arrastar" from Todas as músicas column onto "Show Drag Destino" header!
+    const sourceCard = screen.getByTestId(`all-song-card-${dragSong.id}`);
+    const targetHeader = screen.getByTestId(`setlist-header-${targetSl.id}`).parentElement!;
+    const dataStore: Record<string, string> = {};
+    const dt = {
+      effectAllowed: 'copy',
+      dropEffect: 'copy',
+      types: ['application/x-cifra-library-songs'],
+      setData: (k: string, v: string) => {
+        dataStore[k] = v;
+      },
+      getData: (k: string) => dataStore[k] ?? '',
+    };
+
+    fireEvent.dragStart(sourceCard, { dataTransfer: dt });
+    fireEvent.dragOver(targetHeader, { dataTransfer: dt });
+    fireEvent.drop(targetHeader, { dataTransfer: dt });
+    fireEvent.dragEnd(sourceCard, { dataTransfer: dt });
+
+    const slAfterDrop = useCifraStore
+      .getState()
+      .setlists.find((s) => s.id === targetSl.id)!;
+    expect(slAfterDrop.entries?.map((e) => e.songId)).toContain(dragSong.id);
+
+    // Collapse back -> Inspector reappears cleanly
+    fireEvent.click(screen.getByTestId('sidebar-expand-btn'));
+    expect(screen.getByTestId('editor-inspector-panel')).toBeTruthy();
+    expect(screen.queryByTestId('sidebar-dual-pane')).toBeNull();
+  });
+
+  it('highlights form-section sync points in blue on the editor audio slider with hover popover', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong(null, 'Samba Forma Azul', 'Samba');
+      st.setCursor({ measureIndex: 0, slotIndex: 0 });
+      st.triggerSectionMarker('In');
+      st.setCursor({ measureIndex: 2, slotIndex: 0 });
+      st.triggerSectionMarker('A');
+      st.setAudioConfig({
+        sourceType: 'local',
+        url: 'azul.mp3',
+        localFileName: 'azul.mp3',
+        syncMap: {
+          mode: 'per-bar',
+          anchorUnrolledIndex: 0,
+          anchorBeat: 1,
+          latencyOffsetMs: 0,
+          timestampsMs: [1000, 3000, 5000, 7000],
+        },
+      });
+    });
+
+    // Apply loaded audio duration after useSongAudioLoader effect runs
+    act(() => {
+      useCifraStore.getState().updateAudioRuntime({ durationMs: 20000, currentTimeMs: 0, ready: true });
+    });
+
+    // Blue form ticks rendered for measure 0 (In) and measure 2 (A) only
+    const introTick = screen.getByTestId('sync-form-tick-0-1');
+    const secATick = screen.getByTestId('sync-form-tick-2-1');
+    expect(introTick.getAttribute('data-form-badge')).toBe('In');
+    expect(secATick.getAttribute('data-form-badge')).toBe('A');
+    expect(screen.queryByTestId('sync-form-tick-1-1')).toBeNull();
+
+    // Hovering blue tick shows discreet popover with section badge & readable label
+    expect(screen.queryByTestId('sync-form-popover-0-1')).toBeNull();
+    fireEvent.mouseEnter(introTick);
+    const popover = screen.getByTestId('sync-form-popover-0-1');
+    expect(popover.textContent).toContain('In');
+    expect(popover.textContent).toContain('Intro');
+    fireEvent.mouseLeave(introTick);
+    expect(screen.queryByTestId('sync-form-popover-0-1')).toBeNull();
+  });
+
+  it('shows 50% ghost measures on Play in sync recording, interpolates & materializes on measure clicks, estimates total bars, and removes ghosts on exit', () => {
+    let mockTimeMs = 1035;
+    const timeSpy = vi
+      .spyOn(CifraAudioController.prototype, 'getCurrentTimeMs')
+      .mockImplementation(() => mockTimeMs);
+
+    try {
+      render(<App />);
+
+      act(() => {
+        const st = useCifraStore.getState();
+        if (st.focusMode) st.toggleFocusMode();
+        st.addSong(null, 'Ghost Sync Test', 'MPB'); // 4/4, 8 real measures initially
+        st.setAudioConfig({
+          sourceType: 'local',
+          url: 'ghost.mp3',
+          localFileName: 'ghost.mp3',
+        });
+      });
+
+      const initialRealCount = useCifraStore.getState().getActiveSong().measures.length;
+      expect(initialRealCount).toBe(8);
+
+      // Enter recording mode and start Play -> ghost measures appear at 50% opacity filling 1 full page!
+      act(() => {
+        const st = useCifraStore.getState();
+        st.setSyncMode('recording');
+        st.updateAudioRuntime({ durationMs: 121_000, isPlaying: true, currentTimeMs: 1035, ready: true });
+      });
+
+      const ghostLayer = screen.getByTestId('ghost-measures-layer');
+      expect(ghostLayer.getAttribute('opacity')).toBe('0.5');
+
+      // Measure 0 is real, Measure 8 (bar 9) is a ghost measure!
+      const m0 = screen.getByTestId('sync-record-measure-0');
+      const m8 = screen.getByTestId('sync-record-measure-8');
+      expect(m0.getAttribute('data-ghost')).toBe('false');
+      expect(m8.getAttribute('data-ghost')).toBe('true');
+
+      // Click Measure 0 at t=1035ms (compensated 1000ms) -> 1st checkpoint
+      fireEvent.pointerDown(m0, { button: 0 });
+      expect(useCifraStore.getState().getActiveSong().audio?.syncMap?.timestampsMs).toEqual([1000]);
+
+      // Advance playback to 17035ms (16000ms later = 2000ms/bar across 8 bars) & click Ghost Measure 8!
+      mockTimeMs = 17035;
+      act(() => {
+        useCifraStore.getState().updateAudioRuntime({ durationMs: 121_000, currentTimeMs: 17035 });
+      });
+      fireEvent.pointerDown(screen.getByTestId('sync-record-measure-8'), { button: 0 });
+
+      const afterSecondClick = useCifraStore.getState();
+      const songAfter = afterSecondClick.getActiveSong();
+      // Measures 0..8 materialized into 9 real measures + 9 interpolated timestamps!
+      expect(songAfter.measures.length).toBe(9);
+      expect(songAfter.audio?.syncMap?.timestampsMs).toEqual([
+        1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000, 17000,
+      ]);
+      // Dynamic estimate from duration (121000 - 1000) / 2000 = 60 bars!
+      expect(afterSecondClick.syncGhostEstimatedTotal).toBe(60);
+      // Measure 8 is now real (not ghost), Measure 59 is rendered as ghost!
+      expect(screen.getByTestId('sync-record-measure-8').getAttribute('data-ghost')).toBe('false');
+      expect(screen.getByTestId('sync-record-measure-59').getAttribute('data-ghost')).toBe('true');
+
+      // Activating "Ancorar" while in recording mode automatically turns off "Sincroniza" & hides ghost measures!
+      fireEvent.click(screen.getByRole('button', { name: /Ancorar/i }));
+      expect(useCifraStore.getState().pickingAnchor).toBe(true);
+      expect(useCifraStore.getState().syncMode).toBe('off');
+      expect(screen.queryByTestId('ghost-measures-layer')).toBeNull();
+      expect(useCifraStore.getState().getActiveSong().measures.length).toBe(9);
+    } finally {
+      timeSpy.mockRestore();
+    }
+  });
+
+  it('auto-completes remaining sync points with exact metronome hover warning and supports Undo', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong(null, 'Metrônomo AutoComplete', 'MPB');
+      st.setAudioConfig({
+        sourceType: 'local',
+        url: 'click.mp3',
+        localFileName: 'click.mp3',
+        syncMap: {
+          mode: 'per-bar',
+          anchorUnrolledIndex: 0,
+          anchorBeat: 1,
+          latencyOffsetMs: 35,
+          timestampsMs: [1000, 3000, 5000],
+        },
+      });
+    });
+
+    act(() => {
+      useCifraStore.getState().updateAudioRuntime({ durationMs: 15200, currentTimeMs: 0, ready: true });
+    });
+
+    const autoBtn = screen.getByTestId('sync-autocomplete-btn');
+    expect(autoBtn.getAttribute('title')).toBe(
+      'Essa ferramenta só funcionará adequadamente em músicas gravadas com metrônomo',
+    );
+
+    // Hovering displays the exact warning tooltip
+    fireEvent.mouseEnter(autoBtn.parentElement!);
+    expect(screen.getByTestId('sync-autocomplete-tooltip').textContent).toBe(
+      'Essa ferramenta só funcionará adequadamente em músicas gravadas com metrônomo',
+    );
+
+    // Clicking completes all remaining bars up to 15000ms
+    fireEvent.click(autoBtn);
+    expect(useCifraStore.getState().getActiveSong().audio?.syncMap?.timestampsMs).toEqual([
+      1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000,
+    ]);
+
+    // Ctrl+Z / undo cleanly reverts the auto-completed points!
+    act(() => {
+      useCifraStore.getState().undo();
+    });
+    expect(useCifraStore.getState().getActiveSong().audio?.syncMap?.timestampsMs).toEqual([
+      1000, 3000, 5000,
+    ]);
   });
 });

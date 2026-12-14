@@ -153,27 +153,97 @@ export async function loadSyncStateFromDb(): Promise<PersistedSyncState> {
 
 export async function saveSyncStateToDb(state: PersistedSyncState): Promise<void> {
   if (!hasIndexedDb()) return;
-  try {
-    await cifraDb.syncMeta.put({
-      ...state,
-      key: 'google_drive_sync',
-    });
-  } catch {
-    // Graceful no-op
+  return enqueueDbOp(async () => {
+    try {
+      await cifraDb.syncMeta.put({
+        ...state,
+        key: 'google_drive_sync',
+      });
+    } catch {
+      // Graceful no-op
+    }
+  });
+}
+
+/**
+ * Atomically commits the result of a sync cycle into `syncMeta` while preserving
+ * any new tombstones (or newer re-deletions) recorded locally WHILE the sync cycle
+ * was in flight over the network.
+ */
+export async function commitSyncCycleStateToDb(
+  nextState: PersistedSyncState,
+  processedTombstones: Record<string, SyncTombstone>,
+): Promise<PersistedSyncState> {
+  if (!hasIndexedDb()) {
+    return { ...nextState, key: 'google_drive_sync' };
   }
+  return enqueueDbOp(async () => {
+    const latest = await loadSyncStateFromDb();
+    const preservedTombstones: Record<string, SyncTombstone> = {
+      ...(nextState.tombstones ?? {}),
+    };
+    for (const [id, latestTomb] of Object.entries(latest.tombstones ?? {})) {
+      const processed = processedTombstones[id];
+      if (!processed || latestTomb.deletedAt > processed.deletedAt) {
+        preservedTombstones[id] = latestTomb;
+      }
+    }
+    const merged: PersistedSyncState = {
+      ...nextState,
+      key: 'google_drive_sync',
+      audioFolderId: nextState.audioFolderId ?? latest.audioFolderId,
+      tombstones: preservedTombstones,
+    };
+    try {
+      await cifraDb.syncMeta.put(merged);
+    } catch {
+      // Graceful no-op
+    }
+    return merged;
+  });
+}
+
+/**
+ * Updates only Drive folder pointers on the latest `syncMeta` record without
+ * overwriting `syncedSongs`, `syncedSetlists`, or `tombstones` created concurrently.
+ */
+export async function patchSyncFolderIdsInDb(
+  patch: Partial<
+    Pick<PersistedSyncState, 'rootFolderId' | 'songsFolderId' | 'setlistsFolderId' | 'audioFolderId'>
+  >,
+): Promise<void> {
+  if (!hasIndexedDb()) return;
+  return enqueueDbOp(async () => {
+    try {
+      const latest = await loadSyncStateFromDb();
+      const updated: PersistedSyncState = {
+        ...latest,
+        key: 'google_drive_sync',
+        ...(patch.rootFolderId !== undefined ? { rootFolderId: patch.rootFolderId } : {}),
+        ...(patch.songsFolderId !== undefined ? { songsFolderId: patch.songsFolderId } : {}),
+        ...(patch.setlistsFolderId !== undefined ? { setlistsFolderId: patch.setlistsFolderId } : {}),
+        ...(patch.audioFolderId !== undefined ? { audioFolderId: patch.audioFolderId } : {}),
+      };
+      await cifraDb.syncMeta.put(updated);
+    } catch {
+      // Graceful no-op
+    }
+  });
 }
 
 export async function clearSyncMetadataForLogout(): Promise<void> {
   if (!hasIndexedDb()) return;
-  try {
-    // Keeps local songs, setlists, and audio files 100% intact!
-    await cifraDb.syncMeta.put({
-      ...createEmptySyncState(),
-      isPristineDemo: false,
-    });
-  } catch {
-    // Graceful no-op
-  }
+  return enqueueDbOp(async () => {
+    try {
+      // Keeps local songs, setlists, and audio files 100% intact!
+      await cifraDb.syncMeta.put({
+        ...createEmptySyncState(),
+        isPristineDemo: false,
+      });
+    } catch {
+      // Graceful no-op
+    }
+  });
 }
 
 async function markLibraryModifiedAndClearTombstone(entityId: string): Promise<void> {

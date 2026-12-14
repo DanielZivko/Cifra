@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { createDemoLibrary, makeMeasure } from '../src/core/model/defaults';
 import {
+  autoCompleteSyncMap,
   computeNeededAdditionalMeasures,
   createEmptySyncMap,
   estimateBpm,
+  estimateTotalMeasuresFromFirstTwoCheckpoints,
   getActiveSyncPosition,
   getAudioTimeForPosition,
   getAudioTimeForUnrolledPosition,
   getEffectiveBeatTimestamps,
+  getSyncTimelineMarkers,
+  interpolateBarCheckpoint,
   preparePunchInSync,
   recordBeatTap,
 } from '../src/core/sync/beatSyncEngine';
@@ -265,5 +269,107 @@ describe('beatSyncEngine', () => {
     // Note: Fine is checked on the measure where it appears; when on bar 1 (repeat-end),
     // wait — on Pass 1 of repeat during D.C. return it hits Fine; if Fine is on a post-repeat bar:
     expect(dcSteps.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('identifies form-section downbeats (In, A, B, Segno, Coda) on the sync timeline including repeated passes', () => {
+    const measures = [
+      makeMeasure(['C'], ts24, { section: 'In' }),
+      makeMeasure(['G7'], ts24),
+      makeMeasure(['Am'], ts24, { section: 'A', leftBarline: 'repeat-start' }),
+      makeMeasure(['F'], ts24, { rightBarline: 'repeat-end' }),
+      makeMeasure(['Dm'], ts24, { section: 'B', navMarkers: ['coda'] }),
+    ];
+    // Unrolled bars: 0(In), 1, 2(A #1), 3, 2(A #2), 3, 4(B+Coda) = 7 bars -> 7 per-bar taps every 1000ms
+    const map = {
+      mode: 'per-bar' as const,
+      anchorUnrolledIndex: 0,
+      anchorBeat: 1,
+      latencyOffsetMs: 0,
+      timestampsMs: [0, 1000, 2000, 3000, 4000, 5000, 6000],
+    };
+
+    const markers = getSyncTimelineMarkers(measures, ts24, map);
+    const formMarkers = markers.filter((m) => Boolean(m.formBadge));
+    expect(formMarkers).toHaveLength(4);
+    expect(formMarkers[0]).toMatchObject({
+      timeMs: 0,
+      measureIndex: 0,
+      formBadge: 'In',
+      formTitle: 'Intro',
+      occurrence: 1,
+      totalOccurrences: 1,
+    });
+    expect(formMarkers[1]).toMatchObject({
+      timeMs: 2000,
+      measureIndex: 2,
+      formBadge: 'A',
+      formTitle: 'A',
+      occurrence: 1,
+      totalOccurrences: 2,
+    });
+    expect(formMarkers[2]).toMatchObject({
+      timeMs: 4000,
+      measureIndex: 2,
+      formBadge: 'A',
+      occurrence: 2,
+      totalOccurrences: 2,
+    });
+    expect(formMarkers[3]).toMatchObject({
+      timeMs: 6000,
+      measureIndex: 4,
+      formBadge: 'B',
+      formTitle: 'B · ⊕ Coda',
+    });
+  });
+
+  it('interpolates intermediate bars between measure-click checkpoints, estimates total measures, and supports punch-in', () => {
+    const r1 = interpolateBarCheckpoint([], 0, 1000, 0);
+    expect(r1.ok).toBe(true);
+    if (!r1.ok) return;
+    expect(r1.nextMap.timestampsMs).toEqual([1000]);
+
+    const r2 = interpolateBarCheckpoint(r1.nextCheckpoints, 4, 9000, 0);
+    expect(r2.ok).toBe(true);
+    if (!r2.ok) return;
+    expect(r2.nextMap.timestampsMs).toEqual([1000, 3000, 5000, 7000, 9000]);
+    expect(r2.msPerBar).toBe(2000);
+
+    const est = estimateTotalMeasuresFromFirstTwoCheckpoints(
+      r2.nextCheckpoints[0],
+      r2.nextCheckpoints[1],
+      181_000,
+      56,
+    );
+    expect(est).toBe(90);
+
+    const r3 = interpolateBarCheckpoint(r2.nextCheckpoints, 6, 13400, 0);
+    expect(r3.ok).toBe(true);
+    if (!r3.ok) return;
+    expect(r3.nextMap.timestampsMs).toEqual([1000, 3000, 5000, 7000, 9000, 11200, 13400]);
+
+    const r4 = interpolateBarCheckpoint(r3.nextCheckpoints, 4, 9200, 0);
+    expect(r4.ok).toBe(true);
+    if (!r4.ok) return;
+    expect(r4.wasPunchIn).toBe(true);
+    expect(r4.nextMap.timestampsMs).toEqual([1000, 3050, 5100, 7150, 9200]);
+  });
+
+  it('auto-completes remaining sync points up to audio duration without rounding drift', () => {
+    const map = {
+      mode: 'per-bar' as const,
+      anchorUnrolledIndex: 0,
+      anchorBeat: 1,
+      latencyOffsetMs: 35,
+      timestampsMs: [1000, 3000, 5000],
+    };
+    const res = autoCompleteSyncMap(map, 15200, 4);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.addedCount).toBe(5);
+    expect(res.nextMap.timestampsMs).toEqual([1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000]);
+    expect(res.estimatedBpm).toBe(120);
+
+    const res2 = autoCompleteSyncMap(res.nextMap, 15200, 4);
+    expect(res2).toEqual({ ok: false, reason: 'already-complete' });
   });
 });

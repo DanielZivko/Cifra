@@ -820,13 +820,38 @@ function wrapTextToWidth(
   return lines;
 }
 
+export interface LayoutSceneOptions {
+  /** Measures with index >= this value are emitted into `page.ghostPrimitives` (50% opacity) */
+  ghostFromMeasureIndex?: number;
+}
+
+/**
+ * Computes how many standard measures fill 1 complete 9:16 page for the given song's
+ * barsPerSystem & measureWidthScale settings (used as initial ghost-measure canvas in sync recording).
+ */
+export function computeFullPageMeasureCapacity(song: SongDocument): number {
+  const maxCols = Math.max(2, Math.min(12, song.meta.barsPerSystem || 4));
+  const globalScale = Math.max(0.55, Math.min(1.8, song.meta.measureWidthScale ?? 1.0));
+  const barsPerRow = Math.max(1, Math.floor(maxCols / globalScale));
+  // Page 1 usable height: PAGE_HEIGHT(1056) - marginTop(26) - marginBottom(24) - headerHeight(~86) ≈ 920pt
+  // Dense row height (>11 rows) = barHeight(40) + baseTopPad(23) = 63pt -> 14 rows fit cleanly on page 1
+  const usableFirstPageH = PAGE_HEIGHT - 26 - 24 - 86;
+  const denseRowHeight = 40 + 23;
+  const rowsPerPage = Math.max(8, Math.floor(usableFirstPageH / denseRowHeight));
+  return rowsPerPage * barsPerRow;
+}
+
 /**
  * SINGLE UNIFIED LAYOUT ENGINE
  * Generates an exact vector RenderScene in 9:16 portrait page points (594 x 1056 pt).
  * Consumed identically by SheetCanvas (SVG on screen) and pdfExporter (Vector PDF)!
  */
-export function layoutSongScene(song: SongDocument): RenderScene {
+export function layoutSongScene(
+  song: SongDocument,
+  options?: LayoutSceneOptions,
+): RenderScene {
   const { meta, measures } = song;
+  const ghostFromIdx = options?.ghostFromMeasureIndex;
 
   const marginLeft = 24;
   const marginRight = 22;
@@ -1003,6 +1028,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
 
   pagedRows.forEach((pageRows, pageIndex) => {
     const primitives: RenderPrimitive[] = [];
+    const ghostPrimitives: RenderPrimitive[] = [];
     const measureBoxes: MeasureHitBox[] = [];
     const formHighlights: FormHighlightBox[] = [];
     const addFormHighlight = (
@@ -1183,6 +1209,8 @@ export function layoutSongScene(song: SongDocument): RenderScene {
       const gridRight = gridLeft + gridWidth;
 
       row.measureIndices.forEach((mIdx, colIdx) => {
+        const isGhostMeasure = ghostFromIdx !== undefined && mIdx >= ghostFromIdx;
+        const measurePrimStart = primitives.length;
         const m = measures[mIdx];
         const barWidth = row.widths[colIdx];
         const nextMIdx =
@@ -2036,7 +2064,12 @@ export function layoutSongScene(song: SongDocument): RenderScene {
           rhythmBoxes,
           ossiaBox,
           navJumpBox,
+          ...(isGhostMeasure ? { isGhost: true } : {}),
         });
+
+        if (isGhostMeasure && primitives.length > measurePrimStart) {
+          ghostPrimitives.push(...primitives.splice(measurePrimStart));
+        }
       });
 
       if (activeVolta !== undefined) {
@@ -2439,6 +2472,7 @@ export function layoutSongScene(song: SongDocument): RenderScene {
       width: PAGE_WIDTH,
       height: PAGE_HEIGHT,
       primitives,
+      ...(ghostPrimitives.length > 0 ? { ghostPrimitives } : {}),
       measureBoxes,
       formHighlights,
     });

@@ -33,6 +33,18 @@ export function serializeSongBundle(song: SongDocument): string {
   return JSON.stringify(bundle, null, 2);
 }
 
+export function serializeMultiSongBundle(songs: SongDocument[], _bundleName?: string): string {
+  const bundle: CifraBundleFile = {
+    format: 'cifra-bundle',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    kind: songs.length === 1 ? 'song' : 'library',
+    setlists: [],
+    songs: songs.map(sanitizeSongForExport),
+  };
+  return JSON.stringify(bundle, null, 2);
+}
+
 export function serializeSetlistBundle(setlist: Setlist, allSongs: SongDocument[]): string {
   const resolved = getSetlistEntries(setlist, allSongs);
   const exportedSongs = resolved.map(({ song }) => sanitizeSongForExport(song));

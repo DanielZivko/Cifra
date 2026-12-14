@@ -12,6 +12,7 @@ import {
   RotateCcw,
   SkipBack,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
 import {
@@ -19,7 +20,10 @@ import {
   fetchLinkMetadata,
   parseMediaLink,
 } from '../../audio/linkParser';
-import { estimateBpm, getEffectiveBeatTimestamps } from '../../core/sync/beatSyncEngine';
+import {
+  estimateBpm,
+  getSyncTimelineMarkers,
+} from '../../core/sync/beatSyncEngine';
 import type { CifraAudioController } from '../../audio/audioController';
 import { AppSlider } from './CustomControls';
 import { attachLocalAudioFileToActiveSong } from '../../audio/localAudioPersistence';
@@ -35,6 +39,8 @@ interface PlayerDockProps {
 }
 
 const SPEED_STEPS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+const AUTO_COMPLETE_WARNING =
+  'Essa ferramenta só funcionará adequadamente em músicas gravadas com metrônomo';
 
 function snapPlaybackRate(raw: number): number {
   const snapped = Math.round(raw * 4) / 4;
@@ -90,6 +96,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
   const audioRuntime = useCifraStore((s) => s.audioRuntime);
   const syncMode = useCifraStore((s) => s.syncMode);
   const syncTapMode = useCifraStore((s) => s.syncTapMode);
+  const syncCheckpoints = useCifraStore((s) => s.syncCheckpoints);
+  const syncGhostEstimatedTotal = useCifraStore((s) => s.syncGhostEstimatedTotal);
   const pickingAnchor = useCifraStore((s) => s.pickingAnchor);
 
   const setAudioConfig = useCifraStore((s) => s.setAudioConfig);
@@ -100,6 +108,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
   const clearSyncMap = useCifraStore((s) => s.clearSyncMap);
   const punchInSyncFrom = useCifraStore((s) => s.punchInSyncFrom);
   const recordSyncTapNow = useCifraStore((s) => s.recordSyncTapNow);
+  const autoCompleteSyncPoints = useCifraStore((s) => s.autoCompleteSyncPoints);
   const undoSyncTap = useCifraStore((s) => s.undoSyncTap);
   const showToast = useCifraStore((s) => s.showToast);
 
@@ -112,6 +121,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
   const [speedPopoverOpen, setSpeedPopoverOpen] = useState(false);
   const [scrubMs, setScrubMs] = useState<number | null>(null);
   const [tapPulse, setTapPulse] = useState(false);
+  const [hoveredFormMarkerKey, setHoveredFormMarkerKey] = useState<string | null>(null);
+  const [autoCompleteTooltipOpen, setAutoCompleteTooltipOpen] = useState(false);
   const isMobileOrTouch = useIsMobileOrTouch();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -275,17 +286,23 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
 
   const handleToggleSyncRecord = () => {
     if (syncMode === 'recording') {
-      setSyncMode('off');
+      const usedMeasureClicks = syncCheckpoints.length > 0;
       audioController?.pause();
       const count = song.audio?.syncMap?.timestampsMs.length ?? 0;
-      if (count > 0) {
-        setPickingAnchor(true);
-        showToast(`${count} pontos gravados! Clique no compasso âncora na folha.`);
+      if (usedMeasureClicks && count > 0) {
+        setSyncMode('active');
+        showToast(`${count} pontos sincronizados nos compassos! Modo Sincronia ativo.`);
+      } else {
+        setSyncMode('off');
+        if (count > 0) {
+          setPickingAnchor(true);
+          showToast(`${count} pontos gravados! Clique no compasso âncora na folha.`);
+        }
       }
     } else {
       setSyncMode('recording');
       audioController?.play();
-      showToast('Gravando sincronia: aperte "." a cada tempo! (Esc para finalizar)');
+      showToast('Sincronizando: clique nos compassos na folha (ou aperte ".")!');
     }
   };
 
@@ -359,10 +376,19 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
   const syncMap = song.audio?.syncMap;
   const tapCount = syncMap?.timestampsMs.length ?? 0;
   const bpm = estimateBpm(syncMap, song.meta.timeSignature.beats);
-  const beatTicks = useMemo(
-    () => (syncMap ? getEffectiveBeatTimestamps(syncMap, song.meta.timeSignature.beats) : []),
-    [syncMap, song.meta.timeSignature.beats],
+  const timelineMarkers = useMemo(
+    () => getSyncTimelineMarkers(song.measures, song.meta.timeSignature, syncMap),
+    [song.measures, song.meta.timeSignature, syncMap],
   );
+  const regularTimelineMarkers = useMemo(
+    () => timelineMarkers.filter((m) => !m.formBadge),
+    [timelineMarkers],
+  );
+  const formTimelineMarkers = useMemo(
+    () => timelineMarkers.filter((m) => Boolean(m.formBadge)),
+    [timelineMarkers],
+  );
+  const canAutoComplete = tapCount >= 2 && audioRuntime.durationMs > 0;
 
   const duration = Math.max(1, audioRuntime.durationMs);
   const displayedTimeMs = scrubMs !== null ? scrubMs : audioRuntime.currentTimeMs;
@@ -451,11 +477,12 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
       {/* Sync Active / Recording Strip */}
       {(syncMode !== 'off' || tapCount > 0 || pickingAnchor) && (
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#292929] px-3 py-1 text-[11px] ring-1 ring-white/10">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {syncMode === 'recording' ? (
               <span className="flex items-center gap-1.5 font-semibold text-rose-400">
                 <span className="h-2 w-2 rounded-full bg-rose-500 animate-ping" />
-                GRAVANDO BATIDAS — aperte <kbd className="rounded bg-rose-500/20 px-1.5 text-rose-200">.</kbd> a cada tempo
+                SINCRONIZANDO — clique nos compassos ou aperte{' '}
+                <kbd className="rounded bg-rose-500/20 px-1.5 text-rose-200">.</kbd>
               </span>
             ) : syncMode === 'active' ? (
               <span className="flex items-center gap-1.5 font-semibold text-emerald-400">
@@ -467,22 +494,73 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
             )}
             <span className="rounded bg-white/10 px-1.5 py-0.5 text-neutral-300">
               {tapCount} pontos {bpm ? `· ~${bpm} BPM` : ''}
+              {syncMode === 'recording' && syncGhostEstimatedTotal
+                ? ` · ~${syncGhostEstimatedTotal} comp.`
+                : ''}
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Inline Desktop TAP controls inside the sync strip so ghost measures on the sheet stay 100% unobstructed */}
+            {syncMode === 'recording' && !isMobileOrTouch && (
+              <div
+                data-testid="touch-tap-overlay"
+                data-fullscreen-tap="false"
+                className="flex items-center gap-1 rounded-lg bg-[#1f1f1f] px-1.5 py-0.5 ring-1 ring-rose-500/45"
+              >
+                <button
+                  type="button"
+                  data-testid="touch-tap-btn"
+                  data-pulsing={tapPulse ? 'true' : 'false'}
+                  aria-label="Marcar tempo (Tap)"
+                  onPointerDown={triggerSyncTap}
+                  className={`rounded-md px-2.5 py-0.5 text-[10.5px] font-black tracking-wider text-white transition select-none cursor-pointer ${
+                    tapPulse
+                      ? 'bg-rose-400 scale-95'
+                      : 'bg-rose-500 hover:bg-rose-400 active:scale-95'
+                  }`}
+                >
+                  TAP
+                </button>
+                <button
+                  type="button"
+                  data-testid="touch-tap-undo-btn"
+                  title="Desfazer último ponto (Backspace)"
+                  disabled={tapCount === 0}
+                  onClick={undoSyncTap}
+                  className="rounded-md bg-[#323232] px-2 py-0.5 text-[10.5px] font-medium text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition cursor-pointer"
+                >
+                  Desfazer
+                </button>
+                <button
+                  type="button"
+                  data-testid="touch-tap-stop-btn"
+                  onClick={handleToggleSyncRecord}
+                  className="rounded-md bg-amber-400 px-2 py-0.5 text-[10.5px] font-bold text-neutral-950 hover:bg-amber-300 transition cursor-pointer"
+                >
+                  Parar
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() => setSyncTapMode(syncTapMode === 'per-beat' ? 'per-bar' : 'per-beat')}
-              className="rounded-md bg-[#3a3a3a] px-2 py-0.5 text-neutral-200 hover:bg-white/15"
+              className="rounded-md bg-[#3a3a3a] px-2 py-0.5 text-neutral-200 hover:bg-white/15 cursor-pointer"
               title="Alternar entre marcar cada tempo ou apenas a cabeça do compasso"
             >
               {syncTapMode === 'per-beat' ? 'Tap: por tempo' : 'Tap: Cabeça do compasso'}
             </button>
             <button
               type="button"
-              onClick={() => setPickingAnchor(!pickingAnchor)}
-              className={`flex items-center gap-1 rounded-md px-2 py-0.5 transition ${
+              onClick={() => {
+                const next = !pickingAnchor;
+                if (next && syncMode === 'recording') {
+                  audioController?.pause();
+                }
+                setPickingAnchor(next);
+              }}
+              className={`flex items-center gap-1 rounded-md px-2 py-0.5 transition cursor-pointer ${
                 pickingAnchor
                   ? 'bg-emerald-500 text-neutral-950 font-semibold'
                   : 'bg-[#3a3a3a] text-neutral-200 hover:bg-white/15'
@@ -493,6 +571,37 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
             </button>
             {tapCount > 0 && (
               <>
+                {/* Auto-complete remaining sync points from existing points & BPM */}
+                <div
+                  className="relative"
+                  onMouseEnter={() => setAutoCompleteTooltipOpen(true)}
+                  onMouseLeave={() => setAutoCompleteTooltipOpen(false)}
+                >
+                  <button
+                    type="button"
+                    data-testid="sync-autocomplete-btn"
+                    title={AUTO_COMPLETE_WARNING}
+                    aria-label="Completar automaticamente"
+                    disabled={!canAutoComplete}
+                    onFocus={() => setAutoCompleteTooltipOpen(true)}
+                    onBlur={() => setAutoCompleteTooltipOpen(false)}
+                    onClick={() => autoCompleteSyncPoints()}
+                    className="flex items-center gap-1 rounded-md bg-sky-500/20 px-2 py-0.5 font-medium text-sky-300 ring-1 ring-sky-400/35 hover:bg-sky-500/30 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+                  >
+                    <Wand2 className="h-3 w-3 shrink-0" />
+                    <span>Completar</span>
+                  </button>
+                  {autoCompleteTooltipOpen && (
+                    <div
+                      role="tooltip"
+                      data-testid="sync-autocomplete-tooltip"
+                      className="pointer-events-none absolute bottom-[calc(100%+8px)] right-0 z-50 w-64 rounded-xl bg-[#1d1d1d]/98 px-2.5 py-2 text-[10.5px] leading-snug text-amber-200 shadow-2xl ring-1 ring-amber-400/40 backdrop-blur-xs"
+                    >
+                      {AUTO_COMPLETE_WARNING}
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="button"
                   title="Regravar pontos a partir da posição atual do áudio"
@@ -500,9 +609,9 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
                     punchInSyncFrom(audioRuntime.currentTimeMs);
                     setSyncMode('recording');
                     audioController?.play();
-                    showToast('Punch-in ativo: marque com "." a partir daqui!');
+                    showToast('Punch-in ativo: clique nos compassos ou marque com "."!');
                   }}
-                  className="rounded-md bg-[#3a3a3a] px-2 py-0.5 text-amber-300 hover:bg-white/15"
+                  className="rounded-md bg-[#3a3a3a] px-2 py-0.5 text-amber-300 hover:bg-white/15 cursor-pointer"
                 >
                   Punch-in
                 </button>
@@ -510,7 +619,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
                   type="button"
                   title="Limpar pontos de sincronia"
                   onClick={clearSyncMap}
-                  className="rounded-md bg-[#3a3a3a] p-1 text-neutral-400 hover:text-rose-300"
+                  className="rounded-md bg-[#3a3a3a] p-1 text-neutral-400 hover:text-rose-300 cursor-pointer"
                 >
                   <Trash2 className="h-3 w-3" />
                 </button>
@@ -849,16 +958,74 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
             />
           </div>
 
-          {/* Recorded Beat Sync Tick Marks */}
-          {beatTicks.length > 0 && duration > 1 && (
+          {/* Recorded Beat Sync Tick Marks (regular amber ticks + blue interactive form-section ticks with hover popover) */}
+          {regularTimelineMarkers.length > 0 && duration > 1 && (
             <div className="pointer-events-none absolute inset-0">
-              {beatTicks.map((t, idx) => (
+              {regularTimelineMarkers.map((m) => (
                 <div
-                  key={idx}
+                  key={`beat_${m.tapIndex}`}
                   className="absolute top-1 bottom-1 w-[1.5px] bg-amber-400/75"
-                  style={{ left: `${Math.min(100, (t / duration) * 100)}%` }}
+                  style={{ left: `${Math.min(100, (m.timeMs / duration) * 100)}%` }}
                 />
               ))}
+            </div>
+          )}
+
+          {formTimelineMarkers.length > 0 && duration > 1 && (
+            <div className="pointer-events-none absolute inset-0 z-10">
+              {formTimelineMarkers.map((m) => {
+                const key = `${m.tapIndex}_${m.measureIndex}`;
+                const leftPct = Math.min(100, Math.max(0, (m.timeMs / duration) * 100));
+                const isHovered = hoveredFormMarkerKey === key;
+                return (
+                  <div
+                    key={`form_${key}`}
+                    data-testid={`sync-form-tick-${m.measureIndex}-${m.occurrence ?? 1}`}
+                    data-form-badge={m.formBadge}
+                    style={{ left: `${leftPct}%` }}
+                    onMouseEnter={() => setHoveredFormMarkerKey(key)}
+                    onMouseLeave={() =>
+                      setHoveredFormMarkerKey((prev) => (prev === key ? null : prev))
+                    }
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      audioController?.seekToMs(m.timeMs + 12);
+                    }}
+                    className="pointer-events-auto absolute top-0 bottom-0 flex w-3 -translate-x-1/2 cursor-pointer items-center justify-center"
+                  >
+                    <div
+                      className={`h-4 w-[2.5px] rounded-full transition-all ${
+                        isHovered
+                          ? 'h-5 w-[3px] bg-sky-300 shadow-[0_0_8px_rgba(56,189,248,0.9)]'
+                          : 'bg-sky-400 shadow-[0_0_4px_rgba(56,189,248,0.5)]'
+                      }`}
+                    />
+                    {isHovered && (
+                      <div
+                        role="tooltip"
+                        data-testid={`sync-form-popover-${m.measureIndex}-${m.occurrence ?? 1}`}
+                        className="pointer-events-none absolute bottom-[calc(100%+6px)] left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#1c1c1c]/95 px-2 py-1 text-[11px] font-semibold text-neutral-100 shadow-2xl ring-1 ring-sky-400/55 backdrop-blur-xs"
+                      >
+                        <span className="inline-flex min-w-[18px] items-center justify-center rounded bg-sky-500/25 px-1 py-0.2 font-bold text-sky-300 ring-1 ring-sky-400/40">
+                          {m.formBadge}
+                        </span>
+                        {m.formTitle && m.formTitle !== m.formBadge && (
+                          <span className="text-neutral-200">{m.formTitle}</span>
+                        )}
+                        {m.totalOccurrences && m.totalOccurrences > 1 && m.occurrence && (
+                          <span className="text-[9.5px] font-normal text-neutral-400">
+                            ({m.occurrence}ª)
+                          </span>
+                        )}
+                        <span className="font-mono text-[10px] font-normal text-neutral-400">
+                          {formatTime(m.timeMs)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -877,166 +1044,116 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
           {formatTime(audioRuntime.durationMs)}
         </span>
       </div>
-      {/* Touchscreen TAP Overlay while "Sincroniza" recording is active */}
-      {syncMode === 'recording' &&
-        (isMobileOrTouch ? (
-          <div
-            data-testid="touch-tap-overlay"
-            data-fullscreen-tap="true"
-            role="dialog"
-            aria-label="Gravação de batidas por toque"
-            className="fixed inset-0 z-50 flex flex-col gap-3 bg-[#151515]/98 p-3 safe-area-screen backdrop-blur-md select-none"
-          >
-            {/* Compact top control bar outside the TAP zone */}
-            <div className="flex flex-col gap-2 rounded-2xl bg-[#242424] p-2.5 ring-1 ring-white/10 shadow-lg">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-rose-500 animate-ping" />
-                  <span className="truncate text-xs font-bold uppercase tracking-wide text-rose-300">
-                    Gravando batidas
-                  </span>
-                </div>
-                <span className="shrink-0 rounded-lg bg-white/10 px-2 py-0.5 font-mono text-xs font-semibold text-neutral-100">
-                  {tapCount} {tapCount === 1 ? 'ponto' : 'pontos'}
-                  {bpm ? ` · ~${bpm} BPM` : ''}
+      {/* Fullscreen Touchscreen TAP Overlay while "Sincroniza" recording is active on mobile/touch */}
+      {syncMode === 'recording' && isMobileOrTouch && (
+        <div
+          data-testid="touch-tap-overlay"
+          data-fullscreen-tap="true"
+          role="dialog"
+          aria-label="Gravação de batidas por toque"
+          className="fixed inset-0 z-50 flex flex-col gap-3 bg-[#151515]/98 p-3 safe-area-screen backdrop-blur-md select-none"
+        >
+          {/* Compact top control bar outside the TAP zone */}
+          <div className="flex flex-col gap-2 rounded-2xl bg-[#242424] p-2.5 ring-1 ring-white/10 shadow-lg">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-rose-500 animate-ping" />
+                <span className="truncate text-xs font-bold uppercase tracking-wide text-rose-300">
+                  Gravando batidas
                 </span>
               </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  data-testid="touch-tap-play-pause-btn"
-                  aria-label={audioRuntime.isPlaying ? 'Pausar áudio' : 'Tocar áudio'}
-                  onClick={() => audioController?.togglePlayPause()}
-                  className={`flex min-h-[44px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold transition touch-manipulation ${
-                    audioRuntime.isPlaying
-                      ? 'bg-amber-400 text-neutral-950'
-                      : 'bg-[#363636] text-neutral-100 active:bg-[#484848]'
-                  }`}
-                >
-                  {audioRuntime.isPlaying ? (
-                    <>
-                      <Pause className="h-4 w-4 fill-current" />
-                      <span>Pausar</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-4 w-4 fill-current" />
-                      <span>Tocar</span>
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="touch-tap-mode-btn"
-                  onClick={() =>
-                    setSyncTapMode(syncTapMode === 'per-beat' ? 'per-bar' : 'per-beat')
-                  }
-                  className="flex min-h-[44px] items-center rounded-xl bg-[#343434] px-3 text-xs font-medium text-neutral-200 active:bg-white/20 transition touch-manipulation"
-                >
-                  {syncTapMode === 'per-beat' ? 'Por tempo' : 'Cabeça'}
-                </button>
-
-                <div className="flex items-center gap-1.5 ml-auto">
-                  <button
-                    type="button"
-                    data-testid="touch-tap-undo-btn"
-                    title="Desfazer último tap"
-                    disabled={tapCount === 0}
-                    onClick={undoSyncTap}
-                    className="flex min-h-[44px] items-center rounded-xl bg-[#343434] px-3 text-xs font-semibold text-neutral-200 active:bg-white/20 disabled:opacity-35 transition touch-manipulation"
-                  >
-                    Desfazer
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="touch-tap-stop-btn"
-                    onClick={handleToggleSyncRecord}
-                    className="flex min-h-[44px] items-center rounded-xl bg-amber-400 px-4 text-xs font-bold text-neutral-950 active:bg-amber-300 transition touch-manipulation"
-                  >
-                    Parar
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Giant fullscreen TAP target */}
-            <button
-              type="button"
-              data-testid="touch-tap-btn"
-              data-pulsing={tapPulse ? 'true' : 'false'}
-              aria-label="Marcar tempo (Tap)"
-              onPointerDown={triggerSyncTap}
-              className={`flex flex-1 w-full flex-col items-center justify-center gap-3 rounded-3xl border-2 text-white shadow-2xl transition-all duration-100 select-none touch-manipulation cursor-pointer ${
-                tapPulse
-                  ? 'border-white/80 bg-rose-400 scale-[0.985] shadow-rose-400/50'
-                  : 'border-rose-300/35 bg-rose-600/95 active:scale-[0.985] active:bg-rose-400 shadow-rose-600/35'
-              }`}
-            >
-              <span className="text-6xl font-black tracking-widest drop-shadow">TAP</span>
-              <span className="text-base font-semibold text-rose-100">
-                {syncTapMode === 'per-beat'
-                  ? 'Toque aqui a cada tempo'
-                  : 'Toque aqui na cabeça do compasso'}
-              </span>
-              <span className="rounded-full bg-black/25 px-4 py-1 font-mono text-sm font-bold text-white/95">
-                {tapCount > 0
-                  ? `${tapCount} ${tapCount === 1 ? 'batida' : 'batidas'}${bpm ? ` · ~${bpm} BPM` : ''}`
-                  : 'Toque em qualquer lugar desta área'}
-              </span>
-            </button>
-          </div>
-        ) : (
-          <div
-            data-testid="touch-tap-overlay"
-            data-fullscreen-tap="false"
-            className="fixed bottom-28 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-3xl bg-[#1f1f1f]/95 p-2.5 shadow-2xl ring-2 ring-rose-500/60 backdrop-blur"
-          >
-            <button
-              type="button"
-              data-testid="touch-tap-btn"
-              data-pulsing={tapPulse ? 'true' : 'false'}
-              aria-label="Marcar tempo (Tap)"
-              onPointerDown={triggerSyncTap}
-              className={`flex h-20 min-w-[200px] sm:min-w-[240px] flex-col items-center justify-center gap-0.5 rounded-2xl px-6 text-white shadow-lg transition select-none touch-manipulation cursor-pointer ${
-                tapPulse
-                  ? 'bg-rose-400 scale-95 shadow-rose-400/50'
-                  : 'bg-rose-500 shadow-rose-500/35 active:scale-95 active:bg-rose-400'
-              }`}
-            >
-              <span className="text-2xl font-black tracking-wider">TAP</span>
-              <span className="text-[11px] font-medium text-rose-100">
-                {syncTapMode === 'per-beat'
-                  ? 'Toque a cada tempo'
-                  : 'Toque na cabeça do compasso'}
-                {tapCount > 0 ? ` · ${tapCount}` : ''}
+              <span className="shrink-0 rounded-lg bg-white/10 px-2 py-0.5 font-mono text-xs font-semibold text-neutral-100">
+                {tapCount} {tapCount === 1 ? 'ponto' : 'pontos'}
                 {bpm ? ` · ~${bpm} BPM` : ''}
               </span>
-            </button>
+            </div>
 
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
-                data-testid="touch-tap-undo-btn"
-                title="Desfazer último tap (Backspace)"
-                disabled={tapCount === 0}
-                onClick={undoSyncTap}
-                className="rounded-xl bg-[#323232] px-3 py-2 text-[11px] font-semibold text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition"
+                data-testid="touch-tap-play-pause-btn"
+                aria-label={audioRuntime.isPlaying ? 'Pausar áudio' : 'Tocar áudio'}
+                onClick={() => audioController?.togglePlayPause()}
+                className={`flex min-h-[44px] items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold transition touch-manipulation ${
+                  audioRuntime.isPlaying
+                    ? 'bg-amber-400 text-neutral-950'
+                    : 'bg-[#363636] text-neutral-100 active:bg-[#484848]'
+                }`}
               >
-                Desfazer
+                {audioRuntime.isPlaying ? (
+                  <>
+                    <Pause className="h-4 w-4 fill-current" />
+                    <span>Pausar</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-4 w-4 fill-current" />
+                    <span>Tocar</span>
+                  </>
+                )}
               </button>
+
               <button
                 type="button"
-                data-testid="touch-tap-stop-btn"
-                onClick={handleToggleSyncRecord}
-                className="rounded-xl bg-amber-400 px-3 py-2 text-[11px] font-bold text-neutral-950 hover:bg-amber-300 transition"
+                data-testid="touch-tap-mode-btn"
+                onClick={() =>
+                  setSyncTapMode(syncTapMode === 'per-beat' ? 'per-bar' : 'per-beat')
+                }
+                className="flex min-h-[44px] items-center rounded-xl bg-[#343434] px-3 text-xs font-medium text-neutral-200 active:bg-white/20 transition touch-manipulation"
               >
-                Parar
+                {syncTapMode === 'per-beat' ? 'Por tempo' : 'Cabeça'}
               </button>
+
+              <div className="flex items-center gap-1.5 ml-auto">
+                <button
+                  type="button"
+                  data-testid="touch-tap-undo-btn"
+                  title="Desfazer último tap"
+                  disabled={tapCount === 0}
+                  onClick={undoSyncTap}
+                  className="flex min-h-[44px] items-center rounded-xl bg-[#343434] px-3 text-xs font-semibold text-neutral-200 active:bg-white/20 disabled:opacity-35 transition touch-manipulation"
+                >
+                  Desfazer
+                </button>
+                <button
+                  type="button"
+                  data-testid="touch-tap-stop-btn"
+                  onClick={handleToggleSyncRecord}
+                  className="flex min-h-[44px] items-center rounded-xl bg-amber-400 px-4 text-xs font-bold text-neutral-950 active:bg-amber-300 transition touch-manipulation"
+                >
+                  Parar
+                </button>
+              </div>
             </div>
           </div>
-        ))}
+
+          {/* Giant fullscreen TAP target */}
+          <button
+            type="button"
+            data-testid="touch-tap-btn"
+            data-pulsing={tapPulse ? 'true' : 'false'}
+            aria-label="Marcar tempo (Tap)"
+            onPointerDown={triggerSyncTap}
+            className={`flex flex-1 w-full flex-col items-center justify-center gap-3 rounded-3xl border-2 text-white shadow-2xl transition-all duration-100 select-none touch-manipulation cursor-pointer ${
+              tapPulse
+                ? 'border-white/80 bg-rose-400 scale-[0.985] shadow-rose-400/50'
+                : 'border-rose-300/35 bg-rose-600/95 active:scale-[0.985] active:bg-rose-400 shadow-rose-600/35'
+            }`}
+          >
+            <span className="text-6xl font-black tracking-widest drop-shadow">TAP</span>
+            <span className="text-base font-semibold text-rose-100">
+              {syncTapMode === 'per-beat'
+                ? 'Toque aqui a cada tempo'
+                : 'Toque aqui na cabeça do compasso'}
+            </span>
+            <span className="rounded-full bg-black/25 px-4 py-1 font-mono text-sm font-bold text-white/95">
+              {tapCount > 0
+                ? `${tapCount} ${tapCount === 1 ? 'batida' : 'batidas'}${bpm ? ` · ~${bpm} BPM` : ''}`
+                : 'Toque em qualquer lugar desta área'}
+            </span>
+          </button>
+        </div>
+      )}
     </footer>
   );
 };

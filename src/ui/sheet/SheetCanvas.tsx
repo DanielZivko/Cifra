@@ -6,9 +6,15 @@ import {
   buildHighlighterStrokePath,
   getFormHighlightSwatch,
 } from '../../core/render/formHighlight';
-import { getEffectiveTimeSignature } from '../../core/model/defaults';
+import {
+  createEmptyMeasure,
+  getEffectiveTimeSignature,
+} from '../../core/model/defaults';
 import { measureCapacityInQuarterBeats } from '../../core/render/rhythmRenderer';
-import { layoutSongScene } from '../../core/render/layoutEngine';
+import {
+  computeFullPageMeasureCapacity,
+  layoutSongScene,
+} from '../../core/render/layoutEngine';
 import { transposeSongForView } from '../../core/chord/chordEngine';
 import type { PatternSuggestion } from '../../core/patterns/patternEngine';
 import { buildLinearViewSong } from '../../core/patterns/formUnroller';
@@ -339,6 +345,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const secondaryChordEdit = useCifraStore((s) => s.secondaryChordEdit);
   const selectedNavJumpMeasure = useCifraStore((s) => s.selectedNavJumpMeasure);
   const syncMode = useCifraStore((s) => s.syncMode);
+  const audioIsPlaying = useCifraStore((s) => s.audioRuntime.isPlaying);
+  const syncCheckpoints = useCifraStore((s) => s.syncCheckpoints);
+  const syncGhostEstimatedTotal = useCifraStore((s) => s.syncGhostEstimatedTotal);
   const pickingAnchor = useCifraStore((s) => s.pickingAnchor);
   const activeSyncPosition = useCifraStore((s) => s.activeSyncPosition);
   const liveSuggestions = useCifraStore((s) => s.liveSuggestions);
@@ -367,6 +376,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const setSelectedNavJumpMeasure = useCifraStore((s) => s.setSelectedNavJumpMeasure);
   const anchorSyncToMeasure = useCifraStore((s) => s.anchorSyncToMeasure);
   const anchorSyncToUnrolledIndex = useCifraStore((s) => s.anchorSyncToUnrolledIndex);
+  const recordSyncMeasureClick = useCifraStore((s) => s.recordSyncMeasureClick);
   const acceptGhostSectionPaste = useCifraStore((s) => s.acceptGhostSectionPaste);
   const dismissGhostSectionPaste = useCifraStore((s) => s.dismissGhostSectionPaste);
   const applySuggestion = useCifraStore((s) => s.applySuggestion);
@@ -432,8 +442,81 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     [viewSong, transposeSemitones, preferFlat],
   );
 
+  // Activate ephemeral ghost measures as soon as Play starts in Sync Recording mode,
+  // keeping them visible during temporary pauses until the user exits Recording mode.
+  const [recordingPlaybackActivated, setRecordingPlaybackActivated] = useState(false);
+  const [hoveredSyncRecordMeasure, setHoveredSyncRecordMeasure] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (syncMode !== 'recording') {
+      setRecordingPlaybackActivated(false);
+      setHoveredSyncRecordMeasure(null);
+      return;
+    }
+    if (audioIsPlaying || syncCheckpoints.length > 0) {
+      setRecordingPlaybackActivated(true);
+    }
+  }, [syncMode, audioIsPlaying, syncCheckpoints.length]);
+
+  const showSyncGhosts =
+    !readOnly &&
+    !linearView &&
+    syncMode === 'recording' &&
+    (recordingPlaybackActivated || audioIsPlaying || syncCheckpoints.length > 0);
+
+  const checkpointMeasureSet = useMemo(
+    () => new Set(syncCheckpoints.map((cp) => cp.measureIndex)),
+    [syncCheckpoints],
+  );
+  const syncedMeasureRange = useMemo(() => {
+    if (syncMode !== 'recording' || syncCheckpoints.length === 0) return null;
+    const first = syncCheckpoints[0].measureIndex;
+    const last = syncCheckpoints[syncCheckpoints.length - 1].measureIndex;
+    return { min: Math.min(first, last), max: Math.max(first, last) };
+  }, [syncMode, syncCheckpoints]);
+
   // Single RenderScene consumed 1:1 by both this SVG viewer and pdfExporter.ts!
-  const scene = useMemo(() => layoutSongScene(displayedSong), [displayedSong]);
+  // During Sync Recording playback, append ephemeral ghost measures (50% opacity) without mutating song.measures.
+  const scene = useMemo(() => {
+    if (!showSyncGhosts) {
+      return layoutSongScene(displayedSong);
+    }
+    const realCount = displayedSong.measures.length;
+    const fullPageCap = computeFullPageMeasureCapacity(displayedSong);
+    let targetTotal: number;
+    if (syncGhostEstimatedTotal !== null) {
+      targetTotal = Math.max(realCount, syncGhostEstimatedTotal);
+    } else if (realCount < fullPageCap) {
+      targetTotal = fullPageCap;
+    } else {
+      targetTotal = Math.ceil((realCount + 1) / fullPageCap) * fullPageCap;
+    }
+    const ghostCount = Math.max(0, targetTotal - realCount);
+    if (ghostCount === 0) {
+      return layoutSongScene(displayedSong);
+    }
+    const trailingTs = getEffectiveTimeSignature(
+      displayedSong.measures,
+      displayedSong.meta.timeSignature,
+      Math.max(0, realCount - 1),
+    );
+    const clonedReal = displayedSong.measures.map((m, idx) =>
+      idx === realCount - 1 && m.rightBarline === 'double'
+        ? { ...m, rightBarline: 'single' as const }
+        : m,
+    );
+    const ghostMeasures = Array.from({ length: ghostCount }, (_, idx) =>
+      createEmptyMeasure(trailingTs, {
+        leftBarline: 'single',
+        rightBarline: idx === ghostCount - 1 ? 'double' : 'single',
+      }),
+    );
+    const augmentedSong = {
+      ...displayedSong,
+      measures: [...clonedReal, ...ghostMeasures],
+    };
+    return layoutSongScene(augmentedSong, { ghostFromMeasureIndex: realCount });
+  }, [displayedSong, showSyncGhosts, syncGhostEstimatedTotal]);
 
   // Click + Drag selection anchor (tracks start coordinates so dragging >=6px inside 1 measure selects that whole measure!)
   const dragSelectRef = useRef<{
@@ -912,6 +995,11 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                 );
               })()}
             {page.primitives.slice(1).map((prim, idx) => renderSvgPrimitive(prim, idx + 1))}
+            {page.ghostPrimitives && page.ghostPrimitives.length > 0 && (
+              <g opacity={0.5} data-testid="ghost-measures-layer">
+                {page.ghostPrimitives.map((prim, idx) => renderSvgPrimitive(prim, idx))}
+              </g>
+            )}
           </g>
 
           {/* 2. Interactive Editor Overlay Layer (Hidden completely in Read-Only Visualization Mode!) */}
@@ -942,6 +1030,116 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                 !linearView && !pickingAnchor && hoveredBarlineIdx === mbox.measureIndex;
               const isHoveredAnchorMeasure =
                 pickingAnchor && hoveredAnchorTarget?.measureIndex === mbox.measureIndex;
+              const isSyncRecordingMode = !linearView && syncMode === 'recording';
+              const isSyncCheckpoint = isSyncRecordingMode && checkpointMeasureSet.has(mbox.measureIndex);
+              const isSyncInterpolated =
+                isSyncRecordingMode &&
+                !isSyncCheckpoint &&
+                syncedMeasureRange !== null &&
+                mbox.measureIndex >= syncedMeasureRange.min &&
+                mbox.measureIndex <= syncedMeasureRange.max;
+              const isHoveredSyncMeasure =
+                isSyncRecordingMode && hoveredSyncRecordMeasure === mbox.measureIndex;
+
+              if (isSyncRecordingMode) {
+                return (
+                  <g
+                    key={mbox.measureIndex}
+                    data-testid={`sync-record-measure-${mbox.measureIndex}`}
+                    data-ghost={mbox.isGhost ? 'true' : 'false'}
+                    className="cursor-pointer"
+                    onPointerEnter={() => setHoveredSyncRecordMeasure(mbox.measureIndex)}
+                    onPointerLeave={() =>
+                      setHoveredSyncRecordMeasure((prev) =>
+                        prev === mbox.measureIndex ? null : prev,
+                      )
+                    }
+                    onPointerDown={(e) => {
+                      if (e.button !== 0) return;
+                      e.stopPropagation();
+                      e.preventDefault();
+                      const nowMs = audioController
+                        ? audioController.getCurrentTimeMs()
+                        : useCifraStore.getState().audioRuntime.currentTimeMs;
+                      recordSyncMeasureClick(mbox.measureIndex, nowMs);
+                    }}
+                  >
+                    <rect
+                      x={mbox.x + 0.5}
+                      y={mbox.y - 3}
+                      width={Math.max(1, mbox.width - 1)}
+                      height={mbox.height + 6}
+                      rx={3}
+                      fill={
+                        isHoveredSyncMeasure
+                          ? 'rgba(14, 165, 233, 0.22)'
+                          : isSyncCheckpoint
+                            ? 'rgba(14, 165, 233, 0.14)'
+                            : isSyncInterpolated
+                              ? 'rgba(16, 185, 129, 0.10)'
+                              : 'transparent'
+                      }
+                      stroke={
+                        isHoveredSyncMeasure
+                          ? '#0284c7'
+                          : isSyncCheckpoint
+                            ? '#0284c7'
+                            : isSyncInterpolated
+                              ? 'rgba(16, 185, 129, 0.45)'
+                              : mbox.isGhost
+                                ? 'rgba(100, 116, 139, 0.2)'
+                                : 'transparent'
+                      }
+                      strokeWidth={isHoveredSyncMeasure || isSyncCheckpoint ? 1.5 : 0.8}
+                      strokeDasharray={
+                        isHoveredSyncMeasure || isSyncCheckpoint
+                          ? undefined
+                          : mbox.isGhost
+                            ? '2.5 2.5'
+                            : undefined
+                      }
+                    />
+                    {isSyncCheckpoint && (
+                      <circle
+                        cx={mbox.x + 7}
+                        cy={mbox.y + 4}
+                        r={3.2}
+                        fill="#0284c7"
+                        pointerEvents="none"
+                      />
+                    )}
+                    {isHoveredSyncMeasure && (
+                      <g pointerEvents="none">
+                        <rect
+                          x={Math.max(
+                            4,
+                            Math.min(page.width - 48, mbox.x + mbox.width / 2 - 22),
+                          )}
+                          y={Math.max(2, mbox.y - 15)}
+                          width={44}
+                          height={11}
+                          rx={3}
+                          fill="#0284c7"
+                        />
+                        <text
+                          x={Math.max(
+                            26,
+                            Math.min(page.width - 26, mbox.x + mbox.width / 2),
+                          )}
+                          y={Math.max(10, mbox.y - 7)}
+                          textAnchor="middle"
+                          fontFamily="Inter, system-ui, sans-serif"
+                          fontWeight={700}
+                          fontSize={6.8}
+                          fill="#ffffff"
+                        >
+                          {`c.${mbox.measureIndex + 1}`}
+                        </text>
+                      </g>
+                    )}
+                  </g>
+                );
+              }
 
               return (
                 <g

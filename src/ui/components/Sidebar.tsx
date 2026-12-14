@@ -1,36 +1,50 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   ArrowDown,
   ArrowDownWideNarrow,
   ArrowUp,
   ArrowUpNarrowWide,
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
+  ClipboardCopy,
+  Columns2,
+  Copy,
   FileDown,
+  Filter,
   FolderPlus,
+  Headphones,
   Layers,
   Link2,
   ListMusic,
+  Minimize2,
   MoreVertical,
   Music2,
   Package,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   Search,
   Share2,
+  Square,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { useLongPressController } from '../hooks/useLongPress';
 import { AppSelect } from './CustomControls';
+import { SidebarBatchBar } from './SidebarBatchBar';
 import { getEffectiveSongBpm } from '../../core/sync/beatSyncEngine';
 import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   useSettingsStore,
+  type AllSongsAudioFilter,
   type AllSongsSortBy,
 } from '../../store/useSettingsStore';
 import {
@@ -53,9 +67,43 @@ import {
   sanitizeExportFilename,
   triggerDownload,
 } from '../../core/pdf/pdfExporter';
+import {
+  buildDuplicateVersionGroups,
+  buildSongSetlistMap,
+  formatSetlistAsWhatsAppText,
+  getSongAudioStatus,
+  partitionSetlistsForDisplay,
+} from '../../core/library/libraryUtils';
+
+const LIBRARY_DRAG_MIME = 'application/x-cifra-library-songs';
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 interface SidebarProps {
-  /** Enable click-and-drag right-edge resizing on desktop horizontal viewports (default: true) */
+  /** Enable click-and-drag right-edge resizing & 2-column expand on desktop horizontal viewports (default: true) */
   resizable?: boolean;
 }
 
@@ -64,24 +112,41 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   const songs = useCifraStore((s) => s.songs);
   const activeSongId = useCifraStore((s) => s.activeSongId);
   const activeSetlistId = useCifraStore((s) => s.activeSetlistId);
+  const sidebarExpanded = useCifraStore((s) => s.sidebarExpanded);
 
   const selectSong = useCifraStore((s) => s.selectSong);
   const addSong = useCifraStore((s) => s.addSong);
+  const duplicateSong = useCifraStore((s) => s.duplicateSong);
   const deleteSong = useCifraStore((s) => s.deleteSong);
+  const deleteSongs = useCifraStore((s) => s.deleteSongs);
+  const renameSongVersion = useCifraStore((s) => s.renameSongVersion);
   const addSongToSetlist = useCifraStore((s) => s.addSongToSetlist);
+  const addSongsToSetlist = useCifraStore((s) => s.addSongsToSetlist);
   const removeSongFromSetlist = useCifraStore((s) => s.removeSongFromSetlist);
+  const removeSongsFromSetlist = useCifraStore((s) => s.removeSongsFromSetlist);
+  const moveSongsBetweenSetlists = useCifraStore((s) => s.moveSongsBetweenSetlists);
   const reorderSongInSetlist = useCifraStore((s) => s.reorderSongInSetlist);
   const switchSetlistEntryVersion = useCifraStore((s) => s.switchSetlistEntryVersion);
   const addSetlist = useCifraStore((s) => s.addSetlist);
+  const duplicateSetlist = useCifraStore((s) => s.duplicateSetlist);
   const renameSetlist = useCifraStore((s) => s.renameSetlist);
+  const moveSetlistOrder = useCifraStore((s) => s.moveSetlistOrder);
+  const toggleSetlistPinned = useCifraStore((s) => s.toggleSetlistPinned);
+  const toggleSetlistArchived = useCifraStore((s) => s.toggleSetlistArchived);
   const toggleSetlistCollapse = useCifraStore((s) => s.toggleSetlistCollapse);
   const deleteSetlist = useCifraStore((s) => s.deleteSetlist);
   const setPlaylistEntryKey = useCifraStore((s) => s.setPlaylistEntryKey);
   const importCifraBundle = useCifraStore((s) => s.importCifraBundle);
+  const toggleSidebarExpanded = useCifraStore((s) => s.toggleSidebarExpanded);
+  const setDuplicateModalOpen = useCifraStore((s) => s.setDuplicateModalOpen);
   const showToast = useCifraStore((s) => s.showToast);
 
   const allSongsFilterArtist = useSettingsStore((s) => s.allSongsFilterArtist);
   const allSongsFilterGenre = useSettingsStore((s) => s.allSongsFilterGenre);
+  const allSongsFilterKey = useSettingsStore((s) => s.allSongsFilterKey);
+  const allSongsFilterAudio = useSettingsStore((s) => s.allSongsFilterAudio);
+  const allSongsFilterOrphan = useSettingsStore((s) => s.allSongsFilterOrphan);
+  const allSongsFilterMultiVersion = useSettingsStore((s) => s.allSongsFilterMultiVersion);
   const allSongsSortBy = useSettingsStore((s) => s.allSongsSortBy);
   const allSongsSortDir = useSettingsStore((s) => s.allSongsSortDir);
   const sidebarWidth = useSettingsStore((s) => s.sidebarWidth);
@@ -89,12 +154,37 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   const setSidebarWidth = useSettingsStore((s) => s.setSidebarWidth);
   const setAllSongsFilterArtist = useSettingsStore((s) => s.setAllSongsFilterArtist);
   const setAllSongsFilterGenre = useSettingsStore((s) => s.setAllSongsFilterGenre);
+  const setAllSongsFilterKey = useSettingsStore((s) => s.setAllSongsFilterKey);
+  const setAllSongsFilterAudio = useSettingsStore((s) => s.setAllSongsFilterAudio);
+  const setAllSongsFilterOrphan = useSettingsStore((s) => s.setAllSongsFilterOrphan);
+  const setAllSongsFilterMultiVersion = useSettingsStore((s) => s.setAllSongsFilterMultiVersion);
   const setAllSongsSortBy = useSettingsStore((s) => s.setAllSongsSortBy);
   const toggleAllSongsSortDir = useSettingsStore((s) => s.toggleAllSongsSortDir);
   const resetAllSongsFilters = useSettingsStore((s) => s.resetAllSongsFilters);
 
+  const isExpanded = resizable && sidebarExpanded;
+
   const [tab, setTab] = useState<'setlists' | 'all'>('setlists');
-  const [query, setQuery] = useState('');
+  const [allQuery, setAllQuery] = useState('');
+  const [setlistQuery, setSetlistQuery] = useState('');
+  const [searchActiveSetlistOnly, setSearchActiveSetlistOnly] = useState(false);
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [extraFiltersOpen, setExtraFiltersOpen] = useState(false);
+
+  // Batch Selection Mode (works in both "Todas as músicas" and "Setlists", + Ctrl/Cmd+Click)
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedAllIds, setSelectedAllIds] = useState<string[]>([]);
+  const [lastSelectedAllId, setLastSelectedAllId] = useState<string | null>(null);
+  const [selectedSetlistScope, setSelectedSetlistScope] = useState<{
+    setlistId: string;
+    songIds: string[];
+    lastSongId: string | null;
+  } | null>(null);
+
+  // Inline version rename in "Todas as músicas"
+  const [editingVersionSongId, setEditingVersionSongId] = useState<string | null>(null);
+  const [editingVersionDraft, setEditingVersionDraft] = useState('');
+
   const [exportingSetlistId, setExportingSetlistId] = useState<string | null>(null);
   const [addMenuSongId, setAddMenuSongId] = useState<string | null>(null);
   const [editingSetlistId, setEditingSetlistId] = useState<string | null>(null);
@@ -120,6 +210,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   } | null>(null);
   const [setlistMenu, setSetlistMenu] = useState<{
     setlist: Setlist;
+    canMoveUp: boolean;
+    canMoveDown: boolean;
     top: number;
     left: number;
   } | null>(null);
@@ -144,12 +236,19 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   const [resizingWidth, setResizingWidth] = useState(false);
   const [irealPasteOpen, setIrealPasteOpen] = useState(false);
   const [irealLinkInput, setIrealLinkInput] = useState('');
+
+  // Internal setlist reorder drag state
   const [dragState, setDragState] = useState<{ setlistId: string; fromIdx: number } | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     setlistId: string;
     index: number;
     position: 'above' | 'below';
   } | null>(null);
+
+  // Cross-column drag state (Todas as músicas -> Setlists)
+  const [libraryDragSongIds, setLibraryDragSongIds] = useState<string[] | null>(null);
+  const [libraryDropSetlistId, setLibraryDropSetlistId] = useState<string | null>(null);
+
   const pointerDragRef = useRef<{
     pointerId: number;
     setlistId: string;
@@ -162,10 +261,21 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     autoScrollRaf: number | null;
   } | null>(null);
 
-  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const libraryPointerDragRef = useRef<{
+    pointerId: number;
+    songIds: string[];
+    moved: boolean;
+    startX: number;
+    startY: number;
+    targetHeaderSetlistId: string | null;
+    targetCard: { setlistId: string; idx: number; pos: 'above' | 'below' } | null;
+  } | null>(null);
+
+  const setlistsScrollRef = useRef<HTMLDivElement | null>(null);
   const bundleInputRef = useRef<HTMLInputElement | null>(null);
   const importMenuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const versionInputRef = useRef<HTMLInputElement | null>(null);
   const keyPickerRef = useRef<HTMLDivElement | null>(null);
   const versionMenuRef = useRef<HTMLDivElement | null>(null);
   const setlistMenuRef = useRef<HTMLDivElement | null>(null);
@@ -189,6 +299,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     setSongActionMenu(null);
   };
 
+  const exitSelectionMode = () => {
+    setSelectionMode(false);
+    setSelectedAllIds([]);
+    setLastSelectedAllId(null);
+    setSelectedSetlistScope(null);
+  };
+
   const stopPointerDragAutoScroll = () => {
     const pd = pointerDragRef.current;
     if (pd && pd.autoScrollRaf !== null) {
@@ -200,6 +317,42 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   useEffect(() => {
     return () => stopPointerDragAutoScroll();
   }, []);
+
+  // Escape exits batch selection mode when no floating modal/menu is intercepting
+  useEffect(() => {
+    if (!selectionMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        exitSelectionMode();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectionMode]);
+
+  // Prune deleted songs from active batch selections
+  useEffect(() => {
+    const validIds = new Set(songs.map((s) => s.id));
+    setSelectedAllIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+    setSelectedSetlistScope((prev) => {
+      if (!prev) return null;
+      const sl = setlists.find((s) => s.id === prev.setlistId);
+      if (!sl) return null;
+      const inSl = new Set((sl.entries ?? []).map((e) => e.songId));
+      const nextIds = prev.songIds.filter((id) => validIds.has(id) && inSl.has(id));
+      if (nextIds.length === prev.songIds.length) return prev;
+      return nextIds.length > 0 ? { ...prev, songIds: nextIds } : null;
+    });
+  }, [songs, setlists]);
+
+  useEffect(() => {
+    if (!activeSetlistId) {
+      setSearchActiveSetlistOnly(false);
+    }
+  }, [activeSetlistId]);
 
   useEffect(() => {
     if (!setlistMenu) return;
@@ -285,6 +438,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   }, [editingSetlistId]);
 
   useEffect(() => {
+    if (editingVersionSongId) {
+      versionInputRef.current?.focus();
+      versionInputRef.current?.select();
+    }
+  }, [editingVersionSongId]);
+
+  useEffect(() => {
     if (!keyPicker) return;
     const onPointerDown = (e: PointerEvent) => {
       if (keyPickerRef.current && !keyPickerRef.current.contains(e.target as Node)) {
@@ -316,17 +476,47 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     setEditingSetlistId(null);
   };
 
-  const normalizedQ = query.trim().toLowerCase();
+  const startRenameVersion = (song: SongDocument, fallbackLabel: string) => {
+    setEditingVersionSongId(song.id);
+    setEditingVersionDraft(song.meta.version?.trim() || fallbackLabel);
+  };
 
-  const matchesQuery = (s: SongDocument) =>
-    !normalizedQ ||
-    s.meta.title.toLowerCase().includes(normalizedQ) ||
-    s.meta.composer.toLowerCase().includes(normalizedQ) ||
-    s.meta.genre.toLowerCase().includes(normalizedQ);
+  const commitRenameVersion = () => {
+    if (!editingVersionSongId) return;
+    renameSongVersion(editingVersionSongId, editingVersionDraft);
+    setEditingVersionSongId(null);
+  };
 
-  const { artistOptions, genreOptions } = useMemo(() => {
+  const normalizedAllQ = allQuery.trim().toLowerCase();
+  const normalizedSetlistQ = setlistQuery.trim().toLowerCase();
+
+  const matchesText = (s: SongDocument, q: string) =>
+    !q ||
+    s.meta.title.toLowerCase().includes(q) ||
+    s.meta.composer.toLowerCase().includes(q) ||
+    s.meta.genre.toLowerCase().includes(q) ||
+    (s.meta.version ?? '').toLowerCase().includes(q);
+
+  const songSetlistMap = useMemo(() => buildSongSetlistMap(setlists), [setlists]);
+
+  const duplicateGroups = useMemo(
+    () => buildDuplicateVersionGroups(songs, setlists),
+    [songs, setlists],
+  );
+  const multiVersionTitleKeys = useMemo(
+    () => new Set(duplicateGroups.map((g) => g.key)),
+    [duplicateGroups],
+  );
+
+  const partitionedSetlists = useMemo(
+    () => partitionSetlistsForDisplay(setlists),
+    [setlists],
+  );
+
+  const { artistOptions, genreOptions, keyOptions } = useMemo(() => {
     const artistMap = new Map<string, string>();
     const genreMap = new Map<string, string>();
+    const keySet = new Set<string>();
     let hasEmptyArtist = false;
     let hasEmptyGenre = false;
 
@@ -346,6 +536,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         const key = g.toLowerCase();
         if (!genreMap.has(key)) genreMap.set(key, g);
       }
+
+      const k = getSongWrittenKey(s).label;
+      if (k) keySet.add(k);
     }
 
     const sortedArtists = Array.from(artistMap.entries())
@@ -358,9 +551,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
       .map(([value, label]) => ({ value, label }));
     if (hasEmptyGenre) sortedGenres.push({ value: '__none__', label: 'Sem estilo' });
 
+    const sortedKeys = Array.from(keySet)
+      .sort((a, b) => a.localeCompare(b, 'en'))
+      .map((label) => ({ value: label, label }));
+
     return {
       artistOptions: [{ value: '', label: 'Todos artistas' }, ...sortedArtists],
       genreOptions: [{ value: '', label: 'Todos estilos' }, ...sortedGenres],
+      keyOptions: [{ value: '', label: 'Todos os tons' }, ...sortedKeys],
     };
   }, [songs]);
 
@@ -374,11 +572,26 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     return genreOptions.some((o) => o.value === allSongsFilterGenre) ? allSongsFilterGenre : '';
   }, [allSongsFilterGenre, genreOptions]);
 
+  const activeKeyFilter = useMemo(() => {
+    if (!allSongsFilterKey) return '';
+    return keyOptions.some((o) => o.value === allSongsFilterKey) ? allSongsFilterKey : '';
+  }, [allSongsFilterKey, keyOptions]);
+
+  const totalActiveFilterCount =
+    (activeArtistFilter ? 1 : 0) +
+    (activeGenreFilter ? 1 : 0) +
+    (activeKeyFilter ? 1 : 0) +
+    (allSongsFilterAudio ? 1 : 0) +
+    (allSongsFilterOrphan ? 1 : 0) +
+    (allSongsFilterMultiVersion ? 1 : 0);
+
+  const hasAnyAllSongsFilter = totalActiveFilterCount > 0;
+
   const filteredAllSongs = useMemo(() => {
     const dir = allSongsSortDir === 'desc' ? -1 : 1;
 
     const filtered = songs.filter((s) => {
-      if (!matchesQuery(s)) return false;
+      if (!matchesText(s, normalizedAllQ)) return false;
       if (activeArtistFilter) {
         const artistKey = (s.meta.composer || '').trim().toLowerCase();
         if (activeArtistFilter === '__none__') {
@@ -394,6 +607,22 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         } else if (genreKey !== activeGenreFilter) {
           return false;
         }
+      }
+      if (activeKeyFilter) {
+        if (getSongWrittenKey(s).label !== activeKeyFilter) return false;
+      }
+      if (allSongsFilterAudio) {
+        const st = getSongAudioStatus(s);
+        if (allSongsFilterAudio === 'has-audio' && st === 'none') return false;
+        if (allSongsFilterAudio === 'synced' && st !== 'synced') return false;
+        if (allSongsFilterAudio === 'no-audio' && st !== 'none') return false;
+      }
+      if (allSongsFilterOrphan) {
+        if ((songSetlistMap.get(s.id)?.length ?? 0) > 0) return false;
+      }
+      if (allSongsFilterMultiVersion) {
+        const normKey = normalizeSongTitleKey(s.meta.title);
+        if (!normKey || !multiVersionTitleKeys.has(normKey)) return false;
       }
       return true;
     });
@@ -418,7 +647,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         const hasA = ba !== null && ba > 0;
         const hasB = bb !== null && bb > 0;
         if (!hasA && !hasB) return titleCmp;
-        if (!hasA) return 1; // Missing BPM always sinks to the bottom
+        if (!hasA) return 1;
         if (!hasB) return -1;
         if (ba !== bb) return (ba - bb) * dir;
         return titleCmp;
@@ -430,7 +659,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         const hasA = va > 0;
         const hasB = vb > 0;
         if (!hasA && !hasB) return titleCmp;
-        if (!hasA) return 1; // Never viewed always sinks to the bottom
+        if (!hasA) return 1;
         if (!hasB) return -1;
         if (va !== vb) return (va - vb) * dir;
         return titleCmp;
@@ -448,13 +677,170 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     songs,
-    normalizedQ,
+    normalizedAllQ,
     activeArtistFilter,
     activeGenreFilter,
+    activeKeyFilter,
+    allSongsFilterAudio,
+    allSongsFilterOrphan,
+    allSongsFilterMultiVersion,
+    songSetlistMap,
+    multiVersionTitleKeys,
     allSongsSortBy,
     allSongsSortDir,
     lastViewedBySongId,
   ]);
+
+  // Group filteredAllSongs by normalized title preserving sort order
+  const allSongsGroups = useMemo(() => {
+    const groups: Array<{ key: string; title: string; items: SongDocument[] }> = [];
+    const byKey = new Map<string, { key: string; title: string; items: SongDocument[] }>();
+    for (const song of filteredAllSongs) {
+      const k = normalizeSongTitleKey(song.meta.title) || `__id_${song.id}`;
+      let grp = byKey.get(k);
+      if (!grp) {
+        grp = { key: k, title: song.meta.title || 'Sem Título', items: [] };
+        byKey.set(k, grp);
+        groups.push(grp);
+      }
+      grp.items.push(song);
+    }
+    return groups;
+  }, [filteredAllSongs]);
+
+  // Flat visible order of song IDs in "Todas as músicas" for Shift+Click range selection & Select All
+  const visibleAllSongIds = useMemo(
+    () => allSongsGroups.flatMap((g) => g.items.map((s) => s.id)),
+    [allSongsGroups],
+  );
+
+  const selectedAllIdSet = useMemo(() => new Set(selectedAllIds), [selectedAllIds]);
+  const selectedSetlistIdSet = useMemo(
+    () => new Set(selectedSetlistScope?.songIds ?? []),
+    [selectedSetlistScope],
+  );
+
+  const handleToggleAllSongSelection = (songId: string, shiftKey: boolean) => {
+    setSelectionMode(true);
+    if (shiftKey && lastSelectedAllId) {
+      const start = visibleAllSongIds.indexOf(lastSelectedAllId);
+      const end = visibleAllSongIds.indexOf(songId);
+      if (start !== -1 && end !== -1) {
+        const [lo, hi] = start < end ? [start, end] : [end, start];
+        const range = visibleAllSongIds.slice(lo, hi + 1);
+        setSelectedAllIds((prev) => Array.from(new Set([...prev, ...range])));
+        setLastSelectedAllId(songId);
+        return;
+      }
+    }
+    setSelectedAllIds((prev) =>
+      prev.includes(songId) ? prev.filter((id) => id !== songId) : [...prev, songId],
+    );
+    setLastSelectedAllId(songId);
+  };
+
+  const handleToggleSetlistSongSelection = (
+    setlistId: string,
+    songId: string,
+    visibleIdsInSetlist: string[],
+    shiftKey: boolean,
+  ) => {
+    setSelectionMode(true);
+    setSelectedSetlistScope((prev) => {
+      if (!prev || prev.setlistId !== setlistId) {
+        return { setlistId, songIds: [songId], lastSongId: songId };
+      }
+      if (shiftKey && prev.lastSongId) {
+        const start = visibleIdsInSetlist.indexOf(prev.lastSongId);
+        const end = visibleIdsInSetlist.indexOf(songId);
+        if (start !== -1 && end !== -1) {
+          const [lo, hi] = start < end ? [start, end] : [end, start];
+          const range = visibleIdsInSetlist.slice(lo, hi + 1);
+          return {
+            setlistId,
+            songIds: Array.from(new Set([...prev.songIds, ...range])),
+            lastSongId: songId,
+          };
+        }
+      }
+      const exists = prev.songIds.includes(songId);
+      const nextIds = exists
+        ? prev.songIds.filter((id) => id !== songId)
+        : [...prev.songIds, songId];
+      return { setlistId, songIds: nextIds, lastSongId: songId };
+    });
+  };
+
+  const extractDraggedLibrarySongIds = (e: React.DragEvent): string[] | null => {
+    if (libraryDragSongIds && libraryDragSongIds.length > 0) {
+      return libraryDragSongIds;
+    }
+    try {
+      const raw = e.dataTransfer?.getData(LIBRARY_DRAG_MIME);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {
+      // Ignore parse errors
+    }
+    return null;
+  };
+
+  const isLibraryDragActive = (e: React.DragEvent): boolean => {
+    if (libraryDragSongIds && libraryDragSongIds.length > 0) return true;
+    try {
+      return Array.from(e.dataTransfer?.types ?? []).includes(LIBRARY_DRAG_MIME);
+    } catch {
+      return false;
+    }
+  };
+
+  const clearAllDragStates = () => {
+    setDragState(null);
+    setDropTarget(null);
+    setLibraryDragSongIds(null);
+    setLibraryDropSetlistId(null);
+  };
+
+  const handleLibraryDropOntoSetlist = (
+    setlistId: string,
+    songIds: string[],
+    insertIndex?: number,
+  ) => {
+    if (songIds.length === 0) return;
+    addSongsToSetlist(setlistId, songIds, insertIndex);
+    if (songIds.length > 1 && selectedAllIds.length > 0) {
+      setSelectedAllIds([]);
+      setLastSelectedAllId(null);
+    }
+    clearAllDragStates();
+  };
+
+  const resolveCrossColumnPointerTarget = (clientX: number, clientY: number) => {
+    if (typeof document.elementFromPoint === 'function') {
+      const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+      const cardEl = el?.closest('[data-setlist-card="true"]') as HTMLElement | null;
+      if (cardEl && cardEl.dataset.setlistId && cardEl.dataset.setlistIndex !== undefined) {
+        const idx = Number(cardEl.dataset.setlistIndex);
+        if (!Number.isNaN(idx)) {
+          const rect = cardEl.getBoundingClientRect();
+          const pos: 'above' | 'below' =
+            clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+          return {
+            headerSetlistId: null,
+            card: { setlistId: cardEl.dataset.setlistId, idx, pos },
+          };
+        }
+      }
+      const headerEl = el?.closest('[data-setlist-drop-header]') as HTMLElement | null;
+      if (headerEl?.dataset.setlistDropHeader) {
+        return { headerSetlistId: headerEl.dataset.setlistDropHeader, card: null };
+      }
+    }
+    return { headerSetlistId: null, card: null };
+  };
 
   const handleExportSetlistPdf = async (sl: Setlist) => {
     const entries = getSetlistEntries(sl, songs);
@@ -493,6 +879,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     showToast(`Arquivo "${safeName}.cifra" exportado (${entries.length} músicas)!`);
   };
 
+  const handleCopySetlistWhatsApp = async (sl: Setlist) => {
+    const text = formatSetlistAsWhatsAppText(sl, songs);
+    const ok = await copyTextToClipboard(text);
+    showToast(
+      ok
+        ? `Repertório "${sl.name}" copiado para a área de transferência!`
+        : 'Não foi possível copiar o repertório.',
+    );
+  };
+
   const handleImportBundleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -523,7 +919,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
   };
 
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!resizable || e.button !== 0) return;
+    if (!resizable || isExpanded || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
@@ -548,20 +944,1747 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
     window.addEventListener('pointercancel', onEnd);
   };
 
+  const renderAddSetlistMenu = (targetSong: SongDocument) => (
+    <div
+      role="menu"
+      aria-label={`Adicionar ${targetSong.meta.title} a uma Setlist`}
+      className="mt-1 rounded-xl bg-[#242424] p-1.5 shadow-xl ring-1 ring-white/15 space-y-0.5"
+    >
+      <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+        Adicionar à Setlist:
+      </div>
+      {setlists
+        .filter((sl) => !sl.archived)
+        .map((sl) => {
+          const alreadyIn = Boolean(sl.entries?.some((e) => e.songId === targetSong.id));
+          return (
+            <button
+              key={sl.id}
+              type="button"
+              disabled={alreadyIn}
+              onClick={(e) => {
+                e.stopPropagation();
+                addSongToSetlist(sl.id, targetSong.id);
+                setAddMenuSongId(null);
+              }}
+              className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-[11.5px] text-neutral-200 hover:bg-amber-400 hover:text-neutral-950 disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-neutral-200 transition cursor-pointer"
+            >
+              <span className="truncate">{sl.name}</span>
+              {alreadyIn && <span className="text-[9.5px] opacity-75">já está</span>}
+            </button>
+          );
+        })}
+    </div>
+  );
+
+  const renderSongIndicators = (song: SongDocument) => {
+    const audioStatus = getSongAudioStatus(song);
+    const memberSetlists = songSetlistMap.get(song.id) ?? [];
+    if (audioStatus === 'none' && memberSetlists.length === 0) return null;
+    return (
+      <>
+        {audioStatus !== 'none' && (
+          <span
+            data-testid={`song-audio-badge-${song.id}`}
+            title={
+              audioStatus === 'synced'
+                ? 'Áudio sincronizado (Beat Sync)'
+                : 'Áudio vinculado'
+            }
+            className={`inline-flex shrink-0 items-center ${
+              audioStatus === 'synced' ? 'text-amber-300' : 'text-sky-300/80'
+            }`}
+          >
+            <Headphones className="h-2.5 w-2.5" />
+          </span>
+        )}
+        {memberSetlists.length > 0 && (
+          <span
+            data-testid={`song-setlists-badge-${song.id}`}
+            title={`Nas setlists: ${memberSetlists.map((sl) => sl.name).join(', ')}`}
+            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-white/8 px-1 py-0.2 text-[9px] font-medium text-neutral-300"
+          >
+            <ListMusic className="h-2.5 w-2.5 text-neutral-400" />
+            <span>{memberSetlists.length}</span>
+          </span>
+        )}
+      </>
+    );
+  };
+
+  const buildLibraryDragProps = (song: SongDocument) => ({
+    draggable: editingVersionSongId !== song.id,
+    onDragStart: (e: React.DragEvent) => {
+      const ids =
+        selectedAllIdSet.has(song.id) && selectedAllIds.length > 1
+          ? visibleAllSongIds.filter((id) => selectedAllIdSet.has(id))
+          : [song.id];
+      setLibraryDragSongIds(ids);
+      setLibraryDropSetlistId(null);
+      setDropTarget(null);
+      try {
+        e.dataTransfer.effectAllowed = 'copy';
+        e.dataTransfer.setData(LIBRARY_DRAG_MIME, JSON.stringify(ids));
+        e.dataTransfer.setData('text/plain', song.meta.title || 'Música');
+      } catch {
+        // Ignore synthetic event limitations
+      }
+    },
+    onDragEnd: () => {
+      clearAllDragStates();
+    },
+  });
+
+  const renderLibraryTouchDragHandle = (song: SongDocument) => {
+    if (!isExpanded) return null;
+    return (
+      <span
+        title="Arraste para adicionar a uma setlist"
+        onPointerDown={(e) => {
+          if (e.pointerType === 'mouse') return;
+          e.stopPropagation();
+          const ids =
+            selectedAllIdSet.has(song.id) && selectedAllIds.length > 1
+              ? visibleAllSongIds.filter((id) => selectedAllIdSet.has(id))
+              : [song.id];
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            // Ignore
+          }
+          libraryPointerDragRef.current = {
+            pointerId: e.pointerId,
+            songIds: ids,
+            moved: false,
+            startX: e.clientX,
+            startY: e.clientY,
+            targetHeaderSetlistId: null,
+            targetCard: null,
+          };
+          setLibraryDragSongIds(ids);
+        }}
+        onPointerMove={(e) => {
+          const pd = libraryPointerDragRef.current;
+          if (!pd || pd.pointerId !== e.pointerId) return;
+          e.stopPropagation();
+          if (!pd.moved && Math.hypot(e.clientX - pd.startX, e.clientY - pd.startY) >= 6) {
+            pd.moved = true;
+          }
+          if (!pd.moved) return;
+          const hit = resolveCrossColumnPointerTarget(e.clientX, e.clientY);
+          pd.targetHeaderSetlistId = hit.headerSetlistId;
+          pd.targetCard = hit.card;
+          setLibraryDropSetlistId(hit.headerSetlistId);
+          setDropTarget(
+            hit.card
+              ? { setlistId: hit.card.setlistId, index: hit.card.idx, position: hit.card.pos }
+              : null,
+          );
+        }}
+        onPointerUp={(e) => {
+          const pd = libraryPointerDragRef.current;
+          if (!pd || pd.pointerId !== e.pointerId) return;
+          e.stopPropagation();
+          libraryPointerDragRef.current = null;
+          try {
+            if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // Ignore
+          }
+          if (pd.moved) {
+            if (pd.targetCard) {
+              const insertIdx =
+                pd.targetCard.pos === 'below' ? pd.targetCard.idx + 1 : pd.targetCard.idx;
+              handleLibraryDropOntoSetlist(pd.targetCard.setlistId, pd.songIds, insertIdx);
+              return;
+            }
+            if (pd.targetHeaderSetlistId) {
+              handleLibraryDropOntoSetlist(pd.targetHeaderSetlistId, pd.songIds);
+              return;
+            }
+          }
+          clearAllDragStates();
+        }}
+        onPointerCancel={() => {
+          libraryPointerDragRef.current = null;
+          clearAllDragStates();
+        }}
+        className="mr-1 hidden [@media(hover:none)]:inline-flex shrink-0 cursor-grab items-center rounded p-0.5 text-neutral-500 touch-none"
+      >
+        <svg viewBox="0 0 8 14" className="h-3 w-[7px]" fill="currentColor" aria-hidden="true">
+          <circle cx="2" cy="2.5" r="1.15" />
+          <circle cx="6" cy="2.5" r="1.15" />
+          <circle cx="2" cy="7" r="1.15" />
+          <circle cx="6" cy="7" r="1.15" />
+          <circle cx="2" cy="11.5" r="1.15" />
+          <circle cx="6" cy="11.5" r="1.15" />
+        </svg>
+      </span>
+    );
+  };
+
+  const renderAllSongsPane = (standaloneHeader: boolean) => {
+    const audioFilterLabelMap: Record<Exclude<AllSongsAudioFilter, ''>, string> = {
+      'has-audio': 'Com áudio',
+      synced: 'Sincronizado',
+      'no-audio': 'Sem áudio',
+    };
+
+    return (
+      <div
+        data-testid="sidebar-pane-all"
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        {standaloneHeader && (
+          <div className="mb-1.5 flex items-center justify-between gap-1.5 px-0.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-300">
+              <Package className="h-3.5 w-3.5 text-amber-300" />
+              <span>Todas as músicas ({songs.length})</span>
+            </div>
+            <span className="text-[10px] text-neutral-400">
+              Arraste para uma setlist →
+            </span>
+          </div>
+        )}
+
+        {/* Search for Todas as músicas (in expanded mode each column has its own search) */}
+        {standaloneHeader && (
+          <div className="relative mb-2">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
+            <input
+              type="text"
+              aria-label="Buscar em todas as músicas"
+              value={allQuery}
+              onChange={(e) => setAllQuery(e.target.value)}
+              placeholder="Buscar na biblioteca..."
+              className="w-full rounded-lg bg-[#292929] py-1.5 pl-8 pr-6 text-xs text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/5 focus:ring-amber-400/50"
+            />
+            {allQuery && (
+              <button
+                type="button"
+                aria-label="Limpar busca"
+                onClick={() => setAllQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Filters & Sorting controls */}
+        <div
+          data-testid="all-songs-filter-bar"
+          className="mb-2 space-y-1.5 rounded-xl bg-[#2a2a2a]/80 p-1.5 ring-1 ring-white/5"
+        >
+          <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex-1">
+              <AppSelect
+                ariaLabel="Ordenar todas as músicas"
+                value={allSongsSortBy}
+                onChange={(val) => setAllSongsSortBy(val as AllSongsSortBy)}
+                placement="bottom"
+                align="left"
+                menuWidthClass="w-[195px]"
+                groups={[
+                  {
+                    label: 'Ordenar por',
+                    options: [
+                      { value: 'alpha', label: 'Ordem alfabética' },
+                      { value: 'bpm', label: 'BPM' },
+                      { value: 'lastViewed', label: 'Último acesso' },
+                      { value: 'lastEdited', label: 'Última edição' },
+                    ],
+                  },
+                ]}
+                triggerClassName="flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg bg-[#222222] px-2 text-[11px] text-neutral-200 outline-none ring-1 ring-white/5 hover:bg-[#333333] transition cursor-pointer"
+              />
+            </div>
+
+            <button
+              type="button"
+              data-testid="all-songs-sort-dir-btn"
+              title={
+                allSongsSortBy === 'alpha'
+                  ? allSongsSortDir === 'asc'
+                    ? 'A → Z (clique para Z → A)'
+                    : 'Z → A (clique para A → Z)'
+                  : allSongsSortBy === 'bpm'
+                    ? allSongsSortDir === 'asc'
+                      ? 'Mais lenta → Mais rápida'
+                      : 'Mais rápida → Mais lenta'
+                    : allSongsSortDir === 'desc'
+                      ? 'Mais recente primeiro'
+                      : 'Mais antiga primeiro'
+              }
+              aria-label={
+                allSongsSortDir === 'asc'
+                  ? 'Ordenação crescente — inverter direção'
+                  : 'Ordenação decrescente — inverter direção'
+              }
+              onClick={toggleAllSongsSortDir}
+              className="flex h-7 w-7 [@media(hover:none)]:h-9 [@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg bg-[#222222] text-neutral-300 ring-1 ring-white/5 hover:bg-[#333333] hover:text-amber-300 transition cursor-pointer"
+            >
+              {allSongsSortDir === 'asc' ? (
+                <ArrowUpNarrowWide className="h-3.5 w-3.5" />
+              ) : (
+                <ArrowDownWideNarrow className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="all-songs-more-filters-btn"
+              aria-expanded={extraFiltersOpen}
+              title="Filtros (Artista, Estilo, Tom, Áudio, Sem setlist, Versões)"
+              onClick={() => setExtraFiltersOpen((v) => !v)}
+              className={`relative flex h-7 [@media(hover:none)]:h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-[10.5px] font-medium ring-1 transition cursor-pointer ${
+                extraFiltersOpen || totalActiveFilterCount > 0
+                  ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
+                  : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
+              }`}
+            >
+              <Filter className="h-3 w-3" />
+              <span className="hidden sm:inline">Filtros</span>
+              {totalActiveFilterCount > 0 && (
+                <span className="rounded-full bg-amber-400 px-1 text-[9px] font-bold text-neutral-950">
+                  {totalActiveFilterCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {/* Collapsible unified filters drawer (Artista, Estilo, Tom, Áudio/Sync, Sem setlist, Múltiplas versões) */}
+          {extraFiltersOpen && (
+            <div
+              data-testid="all-songs-extra-filters-panel"
+              className="space-y-1.5 border-t border-white/8 pt-1.5"
+            >
+              <div className="grid grid-cols-2 gap-1.5">
+                <AppSelect
+                  ariaLabel="Filtrar por artista"
+                  value={activeArtistFilter}
+                  onChange={(val) => setAllSongsFilterArtist(val)}
+                  placement="bottom"
+                  align="left"
+                  menuWidthClass="w-[210px] max-h-56 overflow-y-auto"
+                  groups={[{ label: 'Artista', options: artistOptions }]}
+                  triggerClassName={`flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg px-2 text-[11px] outline-none ring-1 transition cursor-pointer ${
+                    activeArtistFilter
+                      ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
+                      : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
+                  }`}
+                />
+                <AppSelect
+                  ariaLabel="Filtrar por estilo"
+                  value={activeGenreFilter}
+                  onChange={(val) => setAllSongsFilterGenre(val)}
+                  placement="bottom"
+                  align="right"
+                  menuWidthClass="w-[190px] max-h-56 overflow-y-auto"
+                  groups={[{ label: 'Estilo', options: genreOptions }]}
+                  triggerClassName={`flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg px-2 text-[11px] outline-none ring-1 transition cursor-pointer ${
+                    activeGenreFilter
+                      ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
+                      : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
+                  }`}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <AppSelect
+                  ariaLabel="Filtrar por tom"
+                  value={activeKeyFilter}
+                  onChange={(val) => setAllSongsFilterKey(val)}
+                  placement="bottom"
+                  align="left"
+                  menuWidthClass="w-[150px] max-h-56 overflow-y-auto"
+                  groups={[{ label: 'Tom escrito', options: keyOptions }]}
+                  triggerClassName={`flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg px-2 text-[11px] outline-none ring-1 transition cursor-pointer ${
+                    activeKeyFilter
+                      ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
+                      : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
+                  }`}
+                />
+                <AppSelect
+                  ariaLabel="Filtrar por áudio"
+                  value={allSongsFilterAudio}
+                  onChange={(val) => setAllSongsFilterAudio(val as AllSongsAudioFilter)}
+                  placement="bottom"
+                  align="right"
+                  menuWidthClass="w-[165px]"
+                  groups={[
+                    {
+                      label: 'Áudio',
+                      options: [
+                        { value: '', label: 'Qualquer áudio' },
+                        { value: 'has-audio', label: 'Com áudio' },
+                        { value: 'synced', label: 'Sincronizado' },
+                        { value: 'no-audio', label: 'Sem áudio' },
+                      ],
+                    },
+                  ]}
+                  triggerClassName={`flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg px-2 text-[11px] outline-none ring-1 transition cursor-pointer ${
+                    allSongsFilterAudio
+                      ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
+                      : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
+                  }`}
+                />
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  data-testid="filter-orphan-toggle"
+                  aria-pressed={allSongsFilterOrphan}
+                  onClick={() => setAllSongsFilterOrphan(!allSongsFilterOrphan)}
+                  className={`rounded-lg px-2 py-1 text-[10.5px] font-medium ring-1 transition cursor-pointer ${
+                    allSongsFilterOrphan
+                      ? 'bg-amber-400 text-neutral-950 ring-amber-300'
+                      : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
+                  }`}
+                >
+                  Sem setlist
+                </button>
+                <button
+                  type="button"
+                  data-testid="filter-multiversion-toggle"
+                  aria-pressed={allSongsFilterMultiVersion}
+                  onClick={() => setAllSongsFilterMultiVersion(!allSongsFilterMultiVersion)}
+                  className={`rounded-lg px-2 py-1 text-[10.5px] font-medium ring-1 transition cursor-pointer ${
+                    allSongsFilterMultiVersion
+                      ? 'bg-amber-400 text-neutral-950 ring-amber-300'
+                      : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
+                  }`}
+                >
+                  Múltiplas versões
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Active filter chips + Clear button */}
+          {hasAnyAllSongsFilter && (
+            <div className="flex flex-wrap items-center justify-between gap-1 px-0.5 pt-0.5 text-[10px]">
+              <div className="flex flex-wrap items-center gap-1 min-w-0">
+                <span className="text-neutral-400">
+                  {filteredAllSongs.length} de {songs.length}
+                </span>
+                {activeArtistFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setAllSongsFilterArtist('')}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-400/15 px-1.5 py-0.2 text-[9.5px] text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                  >
+                    {artistOptions.find((o) => o.value === activeArtistFilter)?.label ?? activeArtistFilter}{' '}
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+                {activeGenreFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setAllSongsFilterGenre('')}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-400/15 px-1.5 py-0.2 text-[9.5px] text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                  >
+                    {genreOptions.find((o) => o.value === activeGenreFilter)?.label ?? activeGenreFilter}{' '}
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+                {activeKeyFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setAllSongsFilterKey('')}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-400/15 px-1.5 py-0.2 text-[9.5px] text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                  >
+                    Tom: {activeKeyFilter} <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+                {allSongsFilterAudio && (
+                  <button
+                    type="button"
+                    onClick={() => setAllSongsFilterAudio('')}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-400/15 px-1.5 py-0.2 text-[9.5px] text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                  >
+                    {audioFilterLabelMap[allSongsFilterAudio]} <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+                {allSongsFilterOrphan && (
+                  <button
+                    type="button"
+                    onClick={() => setAllSongsFilterOrphan(false)}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-400/15 px-1.5 py-0.2 text-[9.5px] text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                  >
+                    Sem setlist <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+                {allSongsFilterMultiVersion && (
+                  <button
+                    type="button"
+                    onClick={() => setAllSongsFilterMultiVersion(false)}
+                    className="inline-flex items-center gap-0.5 rounded-full bg-amber-400/15 px-1.5 py-0.2 text-[9.5px] text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                  >
+                    Versões <X className="h-2.5 w-2.5" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                data-testid="all-songs-clear-filters-btn"
+                onClick={resetAllSongsFilters}
+                className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-amber-300 hover:bg-amber-400/15 transition cursor-pointer"
+              >
+                <X className="h-2.5 w-2.5" />
+                <span>Limpar filtros</span>
+              </button>
+            </div>
+          )}
+
+          {/* Review duplicate versions quick trigger when any multi-version group exists */}
+          {duplicateGroups.length > 0 && (
+            <button
+              type="button"
+              data-testid="open-duplicate-versions-btn"
+              onClick={() => setDuplicateModalOpen(true)}
+              className="flex w-full items-center justify-between gap-1.5 rounded-lg bg-[#232323] px-2 py-1 text-[10.5px] text-neutral-300 ring-1 ring-white/5 hover:bg-amber-400/15 hover:text-amber-200 hover:ring-amber-400/30 transition cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5 truncate">
+                <Layers className="h-3 w-3 shrink-0 text-amber-300" />
+                <span className="truncate">Revisar versões / duplicatas</span>
+              </span>
+              <span className="shrink-0 rounded-full bg-amber-400/20 px-1.5 py-0.2 text-[9.5px] font-semibold text-amber-300">
+                {duplicateGroups.length}
+              </span>
+            </button>
+          )}
+        </div>
+
+        {/* Scrollable "Todas as músicas" list */}
+        <div className="min-h-0 flex-1 overflow-y-auto pr-0.5 space-y-1">
+          {filteredAllSongs.length === 0 ? (
+            <div className="px-2 py-4 text-center text-xs italic text-neutral-500">
+              Nenhuma música encontrada
+            </div>
+          ) : (
+            allSongsGroups.map((group) => {
+              if (group.items.length === 1) {
+                const song = group.items[0];
+                const active = song.id === activeSongId && activeSetlistId === null;
+                const isSelected = selectedAllIdSet.has(song.id);
+                const writtenKey = getSongWrittenKey(song);
+                const showingMenu = addMenuSongId === song.id;
+                const dragProps = buildLibraryDragProps(song);
+
+                return (
+                  <div key={song.id} className="relative">
+                    <div
+                      data-testid={`all-song-card-${song.id}`}
+                      {...dragProps}
+                      className={`group flex items-center justify-between rounded-lg px-2 py-1.5 text-[12.5px] cursor-pointer transition ${
+                        isSelected
+                          ? 'bg-amber-400/18 text-amber-100 ring-1 ring-amber-400/50'
+                          : active
+                            ? 'bg-[#252525] text-amber-300 font-medium shadow-sm ring-1 ring-amber-400/25'
+                            : song.id === activeSongId
+                              ? 'bg-[#2c2c2c] text-neutral-100'
+                              : 'text-neutral-300 hover:bg-white/5 hover:text-white'
+                      }`}
+                      onClick={(e) => {
+                        setAddMenuSongId(null);
+                        if (selectionMode || e.ctrlKey || e.metaKey) {
+                          e.preventDefault();
+                          handleToggleAllSongSelection(song.id, e.shiftKey);
+                          return;
+                        }
+                        selectSong(song.id, null);
+                      }}
+                    >
+                      {selectionMode && (
+                        <span className="mr-1.5 shrink-0 text-amber-300">
+                          {isSelected ? (
+                            <CheckSquare className="h-3.5 w-3.5" />
+                          ) : (
+                            <Square className="h-3.5 w-3.5 text-neutral-500" />
+                          )}
+                        </span>
+                      )}
+                      {renderLibraryTouchDragHandle(song)}
+
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate">{song.meta.title || 'Sem Título'}</div>
+                        <div className="flex items-center gap-1.5 text-[10px] text-neutral-400">
+                          <span className="rounded bg-[#222222] px-1 py-0.2 font-semibold text-neutral-300">
+                            {writtenKey.label}
+                          </span>
+                          {allSongsSortBy === 'bpm' && getEffectiveSongBpm(song).bpm && (
+                            <span className="rounded bg-amber-400/15 px-1 py-0.2 font-mono font-semibold text-amber-300">
+                              {getEffectiveSongBpm(song).bpm} BPM
+                            </span>
+                          )}
+                          {renderSongIndicators(song)}
+                          {(song.meta.composer || song.meta.version) && (
+                            <span className="truncate">
+                              {[song.meta.composer, song.meta.version].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {!selectionMode && (
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {setlists.some((sl) => !sl.archived) && (
+                            <button
+                              type="button"
+                              title="Adicionar música a uma Setlist"
+                              aria-label={`Adicionar ${song.meta.title} a uma setlist`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setAddMenuSongId(showingMenu ? null : song.id);
+                              }}
+                              className="rounded p-1 text-neutral-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-white/10 hover:text-amber-300 transition"
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid={`all-song-duplicate-btn-${song.id}`}
+                            title="Duplicar música"
+                            aria-label={`Duplicar ${song.meta.title || 'Sem Título'}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAddMenuSongId(null);
+                              duplicateSong(song.id);
+                            }}
+                            className="rounded p-1 text-neutral-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-white/10 hover:text-sky-300 transition"
+                          >
+                            <Copy className="h-3 w-3" />
+                          </button>
+                          {songs.length > 1 && (
+                            <button
+                              type="button"
+                              title="Apagar música"
+                              aria-label={`Excluir ${song.meta.title}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPendingDelete({ song, setlist: null });
+                              }}
+                              className="rounded p-1 text-neutral-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-red-500/20 hover:text-red-300 transition"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {showingMenu && renderAddSetlistMenu(song)}
+                  </div>
+                );
+              }
+
+              // Multiple versions with the same song title -> grouped card with version sub-items underneath
+              const hasActiveChild = group.items.some((s) => s.id === activeSongId);
+              return (
+                <div
+                  key={`grp_${group.key}`}
+                  data-testid={`all-song-group-${group.key}`}
+                  className="rounded-xl bg-[#2f2f2f]/60 p-1.5 ring-1 ring-white/5 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-1.5 px-1.5 pt-0.5">
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={`truncate text-[12.5px] font-medium ${
+                          hasActiveChild ? 'text-amber-300' : 'text-neutral-100'
+                        }`}
+                      >
+                        {group.title}
+                      </div>
+                    </div>
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-400/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-300">
+                      <Layers className="h-2.5 w-2.5" />
+                      {group.items.length} versões
+                    </span>
+                  </div>
+
+                  <div className="ml-2 border-l border-white/10 pl-2 space-y-0.5">
+                    {group.items.map((verSong, vIdx) => {
+                      const active = verSong.id === activeSongId && activeSetlistId === null;
+                      const isSelected = selectedAllIdSet.has(verSong.id);
+                      const writtenKey = getSongWrittenKey(verSong);
+                      const showingMenu = addMenuSongId === verSong.id;
+                      const verLabel = verSong.meta.version?.trim() || `Versão ${vIdx + 1}`;
+                      const isEditingVer = editingVersionSongId === verSong.id;
+                      const dragProps = buildLibraryDragProps(verSong);
+
+                      return (
+                        <div key={verSong.id} className="relative">
+                          <div
+                            data-testid={`all-song-version-${verSong.id}`}
+                            {...dragProps}
+                            className={`group flex items-center justify-between rounded-lg px-2 py-1 text-[11.5px] cursor-pointer transition ${
+                              isSelected
+                                ? 'bg-amber-400/18 text-amber-100 ring-1 ring-amber-400/50'
+                                : active
+                                  ? 'bg-[#252525] text-amber-300 font-medium shadow-sm ring-1 ring-amber-400/25'
+                                  : verSong.id === activeSongId
+                                    ? 'bg-[#2c2c2c] text-neutral-100'
+                                    : 'text-neutral-300 hover:bg-white/5 hover:text-white'
+                            }`}
+                            onClick={(e) => {
+                              if (isEditingVer) return;
+                              setAddMenuSongId(null);
+                              if (selectionMode || e.ctrlKey || e.metaKey) {
+                                e.preventDefault();
+                                handleToggleAllSongSelection(verSong.id, e.shiftKey);
+                                return;
+                              }
+                              selectSong(verSong.id, null);
+                            }}
+                          >
+                            {selectionMode && (
+                              <span className="mr-1.5 shrink-0 text-amber-300">
+                                {isSelected ? (
+                                  <CheckSquare className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Square className="h-3.5 w-3.5 text-neutral-500" />
+                                )}
+                              </span>
+                            )}
+                            {renderLibraryTouchDragHandle(verSong)}
+
+                            <div className="min-w-0 flex-1">
+                              {isEditingVer ? (
+                                <input
+                                  ref={versionInputRef}
+                                  type="text"
+                                  aria-label={`Renomear versão ${verLabel}`}
+                                  data-testid={`all-song-rename-version-input-${verSong.id}`}
+                                  value={editingVersionDraft}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => setEditingVersionDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      commitRenameVersion();
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      setEditingVersionSongId(null);
+                                    }
+                                  }}
+                                  onBlur={commitRenameVersion}
+                                  className="w-full rounded bg-[#1d1d1d] px-1.5 py-0.5 text-[11px] font-medium text-neutral-100 outline-none ring-1 ring-amber-400/70"
+                                />
+                              ) : (
+                                <>
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      onDoubleClick={(e) => {
+                                        e.stopPropagation();
+                                        startRenameVersion(verSong, verLabel);
+                                      }}
+                                      title="Duplo-clique para renomear versão"
+                                      className="truncate font-medium"
+                                    >
+                                      {verLabel}
+                                    </span>
+                                    <span className="rounded bg-[#222222] px-1 text-[9.5px] font-semibold text-neutral-300">
+                                      {writtenKey.label}
+                                    </span>
+                                    {renderSongIndicators(verSong)}
+                                  </div>
+                                  {(verSong.meta.composer || verSong.meta.arranger) && (
+                                    <div className="truncate text-[9.5px] text-neutral-400">
+                                      {[
+                                        verSong.meta.composer,
+                                        verSong.meta.arranger ? `arr. ${verSong.meta.arranger}` : '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </div>
+
+                            {!selectionMode && !isEditingVer && (
+                              <div className="flex items-center gap-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  data-testid={`all-song-rename-version-btn-${verSong.id}`}
+                                  title={`Renomear ${verLabel}`}
+                                  aria-label={`Renomear versão ${verLabel}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    startRenameVersion(verSong, verLabel);
+                                  }}
+                                  className="rounded p-1 text-neutral-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-white/10 hover:text-amber-300 transition"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                                {setlists.some((sl) => !sl.archived) && (
+                                  <button
+                                    type="button"
+                                    title={`Adicionar ${verLabel} a uma Setlist`}
+                                    aria-label={`Adicionar ${verSong.meta.title} (${verLabel}) a uma setlist`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setAddMenuSongId(showingMenu ? null : verSong.id);
+                                    }}
+                                    className="rounded p-1 text-neutral-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-white/10 hover:text-amber-300 transition"
+                                  >
+                                    <Plus className="h-3 w-3" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  data-testid={`all-song-duplicate-btn-${verSong.id}`}
+                                  title={`Duplicar ${verLabel}`}
+                                  aria-label={`Duplicar ${verSong.meta.title || 'Sem Título'} (${verLabel})`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setAddMenuSongId(null);
+                                    duplicateSong(verSong.id);
+                                  }}
+                                  className="rounded p-1 text-neutral-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-white/10 hover:text-sky-300 transition"
+                                >
+                                  <Copy className="h-3 w-3" />
+                                </button>
+                                {songs.length > 1 && (
+                                  <button
+                                    type="button"
+                                    title={`Apagar ${verLabel}`}
+                                    aria-label={`Excluir ${verSong.meta.title} (${verLabel})`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPendingDelete({ song: verSong, setlist: null });
+                                    }}
+                                    className="rounded p-1 text-neutral-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-red-500/20 hover:text-red-300 transition"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {showingMenu && renderAddSetlistMenu(verSong)}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Batch selection action bar for "Todas as músicas" */}
+        {selectionMode && (!isExpanded || selectedAllIds.length > 0 || !selectedSetlistScope) && (
+          <SidebarBatchBar
+            scope="all"
+            selectedSongIds={selectedAllIds}
+            allVisibleSongIds={visibleAllSongIds}
+            songs={songs}
+            setlists={setlists}
+            onSelectAllVisible={() => setSelectedAllIds(visibleAllSongIds)}
+            onClearSelection={exitSelectionMode}
+            onAddToSetlist={(slId, ids) => addSongsToSetlist(slId, ids)}
+            onDeleteSongs={deleteSongs}
+            showToast={showToast}
+          />
+        )}
+      </div>
+    );
+  };
+
+  const renderSetlistSection = (
+    sl: Setlist,
+    idxInBucket: number,
+    bucketLen: number,
+  ) => {
+    const allEntries = getSetlistEntries(sl, songs);
+    const titleMatchesQ =
+      normalizedSetlistQ.length > 0 && sl.name.toLowerCase().includes(normalizedSetlistQ);
+    const entries = allEntries
+      .map((item, origIdx) => ({ ...item, position: origIdx + 1, origIdx }))
+      .filter(({ song }) => titleMatchesQ || matchesText(song, normalizedSetlistQ));
+
+    // When searching, hide setlists that have zero matching songs (unless title matched)
+    if (normalizedSetlistQ && entries.length === 0 && !titleMatchesQ) {
+      return null;
+    }
+
+    const isCollapsed = Boolean(sl.collapsed) && !normalizedSetlistQ;
+    const canReorder = !normalizedSetlistQ && !selectionMode && allEntries.length > 1;
+    const visibleIdsInSetlist = entries.map((e) => e.song.id);
+    const isLibraryHeaderHover = libraryDropSetlistId === sl.id;
+
+    const commitDrop = (fromIdx: number, targetIdx: number, pos: 'above' | 'below') => {
+      const rawInsert = pos === 'below' ? targetIdx + 1 : targetIdx;
+      const toIdx = rawInsert > fromIdx ? rawInsert - 1 : rawInsert;
+      if (toIdx !== fromIdx) {
+        reorderSongInSetlist(sl.id, fromIdx, toIdx);
+      }
+    };
+
+    const resolvePointerDropTarget = (clientX: number, clientY: number) => {
+      let cardEl: HTMLElement | null = null;
+      if (typeof document.elementFromPoint === 'function') {
+        const hit = document
+          .elementFromPoint(clientX, clientY)
+          ?.closest('[data-setlist-card="true"]') as HTMLElement | null;
+        if (hit && hit.dataset.setlistId === sl.id) {
+          cardEl = hit;
+        }
+      }
+      if (!cardEl) {
+        const cards = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            `[data-setlist-card="true"][data-setlist-id="${sl.id}"]`,
+          ),
+        );
+        for (const c of cards) {
+          const r = c.getBoundingClientRect();
+          if (clientY >= r.top && clientY <= r.bottom) {
+            cardEl = c;
+            break;
+          }
+        }
+        if (!cardEl && cards.length > 0) {
+          const firstRect = cards[0].getBoundingClientRect();
+          const lastRect = cards[cards.length - 1].getBoundingClientRect();
+          if (clientY < firstRect.top) cardEl = cards[0];
+          else if (clientY > lastRect.bottom) cardEl = cards[cards.length - 1];
+        }
+      }
+      if (!cardEl) return null;
+      const idx = Number(cardEl.dataset.setlistIndex);
+      if (Number.isNaN(idx)) return null;
+      const rect = cardEl.getBoundingClientRect();
+      const pos: 'above' | 'below' =
+        clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+      return { idx, pos };
+    };
+
+    const startAutoScrollIfNeeded = () => {
+      const pd = pointerDragRef.current;
+      if (!pd || pd.autoScrollRaf !== null) return;
+      const step = () => {
+        const cur = pointerDragRef.current;
+        const scroller = setlistsScrollRef.current;
+        if (!cur || !scroller) {
+          if (cur) cur.autoScrollRaf = null;
+          return;
+        }
+        const rect = scroller.getBoundingClientRect();
+        const edge = 48;
+        let delta = 0;
+        if (cur.lastClientY < rect.top + edge) {
+          delta = -Math.max(2, Math.round(((rect.top + edge - cur.lastClientY) / edge) * 9));
+        } else if (cur.lastClientY > rect.bottom - edge) {
+          delta = Math.max(2, Math.round(((cur.lastClientY - (rect.bottom - edge)) / edge) * 9));
+        }
+        if (delta !== 0) {
+          scroller.scrollTop += delta;
+          cur.autoScrollRaf = requestAnimationFrame(step);
+        } else {
+          cur.autoScrollRaf = null;
+        }
+      };
+      pd.autoScrollRaf = requestAnimationFrame(step);
+    };
+
+    const openSetlistMenuAt = (clientX: number, clientY: number) => {
+      closeAllFloatingMenus();
+      const { top, left } = clampMenuPosition(clientX, clientY, 224, 380);
+      setSetlistMenu({
+        setlist: sl,
+        canMoveUp: idxInBucket > 0,
+        canMoveDown: idxInBucket < bucketLen - 1,
+        top,
+        left,
+      });
+    };
+
+    const headerLongPressProps = longPress.bind(
+      ({ clientX, clientY }) => openSetlistMenuAt(clientX, clientY),
+      editingSetlistId !== sl.id,
+    );
+
+    return (
+      <div key={sl.id} className="select-none">
+        <div
+          data-setlist-drop-header={sl.id}
+          onDragOver={(e) => {
+            if (!isLibraryDragActive(e)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+            if (libraryDropSetlistId !== sl.id) {
+              setLibraryDropSetlistId(sl.id);
+            }
+            if (dropTarget) setDropTarget(null);
+          }}
+          onDragLeave={() => {
+            if (libraryDropSetlistId === sl.id) {
+              setLibraryDropSetlistId(null);
+            }
+          }}
+          onDrop={(e) => {
+            const ids = extractDraggedLibrarySongIds(e);
+            if (!ids) return;
+            e.preventDefault();
+            e.stopPropagation();
+            handleLibraryDropOntoSetlist(sl.id, ids);
+          }}
+          className={`group flex items-center justify-between rounded-lg px-1.5 py-1 transition ${
+            isLibraryHeaderHover
+              ? 'bg-amber-400/20 ring-1 ring-amber-400'
+              : 'hover:bg-white/5'
+          }`}
+        >
+          {editingSetlistId === sl.id ? (
+            <div className="flex flex-1 items-center gap-1.5 min-w-0">
+              {isCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+              )}
+              <input
+                ref={renameInputRef}
+                type="text"
+                aria-label={`Renomear setlist ${sl.name}`}
+                value={editingSetlistName}
+                onChange={(e) => setEditingSetlistName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitRenameSetlist();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditingSetlistId(null);
+                  }
+                }}
+                onBlur={commitRenameSetlist}
+                className="w-full min-w-0 rounded bg-[#242424] px-1.5 py-0.5 text-[12.5px] font-medium text-neutral-100 outline-none ring-1 ring-amber-400/70"
+              />
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid={`setlist-header-${sl.id}`}
+              {...headerLongPressProps}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                openSetlistMenuAt(e.clientX, e.clientY);
+              }}
+              onClick={() => {
+                if (longPress.shouldSuppressClick()) return;
+                toggleSetlistCollapse(sl.id);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                startRenameSetlist(sl);
+              }}
+              title="Clique para expandir · Duplo-clique ou segure para opções"
+              className="flex flex-1 items-center gap-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-200 min-w-0 touch-manipulation"
+            >
+              {isCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+              )}
+              {sl.pinned && (
+                <Pin
+                  data-testid={`setlist-pinned-icon-${sl.id}`}
+                  className="h-3 w-3 shrink-0 text-amber-300"
+                />
+              )}
+              <span className="truncate">{sl.name}</span>
+              <span className="shrink-0 text-[10px] font-normal text-neutral-500">
+                {allEntries.length}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid={`setlist-menu-btn-${sl.id}`}
+            data-no-longpress="true"
+            title={`Mais opções da setlist ${sl.name}`}
+            aria-label={`Mais opções da setlist ${sl.name}`}
+            aria-haspopup="menu"
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              openSetlistMenuAt(rect.left - 140, rect.bottom + 4);
+            }}
+            className="ml-1 flex h-6 w-6 [@media(hover:none)]:h-8 [@media(hover:none)]:w-8 shrink-0 items-center justify-center rounded-lg text-neutral-400 opacity-75 hover:bg-white/10 hover:text-white hover:opacity-100 [@media(hover:none)]:opacity-100 transition touch-manipulation"
+          >
+            <MoreVertical className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {!isCollapsed && (
+          <div
+            onDragOver={(e) => {
+              if (!isLibraryDragActive(e) || entries.length > 0) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (libraryDropSetlistId !== sl.id) setLibraryDropSetlistId(sl.id);
+            }}
+            onDrop={(e) => {
+              const ids = extractDraggedLibrarySongIds(e);
+              if (!ids || entries.length > 0) return;
+              e.preventDefault();
+              e.stopPropagation();
+              handleLibraryDropOntoSetlist(sl.id, ids);
+            }}
+            className="mt-0.5 ml-1.5 space-y-0.5 border-l border-white/10 pl-1"
+          >
+            {entries.length === 0 ? (
+              <div
+                className={`rounded px-2 py-1 text-[11px] italic transition ${
+                  isLibraryHeaderHover
+                    ? 'bg-amber-400/15 text-amber-200'
+                    : 'text-neutral-500'
+                }`}
+              >
+                {isLibraryHeaderHover ? 'Solte para adicionar aqui' : 'Nenhuma música'}
+              </div>
+            ) : (
+              entries.map(({ entry, song, position, origIdx }) => {
+                const active = song.id === activeSongId && activeSetlistId === sl.id;
+                const isSelectedInThisSl =
+                  selectedSetlistScope?.setlistId === sl.id && selectedSetlistIdSet.has(song.id);
+                const written = getSongWrittenKey(song);
+                const hasOverride =
+                  Boolean(entry.targetKey) && entry.targetKey !== written.label;
+                const songVersions = getSongVersions(songs, song.meta.title);
+                const hasMultipleVersions = songVersions.length > 1;
+                const isDragging =
+                  dragState?.setlistId === sl.id && dragState.fromIdx === origIdx;
+                const showDropAbove =
+                  dropTarget?.setlistId === sl.id &&
+                  dropTarget.index === origIdx &&
+                  dropTarget.position === 'above' &&
+                  (Boolean(libraryDragSongIds) || dragState?.fromIdx !== origIdx);
+                const showDropBelow =
+                  dropTarget?.setlistId === sl.id &&
+                  dropTarget.index === origIdx &&
+                  dropTarget.position === 'below' &&
+                  (Boolean(libraryDragSongIds) || dragState?.fromIdx !== origIdx);
+
+                const openVersionMenuAt = (clientX: number, clientY: number) => {
+                  if (!hasMultipleVersions) return;
+                  closeAllFloatingMenus();
+                  const menuH = Math.min(260, 44 + songVersions.length * 42);
+                  const { top, left } = clampMenuPosition(clientX, clientY, 216, menuH);
+                  setVersionMenu({
+                    setlistId: sl.id,
+                    setlistName: sl.name,
+                    currentSongId: song.id,
+                    songTitle: song.meta.title || 'Sem Título',
+                    versions: songVersions,
+                    top,
+                    left,
+                  });
+                };
+
+                const openSongActionMenuAt = (clientX: number, clientY: number) => {
+                  closeAllFloatingMenus();
+                  const { top, left } = clampMenuPosition(clientX, clientY, 224, 240);
+                  setSongActionMenu({
+                    setlist: sl,
+                    song,
+                    origIdx,
+                    totalCount: allEntries.length,
+                    canReorder,
+                    writtenLabel: written.label,
+                    isMinor: written.isMinor,
+                    currentKey: entry.targetKey,
+                    versions: songVersions,
+                    top,
+                    left,
+                  });
+                };
+
+                const songLongPressProps = longPress.bind(
+                  ({ clientX, clientY }) => openSongActionMenuAt(clientX, clientY),
+                  !selectionMode,
+                );
+
+                return (
+                  <div
+                    key={`${sl.id}_${song.id}`}
+                    data-testid={`setlist-song-card-${sl.id}-${song.id}`}
+                    data-setlist-card="true"
+                    data-setlist-id={sl.id}
+                    data-setlist-index={origIdx}
+                    title={
+                      selectionMode
+                        ? 'Clique para selecionar · Shift+Clique para intervalo'
+                        : hasMultipleVersions
+                          ? 'Botão direito para trocar versão · Ctrl/Cmd+Clique para selecionar'
+                          : 'Botão direito para opções · Ctrl/Cmd+Clique para selecionar'
+                    }
+                    draggable={canReorder}
+                    {...songLongPressProps}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (hasMultipleVersions) {
+                        openVersionMenuAt(e.clientX, e.clientY);
+                      } else {
+                        openSongActionMenuAt(e.clientX, e.clientY);
+                      }
+                    }}
+                    onDragStart={(e) => {
+                      longPress.cancel();
+                      if (!canReorder) return;
+                      setDragState({ setlistId: sl.id, fromIdx: origIdx });
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', String(origIdx));
+                    }}
+                    onDragOver={(e) => {
+                      const incomingLib = isLibraryDragActive(e);
+                      const internalReorder =
+                        canReorder && dragState && dragState.setlistId === sl.id;
+                      if (!incomingLib && !internalReorder) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = incomingLib ? 'copy' : 'move';
+                      if (incomingLib && libraryDropSetlistId) {
+                        setLibraryDropSetlistId(null);
+                      }
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos: 'above' | 'below' =
+                        Number.isFinite(e.clientY) && rect.height > 0
+                          ? e.clientY < rect.top + rect.height / 2
+                            ? 'above'
+                            : 'below'
+                          : internalReorder && origIdx < dragState!.fromIdx
+                            ? 'above'
+                            : 'below';
+                      if (
+                        dropTarget?.setlistId !== sl.id ||
+                        dropTarget.index !== origIdx ||
+                        dropTarget.position !== pos
+                      ) {
+                        setDropTarget({ setlistId: sl.id, index: origIdx, position: pos });
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const libIds = extractDraggedLibrarySongIds(e);
+                      if (libIds) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const pos: 'above' | 'below' =
+                          dropTarget?.setlistId === sl.id && dropTarget.index === origIdx
+                            ? dropTarget.position
+                            : Number.isFinite(e.clientY) && rect.height > 0
+                              ? e.clientY < rect.top + rect.height / 2
+                                ? 'above'
+                                : 'below'
+                              : 'below';
+                        const insertIdx = pos === 'below' ? origIdx + 1 : origIdx;
+                        handleLibraryDropOntoSetlist(sl.id, libIds, insertIdx);
+                        return;
+                      }
+                      if (!canReorder || !dragState || dragState.setlistId !== sl.id) return;
+                      e.preventDefault();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos: 'above' | 'below' =
+                        dropTarget?.setlistId === sl.id && dropTarget.index === origIdx
+                          ? dropTarget.position
+                          : Number.isFinite(e.clientY) && rect.height > 0
+                            ? e.clientY < rect.top + rect.height / 2
+                              ? 'above'
+                              : 'below'
+                            : origIdx < dragState.fromIdx
+                              ? 'above'
+                              : 'below';
+                      commitDrop(dragState.fromIdx, origIdx, pos);
+                      setDragState(null);
+                      setDropTarget(null);
+                    }}
+                    onDragEnd={() => {
+                      setDragState(null);
+                      setDropTarget(null);
+                    }}
+                    className={`relative group flex items-center justify-between rounded-lg pl-0.5 pr-1.5 py-1.5 text-[12.5px] cursor-pointer transition ${
+                      isSelectedInThisSl
+                        ? 'bg-amber-400/18 text-amber-100 ring-1 ring-amber-400/50'
+                        : isDragging
+                          ? 'opacity-80 scale-[1.01] bg-[#333333] ring-2 ring-amber-400/75 shadow-lg z-10'
+                          : active
+                            ? 'bg-[#252525] text-amber-300 font-medium shadow-sm ring-1 ring-amber-400/25'
+                            : song.id === activeSongId
+                              ? 'bg-[#2b2b2b] text-neutral-100'
+                              : 'text-neutral-300 hover:bg-white/5 hover:text-white'
+                    }`}
+                    onClick={(e) => {
+                      if (longPress.shouldSuppressClick()) return;
+                      if (selectionMode || e.ctrlKey || e.metaKey) {
+                        e.preventDefault();
+                        handleToggleSetlistSongSelection(
+                          sl.id,
+                          song.id,
+                          visibleIdsInSetlist,
+                          e.shiftKey,
+                        );
+                        return;
+                      }
+                      selectSong(song.id, sl.id);
+                    }}
+                  >
+                    {showDropAbove && (
+                      <div className="pointer-events-none absolute -top-[2px] left-1 right-1 h-[2px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)]" />
+                    )}
+                    {showDropBelow && (
+                      <div className="pointer-events-none absolute -bottom-[2px] left-1 right-1 h-[2px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)]" />
+                    )}
+
+                    {/* Checkbox when in Selection Mode, OR Pointer-Events Drag Handle + 1-based Position */}
+                    {selectionMode ? (
+                      <span className="ml-1 mr-1.5 shrink-0 text-amber-300">
+                        {isSelectedInThisSl ? (
+                          <CheckSquare className="h-3.5 w-3.5" />
+                        ) : (
+                          <Square className="h-3.5 w-3.5 text-neutral-500" />
+                        )}
+                      </span>
+                    ) : (
+                      <div
+                        data-testid={`setlist-song-drag-${sl.id}-${song.id}`}
+                        data-no-longpress="true"
+                        title={
+                          canReorder ? 'Arraste para cima ou para baixo para reordenar' : undefined
+                        }
+                        onPointerDown={(e) => {
+                          if (!canReorder || e.pointerType === 'mouse') return;
+                          e.stopPropagation();
+                          longPress.cancel();
+                          try {
+                            e.currentTarget.setPointerCapture?.(e.pointerId);
+                          } catch {
+                            // Ignore capture errors in synthetic test environments
+                          }
+                          pointerDragRef.current = {
+                            pointerId: e.pointerId,
+                            setlistId: sl.id,
+                            fromIdx: origIdx,
+                            targetIdx: origIdx,
+                            position: 'above',
+                            moved: false,
+                            startY: e.clientY,
+                            lastClientY: e.clientY,
+                            autoScrollRaf: null,
+                          };
+                          setDragState({ setlistId: sl.id, fromIdx: origIdx });
+                          try {
+                            navigator.vibrate?.(12);
+                          } catch {
+                            // Ignore
+                          }
+                        }}
+                        onPointerMove={(e) => {
+                          const pd = pointerDragRef.current;
+                          if (!pd || pd.setlistId !== sl.id || pd.pointerId !== e.pointerId) {
+                            return;
+                          }
+                          e.stopPropagation();
+                          pd.lastClientY = e.clientY;
+                          if (!pd.moved && Math.abs(e.clientY - pd.startY) >= 4) {
+                            pd.moved = true;
+                          }
+                          startAutoScrollIfNeeded();
+                          const hit = resolvePointerDropTarget(e.clientX, e.clientY);
+                          if (!hit) return;
+                          pd.targetIdx = hit.idx;
+                          pd.position = hit.pos;
+                          pd.moved = true;
+                          setDropTarget((prev) =>
+                            prev?.setlistId === sl.id &&
+                            prev.index === hit.idx &&
+                            prev.position === hit.pos
+                              ? prev
+                              : { setlistId: sl.id, index: hit.idx, position: hit.pos },
+                          );
+                        }}
+                        onPointerUp={(e) => {
+                          const pd = pointerDragRef.current;
+                          if (!pd || pd.pointerId !== e.pointerId) return;
+                          e.stopPropagation();
+                          stopPointerDragAutoScroll();
+                          pointerDragRef.current = null;
+                          try {
+                            if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                              e.currentTarget.releasePointerCapture(e.pointerId);
+                            }
+                          } catch {
+                            // Ignore
+                          }
+                          if (pd.moved) {
+                            commitDrop(pd.fromIdx, pd.targetIdx, pd.position);
+                          }
+                          setDragState(null);
+                          setDropTarget(null);
+                        }}
+                        onPointerCancel={(e) => {
+                          const pd = pointerDragRef.current;
+                          if (!pd || pd.pointerId !== e.pointerId) return;
+                          stopPointerDragAutoScroll();
+                          pointerDragRef.current = null;
+                          setDragState(null);
+                          setDropTarget(null);
+                        }}
+                        onClick={(e) => {
+                          if (canReorder) e.stopPropagation();
+                        }}
+                        className={`mr-1.5 flex shrink-0 items-center gap-[2px] rounded py-0.5 pl-0.5 pr-0.5 select-none ${
+                          canReorder
+                            ? 'cursor-grab active:cursor-grabbing touch-none hover:bg-white/5'
+                            : ''
+                        }`}
+                      >
+                        {canReorder && (
+                          <svg
+                            viewBox="0 0 8 14"
+                            className="h-3 w-[7px] text-neutral-500/75 shrink-0"
+                            fill="currentColor"
+                            aria-hidden="true"
+                          >
+                            <circle cx="2" cy="2.5" r="1.15" />
+                            <circle cx="6" cy="2.5" r="1.15" />
+                            <circle cx="2" cy="7" r="1.15" />
+                            <circle cx="6" cy="7" r="1.15" />
+                            <circle cx="2" cy="11.5" r="1.15" />
+                            <circle cx="6" cy="11.5" r="1.15" />
+                          </svg>
+                        )}
+                        <span
+                          data-testid={`setlist-song-pos-${sl.id}-${song.id}`}
+                          className={`min-w-[13px] text-right font-normal tabular-nums text-[13px] leading-tight ${
+                            active ? 'text-amber-300/80' : 'text-neutral-500'
+                          }`}
+                        >
+                          {position}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate">{song.meta.title || 'Sem Título'}</div>
+                      {(song.meta.composer || song.meta.version) && (
+                        <div className="truncate text-[10px] text-neutral-400">
+                          {song.meta.composer}
+                          {song.meta.composer && song.meta.version ? ' · ' : ''}
+                          {song.meta.version && (
+                            <span className="text-amber-300/80">{song.meta.version}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        data-no-longpress="true"
+                        aria-label={`Tom de ${song.meta.title} na setlist ${sl.name}`}
+                        title={
+                          hasOverride
+                            ? `Tom na setlist "${sl.name}": ${entry.targetKey} (original: ${written.label})`
+                            : `Tom original (${written.label}) — clique para alterar só nesta setlist`
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (keyPicker?.setlistId === sl.id && keyPicker.songId === song.id) {
+                            setKeyPicker(null);
+                            return;
+                          }
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const popoverH = 192;
+                          const top = Math.max(
+                            8,
+                            Math.min(window.innerHeight - popoverH - 8, rect.bottom + 4),
+                          );
+                          const left = Math.max(
+                            8,
+                            Math.min(window.innerWidth - 208, rect.left - 80),
+                          );
+                          setKeyPicker({
+                            setlistId: sl.id,
+                            setlistName: sl.name,
+                            songId: song.id,
+                            writtenLabel: written.label,
+                            isMinor: written.isMinor,
+                            currentKey: entry.targetKey,
+                            top,
+                            left,
+                          });
+                        }}
+                        className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold tracking-tight transition cursor-pointer ${
+                          hasOverride
+                            ? 'text-amber-300 hover:bg-amber-400/15'
+                            : 'text-neutral-400 hover:bg-white/10 hover:text-neutral-100'
+                        }`}
+                      >
+                        {entry.targetKey ?? written.label}
+                      </button>
+
+                      {!selectionMode && (
+                        <>
+                          <button
+                            type="button"
+                            data-no-longpress="true"
+                            title="Remover da Setlist ou Apagar de tudo"
+                            aria-label={`Excluir ${song.meta.title} da setlist`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPendingDelete({ song, setlist: sl });
+                            }}
+                            className="rounded p-1 text-neutral-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:hidden hover:bg-red-500/20 hover:text-red-300 transition"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            data-no-longpress="true"
+                            title={`Mais ações para ${song.meta.title}`}
+                            aria-label={`Mais ações para ${song.meta.title} na setlist ${sl.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              openSongActionMenuAt(rect.left - 160, rect.bottom + 4);
+                            }}
+                            className="hidden [@media(hover:none)]:flex h-7 w-7 items-center justify-center rounded-lg text-neutral-400 active:bg-white/10 active:text-white transition touch-manipulation"
+                          >
+                            <MoreVertical className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderSetlistsPane = (standaloneHeader: boolean) => {
+    const activeSlObj = activeSetlistId
+      ? setlists.find((sl) => sl.id === activeSetlistId) ?? null
+      : null;
+
+    const filterByScope = (list: Setlist[]) =>
+      searchActiveSetlistOnly && activeSlObj
+        ? list.filter((sl) => sl.id === activeSlObj.id)
+        : list;
+
+    const pinnedToRender = filterByScope(partitionedSetlists.pinned);
+    const activeToRender = filterByScope(partitionedSetlists.active);
+    const archivedToRender = filterByScope(partitionedSetlists.archived);
+
+    const renderedPinned = pinnedToRender
+      .map((sl, i) => renderSetlistSection(sl, i, partitionedSetlists.pinned.length))
+      .filter(Boolean);
+    const renderedActive = activeToRender
+      .map((sl, i) => renderSetlistSection(sl, i, partitionedSetlists.active.length))
+      .filter(Boolean);
+    const renderedArchived = archivedToRender
+      .map((sl, i) => renderSetlistSection(sl, i, partitionedSetlists.archived.length))
+      .filter(Boolean);
+
+    const totalVisibleSections =
+      renderedPinned.length + renderedActive.length + renderedArchived.length;
+
+    const selectedSlObj = selectedSetlistScope
+      ? setlists.find((sl) => sl.id === selectedSetlistScope.setlistId) ?? null
+      : null;
+    const selectedSlVisibleIds = selectedSlObj
+      ? getSetlistEntries(selectedSlObj, songs)
+          .filter(({ song }) => matchesText(song, normalizedSetlistQ))
+          .map(({ song }) => song.id)
+      : [];
+
+    const showArchivedSection = archivedToRender.length > 0 && (
+      !normalizedSetlistQ || renderedArchived.length > 0
+    );
+    const archivedIsExpanded = archivedOpen || Boolean(normalizedSetlistQ);
+
+    return (
+      <div
+        data-testid="sidebar-pane-setlists"
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        {standaloneHeader && (
+          <div className="mb-1.5 flex items-center justify-between gap-1.5 px-0.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-300">
+              <ListMusic className="h-3.5 w-3.5 text-amber-300" />
+              <span>Setlists ({setlists.length})</span>
+            </div>
+            {libraryDragSongIds && (
+              <span className="rounded-full bg-amber-400/20 px-2 py-0.2 text-[10px] font-semibold text-amber-300">
+                Solte numa setlist ({libraryDragSongIds.length})
+              </span>
+            )}
+          </div>
+        )}
+
+        {standaloneHeader && (
+          <div className="relative mb-2">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
+            <input
+              type="text"
+              aria-label="Buscar nas setlists"
+              value={setlistQuery}
+              onChange={(e) => setSetlistQuery(e.target.value)}
+              placeholder="Buscar nas setlists..."
+              className="w-full rounded-lg bg-[#292929] py-1.5 pl-8 pr-6 text-xs text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/5 focus:ring-amber-400/50"
+            />
+            {setlistQuery && (
+              <button
+                type="button"
+                aria-label="Limpar busca das setlists"
+                onClick={() => setSetlistQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-white cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Quick scope toggle: filter only inside active setlist */}
+        {activeSlObj && setlists.length > 1 && (
+          <div className="mb-2 flex items-center gap-1.5 px-0.5">
+            <button
+              type="button"
+              data-testid="setlist-search-scope-toggle"
+              aria-pressed={searchActiveSetlistOnly}
+              onClick={() => setSearchActiveSetlistOnly((v) => !v)}
+              className={`inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ring-1 transition cursor-pointer ${
+                searchActiveSetlistOnly
+                  ? 'bg-amber-400 text-neutral-950 ring-amber-300'
+                  : 'bg-[#292929] text-neutral-300 ring-white/8 hover:bg-white/10'
+              }`}
+            >
+              <Filter className="h-2.5 w-2.5 shrink-0" />
+              <span className="truncate">Só em &ldquo;{activeSlObj.name}&rdquo;</span>
+            </button>
+          </div>
+        )}
+
+        <div
+          ref={setlistsScrollRef}
+          className="min-h-0 flex-1 overflow-y-auto pr-0.5 space-y-2.5"
+        >
+          {totalVisibleSections === 0 ? (
+            <div className="px-2 py-6 text-center text-xs italic text-neutral-500">
+              {normalizedSetlistQ
+                ? 'Nenhuma música encontrada nas setlists'
+                : 'Nenhuma setlist criada ainda'}
+            </div>
+          ) : (
+            <>
+              {renderedPinned.length > 0 && (
+                <div data-testid="setlists-pinned-group" className="space-y-2">
+                  {renderedPinned}
+                </div>
+              )}
+
+              {renderedPinned.length > 0 && renderedActive.length > 0 && (
+                <div className="border-t border-white/8" />
+              )}
+
+              {renderedActive.length > 0 && (
+                <div data-testid="setlists-active-group" className="space-y-2.5">
+                  {renderedActive}
+                </div>
+              )}
+
+              {showArchivedSection && (
+                <div
+                  data-testid="setlists-archived-section"
+                  className="pt-1 border-t border-white/10"
+                >
+                  <button
+                    type="button"
+                    data-testid="setlists-archived-toggle"
+                    aria-expanded={archivedIsExpanded}
+                    onClick={() => setArchivedOpen((v) => !v)}
+                    className="flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-[11px] font-medium text-neutral-400 hover:bg-white/5 hover:text-neutral-200 transition cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {archivedIsExpanded ? (
+                        <ChevronDown className="h-3 w-3" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3" />
+                      )}
+                      <Archive className="h-3 w-3" />
+                      <span>Arquivadas ({archivedToRender.length})</span>
+                    </span>
+                  </button>
+                  {archivedIsExpanded && (
+                    <div className="mt-1 space-y-2 opacity-85">{renderedArchived}</div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Batch selection action bar for Setlists */}
+        {selectionMode && (!isExpanded || (selectedSetlistScope && selectedSetlistScope.songIds.length > 0)) && (
+          <SidebarBatchBar
+            scope="setlist"
+            sourceSetlist={selectedSlObj}
+            selectedSongIds={selectedSetlistScope?.songIds ?? []}
+            allVisibleSongIds={selectedSlVisibleIds}
+            songs={songs}
+            setlists={setlists}
+            onSelectAllVisible={() => {
+              if (!selectedSlObj) return;
+              setSelectedSetlistScope({
+                setlistId: selectedSlObj.id,
+                songIds: selectedSlVisibleIds,
+                lastSongId: selectedSlVisibleIds[selectedSlVisibleIds.length - 1] ?? null,
+              });
+            }}
+            onClearSelection={exitSelectionMode}
+            onAddToSetlist={(slId, ids) => addSongsToSetlist(slId, ids)}
+            onMoveOrCopyBetweenSetlists={moveSongsBetweenSetlists}
+            onRemoveFromSetlist={removeSongsFromSetlist}
+            onDeleteSongs={deleteSongs}
+            showToast={showToast}
+          />
+        )}
+      </div>
+    );
+  };
+
   return (
     <aside
       data-testid="sidebar-panel"
+      data-expanded={isExpanded ? 'true' : 'false'}
       style={
-        resizable
+        resizable && !isExpanded
           ? ({ '--sidebar-width': `${sidebarWidth}px` } as React.CSSProperties)
           : undefined
       }
       className={`relative flex h-full w-[240px] ${
-        resizable ? 'md:w-[var(--sidebar-width)]' : ''
+        isExpanded
+          ? 'md:w-full'
+          : resizable
+            ? 'md:w-[var(--sidebar-width)]'
+            : ''
       } shrink-0 flex-col rounded-2xl bg-[#383838] p-3.5 text-neutral-200 shadow-inner`}
     >
-      {/* Desktop right-edge resize handle (Editor & Visualization horizontal modes) */}
-      {resizable && (
+      {/* Desktop right-edge resize handle (disabled while in 2/3 expanded dual-column mode) */}
+      {resizable && !isExpanded && (
         <div
           role="separator"
           tabIndex={0}
@@ -601,22 +2724,31 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
           />
         </div>
       )}
-      {/* Header: Cifra Logo + "Músicas" + New Song / New Setlist / Import .cifra */}
-      <div className="mb-2.5 flex items-center justify-between">
+
+      {/* Header: Cifra Logo + "Músicas" + Actions (New Song, New Setlist, Import, Select Mode, Expand 2-col) */}
+      <div className="mb-2.5 flex items-center justify-between gap-1">
         <div className="flex items-center gap-2 min-w-0">
           <img
             src="/logo.png"
             alt="Cifra"
             className="h-7 w-7 shrink-0 rounded-lg shadow-sm select-none"
           />
-          <h1 className="text-[19px] font-medium tracking-wide text-neutral-100 truncate">Músicas</h1>
+          <h1 className="text-[19px] font-medium tracking-wide text-neutral-100 truncate">
+            Músicas
+          </h1>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             title="Nova Música"
-            onClick={() => addSong(tab === 'all' ? null : (activeSetlistId ?? setlists[0]?.id ?? null))}
-            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-white transition"
+            onClick={() =>
+              addSong(
+                !isExpanded && tab === 'all'
+                  ? null
+                  : (activeSetlistId ?? setlists[0]?.id ?? null),
+              )
+            }
+            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-white transition cursor-pointer"
           >
             <Plus className="h-4 w-4" />
           </button>
@@ -624,13 +2756,63 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
             type="button"
             title="Nova Setlist"
             onClick={() => {
-              setTab('setlists');
+              if (!isExpanded) setTab('setlists');
               addSetlist();
             }}
-            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-white transition"
+            className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-white transition cursor-pointer"
           >
             <FolderPlus className="h-3.5 w-3.5" />
           </button>
+          <button
+            type="button"
+            data-testid="sidebar-select-mode-btn"
+            aria-pressed={selectionMode}
+            title={
+              selectionMode
+                ? 'Sair do modo seleção (Esc)'
+                : 'Selecionar várias músicas (ou Ctrl/Cmd+Clique)'
+            }
+            aria-label="Modo seleção múltipla"
+            onClick={() => {
+              if (selectionMode) {
+                exitSelectionMode();
+              } else {
+                setSelectionMode(true);
+              }
+            }}
+            className={`flex h-7 w-7 items-center justify-center rounded-lg transition cursor-pointer ${
+              selectionMode
+                ? 'bg-amber-400 text-neutral-950'
+                : 'bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-amber-300'
+            }`}
+          >
+            <CheckSquare className="h-3.5 w-3.5" />
+          </button>
+          {resizable && (
+            <button
+              type="button"
+              data-testid="sidebar-expand-btn"
+              aria-pressed={isExpanded}
+              title={
+                isExpanded
+                  ? 'Recolher biblioteca para modo compacto'
+                  : 'Expandir biblioteca em 2 colunas (2/3 da tela)'
+              }
+              aria-label={isExpanded ? 'Recolher biblioteca' : 'Expandir biblioteca'}
+              onClick={() => toggleSidebarExpanded()}
+              className={`hidden md:flex h-7 w-7 items-center justify-center rounded-lg transition cursor-pointer ${
+                isExpanded
+                  ? 'bg-amber-400 text-neutral-950'
+                  : 'bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-amber-300'
+              }`}
+            >
+              {isExpanded ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Columns2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
           <div ref={importMenuRef} className="relative">
             <button
               type="button"
@@ -719,943 +2901,84 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         </div>
       </div>
 
-      {/* Tabs: Setlists | Todas as músicas (iReal Pro library view) */}
-      <div
-        role="tablist"
-        aria-label="Visualização da biblioteca"
-        className="mb-2.5 grid grid-cols-2 gap-1 rounded-xl bg-[#272727] p-1"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'setlists'}
-          onClick={() => setTab('setlists')}
-          className={`flex items-center justify-center gap-1 rounded-lg py-1 text-[11px] font-medium transition ${
-            tab === 'setlists'
-              ? 'bg-[#3d3d3d] text-amber-300 shadow-sm'
-              : 'text-neutral-400 hover:text-neutral-200'
-          }`}
-        >
-          <ListMusic className="h-3 w-3 shrink-0" />
-          <span>Setlists ({setlists.length})</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'all'}
-          onClick={() => setTab('all')}
-          className={`flex items-center justify-center gap-1 rounded-lg py-1 text-[11px] font-medium transition ${
-            tab === 'all'
-              ? 'bg-[#3d3d3d] text-amber-300 shadow-sm'
-              : 'text-neutral-400 hover:text-neutral-200'
-          }`}
-        >
-          <Package className="h-3 w-3 shrink-0" />
-          <span className="truncate">Todas as músicas</span>
-        </button>
-      </div>
-
-      {/* Compact search */}
-      <div className="relative mb-2">
-        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
-        <input
-          type="text"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Buscar..."
-          className="w-full rounded-lg bg-[#292929] py-1.5 pl-8 pr-2.5 text-xs text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/5 focus:ring-amber-400/50"
-        />
-      </div>
-
-      {/* Filters & Sorting controls exclusively for "Todas as músicas" */}
-      {tab === 'all' && (
+      {/* Main content: Dual-Column Expanded Mode vs Compact Tabbed Mode */}
+      {isExpanded ? (
         <div
-          data-testid="all-songs-filter-bar"
-          className="mb-2.5 space-y-1.5 rounded-xl bg-[#2a2a2a]/80 p-1.5 ring-1 ring-white/5"
+          data-testid="sidebar-dual-pane"
+          className="grid min-h-0 flex-1 grid-cols-2 gap-3"
         >
-          <div className="grid grid-cols-2 gap-1.5">
-            <AppSelect
-              ariaLabel="Filtrar por artista"
-              value={activeArtistFilter}
-              onChange={(val) => setAllSongsFilterArtist(val)}
-              placement="bottom"
-              align="left"
-              menuWidthClass="w-[210px] max-h-56 overflow-y-auto"
-              groups={[{ label: 'Artista', options: artistOptions }]}
-              triggerClassName={`flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg px-2 text-[11px] outline-none ring-1 transition cursor-pointer ${
-                activeArtistFilter
-                  ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
-                  : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
-              }`}
-            />
-            <AppSelect
-              ariaLabel="Filtrar por estilo"
-              value={activeGenreFilter}
-              onChange={(val) => setAllSongsFilterGenre(val)}
-              placement="bottom"
-              align="right"
-              menuWidthClass="w-[190px] max-h-56 overflow-y-auto"
-              groups={[{ label: 'Estilo', options: genreOptions }]}
-              triggerClassName={`flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg px-2 text-[11px] outline-none ring-1 transition cursor-pointer ${
-                activeGenreFilter
-                  ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
-                  : 'bg-[#222222] text-neutral-300 ring-white/5 hover:bg-[#333333]'
-              }`}
-            />
+          <div className="flex min-h-0 flex-col rounded-xl bg-[#313131]/75 p-2 ring-1 ring-white/5">
+            {renderAllSongsPane(true)}
           </div>
-
-          <div className="flex items-center gap-1.5">
-            <div className="min-w-0 flex-1">
-              <AppSelect
-                ariaLabel="Ordenar todas as músicas"
-                value={allSongsSortBy}
-                onChange={(val) => setAllSongsSortBy(val as AllSongsSortBy)}
-                placement="bottom"
-                align="left"
-                menuWidthClass="w-[196px]"
-                groups={[
-                  {
-                    label: 'Ordenar por',
-                    options: [
-                      { value: 'alpha', label: 'Ordem alfabética' },
-                      { value: 'bpm', label: 'BPM' },
-                      { value: 'lastViewed', label: 'Última visualização' },
-                      { value: 'lastEdited', label: 'Última edição' },
-                    ],
-                  },
-                ]}
-                triggerClassName="flex h-7 [@media(hover:none)]:h-9 w-full items-center justify-between gap-1 rounded-lg bg-[#222222] px-2 text-[11px] text-neutral-200 outline-none ring-1 ring-white/5 hover:bg-[#333333] cursor-pointer transition"
-              />
-            </div>
-
+          <div className="flex min-h-0 flex-col rounded-xl bg-[#313131]/75 p-2 ring-1 ring-white/5">
+            {renderSetlistsPane(true)}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Tabs: Setlists | Todas as músicas */}
+          <div
+            role="tablist"
+            aria-label="Visualização da biblioteca"
+            className="mb-2.5 grid grid-cols-2 gap-1 rounded-xl bg-[#272727] p-1"
+          >
             <button
               type="button"
-              data-testid="all-songs-sort-dir-btn"
-              aria-label={
-                allSongsSortDir === 'asc'
-                  ? 'Ordem crescente — clique para inverter para decrescente'
-                  : 'Ordem decrescente — clique para inverter para crescente'
-              }
-              title={
-                allSongsSortDir === 'asc'
-                  ? 'Crescente (clique para inverter)'
-                  : 'Decrescente (clique para inverter)'
-              }
-              onClick={toggleAllSongsSortDir}
-              className="flex h-7 w-7 [@media(hover:none)]:h-9 [@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg bg-[#222222] text-neutral-300 ring-1 ring-white/5 hover:bg-[#333333] hover:text-amber-300 transition touch-manipulation"
+              role="tab"
+              aria-selected={tab === 'setlists'}
+              onClick={() => setTab('setlists')}
+              className={`flex items-center justify-center gap-1 rounded-lg py-1 text-[11px] font-medium transition ${
+                tab === 'setlists'
+                  ? 'bg-[#3d3d3d] text-amber-300 shadow-sm'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
             >
-              {allSongsSortDir === 'asc' ? (
-                <ArrowUpNarrowWide className="h-3.5 w-3.5" />
-              ) : (
-                <ArrowDownWideNarrow className="h-3.5 w-3.5" />
-              )}
+              <ListMusic className="h-3 w-3 shrink-0" />
+              <span>Setlists ({setlists.length})</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'all'}
+              onClick={() => setTab('all')}
+              className={`flex items-center justify-center gap-1 rounded-lg py-1 text-[11px] font-medium transition ${
+                tab === 'all'
+                  ? 'bg-[#3d3d3d] text-amber-300 shadow-sm'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              <Package className="h-3 w-3 shrink-0" />
+              <span className="truncate">Todas as músicas</span>
             </button>
           </div>
 
-          {(activeArtistFilter || activeGenreFilter) && (
-            <div className="flex items-center justify-between px-0.5 pt-0.5 text-[10px] text-neutral-400">
-              <span>
-                {filteredAllSongs.length} de {songs.length} músicas
-              </span>
+          {/* Compact search */}
+          <div className="relative mb-2">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
+            <input
+              type="text"
+              value={tab === 'all' ? allQuery : setlistQuery}
+              onChange={(e) =>
+                tab === 'all' ? setAllQuery(e.target.value) : setSetlistQuery(e.target.value)
+              }
+              placeholder="Buscar..."
+              className="w-full rounded-lg bg-[#292929] py-1.5 pl-8 pr-6 text-xs text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/5 focus:ring-amber-400/50"
+            />
+            {(tab === 'all' ? allQuery : setlistQuery) && (
               <button
                 type="button"
-                data-testid="all-songs-clear-filters-btn"
-                onClick={resetAllSongsFilters}
-                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-amber-300 hover:bg-amber-400/15 transition"
+                aria-label="Limpar busca"
+                onClick={() => (tab === 'all' ? setAllQuery('') : setSetlistQuery(''))}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-white cursor-pointer"
               >
-                <X className="h-2.5 w-2.5" />
-                <span>Limpar filtros</span>
+                <X className="h-3 w-3" />
               </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Main Scroll Area */}
-      <div ref={listScrollRef} className="flex-1 overflow-y-auto pr-1 space-y-2">
-        {tab === 'all' ? (
-          <div className="space-y-1">
-            {filteredAllSongs.length === 0 ? (
-              <div className="px-2 py-2 text-xs italic text-neutral-500">
-                Nenhuma música encontrada
-              </div>
-            ) : (
-              (() => {
-                // Group songs by normalized title so multiple versions appear neatly underneath the song title card!
-                const groups: Array<{ key: string; title: string; items: SongDocument[] }> = [];
-                const groupMap = new Map<string, { key: string; title: string; items: SongDocument[] }>();
-                for (const song of filteredAllSongs) {
-                  const key = normalizeSongTitleKey(song.meta.title) || song.id;
-                  const existing = groupMap.get(key);
-                  if (existing) {
-                    existing.items.push(song);
-                  } else {
-                    const g = { key, title: song.meta.title || 'Sem Título', items: [song] };
-                    groupMap.set(key, g);
-                    groups.push(g);
-                  }
-                }
-
-                const renderAddSetlistMenu = (song: SongDocument) => (
-                  <div className="mt-1 ml-2 rounded-lg bg-[#232323] p-1.5 text-[11px] shadow-xl ring-1 ring-white/15 space-y-0.5">
-                    <div className="px-1.5 py-0.5 text-[10px] font-medium text-neutral-400">
-                      Adicionar à setlist:
-                    </div>
-                    {setlists.map((sl) => {
-                      const alreadyIn = sl.entries?.some((e) => e.songId === song.id);
-                      return (
-                        <button
-                          key={sl.id}
-                          type="button"
-                          disabled={alreadyIn}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            addSongToSetlist(sl.id, song.id);
-                            setAddMenuSongId(null);
-                          }}
-                          className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-neutral-200 hover:bg-amber-400/20 hover:text-amber-200 disabled:opacity-45 transition"
-                        >
-                          <span className="truncate">{sl.name}</span>
-                          {alreadyIn && <span className="text-[9.5px] text-emerald-400">✓</span>}
-                        </button>
-                      );
-                    })}
-                  </div>
-                );
-
-                return groups.map((group) => {
-                  if (group.items.length === 1) {
-                    const song = group.items[0];
-                    const active = song.id === activeSongId && activeSetlistId === null;
-                    const writtenKey = getSongWrittenKey(song);
-                    const showingMenu = addMenuSongId === song.id;
-                    return (
-                      <div key={song.id} className="relative">
-                        <div
-                          className={`group flex items-center justify-between rounded-lg px-2 py-1.5 text-[12.5px] cursor-pointer transition ${
-                            active
-                              ? 'bg-[#252525] text-amber-300 font-medium shadow-sm ring-1 ring-amber-400/25'
-                              : song.id === activeSongId
-                                ? 'bg-[#2c2c2c] text-neutral-100'
-                                : 'text-neutral-300 hover:bg-white/5 hover:text-white'
-                          }`}
-                          onClick={() => {
-                            setAddMenuSongId(null);
-                            selectSong(song.id, null);
-                          }}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate">{song.meta.title || 'Sem Título'}</div>
-                            <div className="flex items-center gap-1.5 text-[10px] text-neutral-400">
-                              <span className="rounded bg-[#222222] px-1 py-0.2 font-semibold text-neutral-300">
-                                {writtenKey.label}
-                              </span>
-                              {allSongsSortBy === 'bpm' && getEffectiveSongBpm(song).bpm && (
-                                <span className="rounded bg-amber-400/15 px-1 py-0.2 font-mono font-semibold text-amber-300">
-                                  {getEffectiveSongBpm(song).bpm} BPM
-                                </span>
-                              )}
-                              {(song.meta.composer || song.meta.version) && (
-                                <span className="truncate">
-                                  {[song.meta.composer, song.meta.version].filter(Boolean).join(' · ')}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-0.5 shrink-0">
-                            {setlists.length > 0 && (
-                              <button
-                                type="button"
-                                title="Adicionar música a uma Setlist"
-                                aria-label={`Adicionar ${song.meta.title} a uma setlist`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setAddMenuSongId(showingMenu ? null : song.id);
-                                }}
-                                className="rounded p-1 text-neutral-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-white/10 hover:text-amber-300 transition"
-                              >
-                                <Plus className="h-3 w-3" />
-                              </button>
-                            )}
-                            {songs.length > 1 && (
-                              <button
-                                type="button"
-                                title="Apagar música"
-                                aria-label={`Excluir ${song.meta.title}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setPendingDelete({ song, setlist: null });
-                                }}
-                                className="rounded p-1 text-neutral-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-red-500/20 hover:text-red-300 transition"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {showingMenu && renderAddSetlistMenu(song)}
-                      </div>
-                    );
-                  }
-
-                  // Multiple versions with the same song title -> grouped card with version sub-items underneath!
-                  const hasActiveChild = group.items.some((s) => s.id === activeSongId);
-                  return (
-                    <div
-                      key={`grp_${group.key}`}
-                      data-testid={`all-song-group-${group.key}`}
-                      className="rounded-xl bg-[#2f2f2f]/60 p-1.5 ring-1 ring-white/5 space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-1.5 px-1.5 pt-0.5">
-                        <div className="min-w-0 flex-1">
-                          <div
-                            className={`truncate text-[12.5px] font-medium ${
-                              hasActiveChild ? 'text-amber-300' : 'text-neutral-100'
-                            }`}
-                          >
-                            {group.title}
-                          </div>
-                        </div>
-                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-400/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-300">
-                          <Layers className="h-2.5 w-2.5" />
-                          {group.items.length} versões
-                        </span>
-                      </div>
-
-                      <div className="ml-2 border-l border-white/10 pl-2 space-y-0.5">
-                        {group.items.map((verSong, vIdx) => {
-                          const active = verSong.id === activeSongId && activeSetlistId === null;
-                          const writtenKey = getSongWrittenKey(verSong);
-                          const showingMenu = addMenuSongId === verSong.id;
-                          const verLabel = verSong.meta.version?.trim() || `Versão ${vIdx + 1}`;
-                          return (
-                            <div key={verSong.id} className="relative">
-                              <div
-                                data-testid={`all-song-version-${verSong.id}`}
-                                className={`group flex items-center justify-between rounded-lg px-2 py-1 text-[11.5px] cursor-pointer transition ${
-                                  active
-                                    ? 'bg-[#252525] text-amber-300 font-medium shadow-sm ring-1 ring-amber-400/25'
-                                    : verSong.id === activeSongId
-                                      ? 'bg-[#2c2c2c] text-neutral-100'
-                                      : 'text-neutral-300 hover:bg-white/5 hover:text-white'
-                                }`}
-                                onClick={() => {
-                                  setAddMenuSongId(null);
-                                  selectSong(verSong.id, null);
-                                }}
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="truncate font-medium">{verLabel}</span>
-                                    <span className="rounded bg-[#222222] px-1 text-[9.5px] font-semibold text-neutral-300">
-                                      {writtenKey.label}
-                                    </span>
-                                  </div>
-                                  {(verSong.meta.composer || verSong.meta.arranger) && (
-                                    <div className="truncate text-[9.5px] text-neutral-400">
-                                      {[verSong.meta.composer, verSong.meta.arranger ? `arr. ${verSong.meta.arranger}` : '']
-                                        .filter(Boolean)
-                                        .join(' · ')}
-                                    </div>
-                                  )}
-                                </div>
-
-                                <div className="flex items-center gap-0.5 shrink-0">
-                                  {setlists.length > 0 && (
-                                    <button
-                                      type="button"
-                                      title={`Adicionar ${verLabel} a uma Setlist`}
-                                      aria-label={`Adicionar ${verSong.meta.title} (${verLabel}) a uma setlist`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setAddMenuSongId(showingMenu ? null : verSong.id);
-                                      }}
-                                      className="rounded p-1 text-neutral-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-white/10 hover:text-amber-300 transition"
-                                    >
-                                      <Plus className="h-3 w-3" />
-                                    </button>
-                                  )}
-                                  {songs.length > 1 && (
-                                    <button
-                                      type="button"
-                                      title={`Apagar ${verLabel}`}
-                                      aria-label={`Excluir ${verSong.meta.title} (${verLabel})`}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setPendingDelete({ song: verSong, setlist: null });
-                                      }}
-                                      className="rounded p-1 text-neutral-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-red-500/20 hover:text-red-300 transition"
-                                    >
-                                      <Trash2 className="h-3 w-3" />
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-
-                              {showingMenu && renderAddSetlistMenu(verSong)}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                });
-              })()
             )}
           </div>
-        ) : (
-          setlists.map((sl) => {
-            const allEntries = getSetlistEntries(sl, songs);
-            const entries = allEntries
-              .map((item, origIdx) => ({ ...item, position: origIdx + 1, origIdx }))
-              .filter(({ song }) => matchesQuery(song));
-            const isCollapsed = Boolean(sl.collapsed) && !normalizedQ;
-            const canReorder = !normalizedQ && allEntries.length > 1;
 
-            const commitDrop = (fromIdx: number, targetIdx: number, pos: 'above' | 'below') => {
-              const rawInsert = pos === 'below' ? targetIdx + 1 : targetIdx;
-              const toIdx = rawInsert > fromIdx ? rawInsert - 1 : rawInsert;
-              if (toIdx !== fromIdx) {
-                reorderSongInSetlist(sl.id, fromIdx, toIdx);
-              }
-            };
-
-            const resolvePointerDropTarget = (clientX: number, clientY: number) => {
-              let cardEl: HTMLElement | null = null;
-              if (typeof document.elementFromPoint === 'function') {
-                const hit = document
-                  .elementFromPoint(clientX, clientY)
-                  ?.closest('[data-setlist-card="true"]') as HTMLElement | null;
-                if (hit && hit.dataset.setlistId === sl.id) {
-                  cardEl = hit;
-                }
-              }
-              if (!cardEl) {
-                const cards = Array.from(
-                  document.querySelectorAll<HTMLElement>(
-                    `[data-setlist-card="true"][data-setlist-id="${sl.id}"]`,
-                  ),
-                );
-                for (const c of cards) {
-                  const r = c.getBoundingClientRect();
-                  if (clientY >= r.top && clientY <= r.bottom) {
-                    cardEl = c;
-                    break;
-                  }
-                }
-                if (!cardEl && cards.length > 0) {
-                  const firstRect = cards[0].getBoundingClientRect();
-                  const lastRect = cards[cards.length - 1].getBoundingClientRect();
-                  if (clientY < firstRect.top) cardEl = cards[0];
-                  else if (clientY > lastRect.bottom) cardEl = cards[cards.length - 1];
-                }
-              }
-              if (!cardEl) return null;
-              const idx = Number(cardEl.dataset.setlistIndex);
-              if (Number.isNaN(idx)) return null;
-              const rect = cardEl.getBoundingClientRect();
-              const pos: 'above' | 'below' =
-                clientY < rect.top + rect.height / 2 ? 'above' : 'below';
-              return { idx, pos };
-            };
-
-            const startAutoScrollIfNeeded = () => {
-              const pd = pointerDragRef.current;
-              if (!pd || pd.autoScrollRaf !== null) return;
-              const step = () => {
-                const cur = pointerDragRef.current;
-                const scroller = listScrollRef.current;
-                if (!cur || !scroller) {
-                  if (cur) cur.autoScrollRaf = null;
-                  return;
-                }
-                const rect = scroller.getBoundingClientRect();
-                const edge = 48;
-                let delta = 0;
-                if (cur.lastClientY < rect.top + edge) {
-                  delta = -Math.max(2, Math.round(((rect.top + edge - cur.lastClientY) / edge) * 9));
-                } else if (cur.lastClientY > rect.bottom - edge) {
-                  delta = Math.max(2, Math.round(((cur.lastClientY - (rect.bottom - edge)) / edge) * 9));
-                }
-                if (delta !== 0) {
-                  scroller.scrollTop += delta;
-                  cur.autoScrollRaf = requestAnimationFrame(step);
-                } else {
-                  cur.autoScrollRaf = null;
-                }
-              };
-              pd.autoScrollRaf = requestAnimationFrame(step);
-            };
-
-            const openSetlistMenuAt = (clientX: number, clientY: number) => {
-              closeAllFloatingMenus();
-              const { top, left } = clampMenuPosition(clientX, clientY, 212, 232);
-              setSetlistMenu({ setlist: sl, top, left });
-            };
-
-            const headerLongPressProps = longPress.bind(
-              ({ clientX, clientY }) => openSetlistMenuAt(clientX, clientY),
-              editingSetlistId !== sl.id,
-            );
-
-            return (
-              <div key={sl.id} className="select-none">
-                <div className="group flex items-center justify-between rounded-lg px-1.5 py-1 hover:bg-white/5">
-                  {editingSetlistId === sl.id ? (
-                    <div className="flex flex-1 items-center gap-1.5 min-w-0">
-                      {isCollapsed ? (
-                        <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
-                      )}
-                      <input
-                        ref={renameInputRef}
-                        type="text"
-                        aria-label={`Renomear setlist ${sl.name}`}
-                        value={editingSetlistName}
-                        onChange={(e) => setEditingSetlistName(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            commitRenameSetlist();
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault();
-                            setEditingSetlistId(null);
-                          }
-                        }}
-                        onBlur={commitRenameSetlist}
-                        className="w-full min-w-0 rounded bg-[#242424] px-1.5 py-0.5 text-[12.5px] font-medium text-neutral-100 outline-none ring-1 ring-amber-400/70"
-                      />
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      data-testid={`setlist-header-${sl.id}`}
-                      {...headerLongPressProps}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        openSetlistMenuAt(e.clientX, e.clientY);
-                      }}
-                      onClick={() => {
-                        if (longPress.shouldSuppressClick()) return;
-                        toggleSetlistCollapse(sl.id);
-                      }}
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        startRenameSetlist(sl);
-                      }}
-                      title="Clique para expandir · Duplo-clique ou segure para opções"
-                      className="flex flex-1 items-center gap-1.5 py-0.5 text-left text-[13px] font-medium text-neutral-200 min-w-0 touch-manipulation"
-                    >
-                      {isCollapsed ? (
-                        <ChevronRight className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
-                      )}
-                      <span className="truncate">{sl.name}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid={`setlist-menu-btn-${sl.id}`}
-                    data-no-longpress="true"
-                    title={`Mais opções da setlist ${sl.name}`}
-                    aria-label={`Mais opções da setlist ${sl.name}`}
-                    aria-haspopup="menu"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      openSetlistMenuAt(rect.left - 140, rect.bottom + 4);
-                    }}
-                    className="ml-1 flex h-6 w-6 [@media(hover:none)]:h-8 [@media(hover:none)]:w-8 shrink-0 items-center justify-center rounded-lg text-neutral-400 opacity-75 hover:bg-white/10 hover:text-white hover:opacity-100 [@media(hover:none)]:opacity-100 transition touch-manipulation"
-                  >
-                    <MoreVertical className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-
-                {!isCollapsed && (
-                  <div className="mt-0.5 ml-1.5 space-y-0.5 border-l border-white/10 pl-1">
-                    {entries.length === 0 ? (
-                      <div className="px-2 py-1 text-[11px] italic text-neutral-500">
-                        Nenhuma música
-                      </div>
-                    ) : (
-                      entries.map(({ entry, song, position, origIdx }) => {
-                        const active = song.id === activeSongId && activeSetlistId === sl.id;
-                        const written = getSongWrittenKey(song);
-                        const hasOverride =
-                          Boolean(entry.targetKey) && entry.targetKey !== written.label;
-                        const songVersions = getSongVersions(songs, song.meta.title);
-                        const hasMultipleVersions = songVersions.length > 1;
-                        const isDragging =
-                          dragState?.setlistId === sl.id && dragState.fromIdx === origIdx;
-                        const showDropAbove =
-                          dropTarget?.setlistId === sl.id &&
-                          dropTarget.index === origIdx &&
-                          dropTarget.position === 'above' &&
-                          dragState?.fromIdx !== origIdx;
-                        const showDropBelow =
-                          dropTarget?.setlistId === sl.id &&
-                          dropTarget.index === origIdx &&
-                          dropTarget.position === 'below' &&
-                          dragState?.fromIdx !== origIdx;
-
-                        const openVersionMenuAt = (clientX: number, clientY: number) => {
-                          if (!hasMultipleVersions) return;
-                          closeAllFloatingMenus();
-                          const menuH = Math.min(260, 44 + songVersions.length * 42);
-                          const { top, left } = clampMenuPosition(clientX, clientY, 216, menuH);
-                          setVersionMenu({
-                            setlistId: sl.id,
-                            setlistName: sl.name,
-                            currentSongId: song.id,
-                            songTitle: song.meta.title || 'Sem Título',
-                            versions: songVersions,
-                            top,
-                            left,
-                          });
-                        };
-
-                        const openSongActionMenuAt = (clientX: number, clientY: number) => {
-                          closeAllFloatingMenus();
-                          const { top, left } = clampMenuPosition(clientX, clientY, 224, 240);
-                          setSongActionMenu({
-                            setlist: sl,
-                            song,
-                            origIdx,
-                            totalCount: allEntries.length,
-                            canReorder,
-                            writtenLabel: written.label,
-                            isMinor: written.isMinor,
-                            currentKey: entry.targetKey,
-                            versions: songVersions,
-                            top,
-                            left,
-                          });
-                        };
-
-                        const songLongPressProps = longPress.bind(({ clientX, clientY }) =>
-                          openSongActionMenuAt(clientX, clientY),
-                        );
-
-                        return (
-                          <div
-                            key={`${sl.id}_${song.id}`}
-                            data-testid={`setlist-song-card-${sl.id}-${song.id}`}
-                            data-setlist-card="true"
-                            data-setlist-id={sl.id}
-                            data-setlist-index={origIdx}
-                            title={
-                              hasMultipleVersions
-                                ? 'Botão direito para trocar versão · Segure para mais ações'
-                                : 'Segure ou clique com botão direito para mais ações'
-                            }
-                            draggable={canReorder}
-                            {...songLongPressProps}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              if (hasMultipleVersions) {
-                                openVersionMenuAt(e.clientX, e.clientY);
-                              } else {
-                                openSongActionMenuAt(e.clientX, e.clientY);
-                              }
-                            }}
-                            onDragStart={(e) => {
-                              longPress.cancel();
-                              if (!canReorder) return;
-                              setDragState({ setlistId: sl.id, fromIdx: origIdx });
-                              e.dataTransfer.effectAllowed = 'move';
-                              e.dataTransfer.setData('text/plain', String(origIdx));
-                            }}
-                            onDragOver={(e) => {
-                              if (!canReorder || !dragState || dragState.setlistId !== sl.id) return;
-                              e.preventDefault();
-                              e.dataTransfer.dropEffect = 'move';
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const pos: 'above' | 'below' =
-                                Number.isFinite(e.clientY) && rect.height > 0
-                                  ? e.clientY < rect.top + rect.height / 2
-                                    ? 'above'
-                                    : 'below'
-                                  : origIdx < dragState.fromIdx
-                                    ? 'above'
-                                    : 'below';
-                              if (
-                                dropTarget?.setlistId !== sl.id ||
-                                dropTarget.index !== origIdx ||
-                                dropTarget.position !== pos
-                              ) {
-                                setDropTarget({ setlistId: sl.id, index: origIdx, position: pos });
-                              }
-                            }}
-                            onDrop={(e) => {
-                              if (!canReorder || !dragState || dragState.setlistId !== sl.id) return;
-                              e.preventDefault();
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const pos: 'above' | 'below' =
-                                dropTarget?.setlistId === sl.id && dropTarget.index === origIdx
-                                  ? dropTarget.position
-                                  : Number.isFinite(e.clientY) && rect.height > 0
-                                    ? e.clientY < rect.top + rect.height / 2
-                                      ? 'above'
-                                      : 'below'
-                                    : origIdx < dragState.fromIdx
-                                      ? 'above'
-                                      : 'below';
-                              commitDrop(dragState.fromIdx, origIdx, pos);
-                              setDragState(null);
-                              setDropTarget(null);
-                            }}
-                            onDragEnd={() => {
-                              setDragState(null);
-                              setDropTarget(null);
-                            }}
-                            className={`relative group flex items-center justify-between rounded-lg pl-0.5 pr-1.5 py-1.5 text-[12.5px] cursor-pointer transition ${
-                              isDragging
-                                ? 'opacity-80 scale-[1.01] bg-[#333333] ring-2 ring-amber-400/75 shadow-lg z-10'
-                                : active
-                                  ? 'bg-[#252525] text-amber-300 font-medium shadow-sm ring-1 ring-amber-400/25'
-                                  : song.id === activeSongId
-                                    ? 'bg-[#2b2b2b] text-neutral-100'
-                                    : 'text-neutral-300 hover:bg-white/5 hover:text-white'
-                            }`}
-                            onClick={() => {
-                              if (longPress.shouldSuppressClick()) return;
-                              selectSong(song.id, sl.id);
-                            }}
-                          >
-                            {showDropAbove && (
-                              <div className="pointer-events-none absolute -top-[2px] left-1 right-1 h-[2px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)]" />
-                            )}
-                            {showDropBelow && (
-                              <div className="pointer-events-none absolute -bottom-[2px] left-1 right-1 h-[2px] rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.85)]" />
-                            )}
-
-                            {/* Pointer-Events Drag Handle + 1-based Setlist Position Number */}
-                            <div
-                              data-testid={`setlist-song-drag-${sl.id}-${song.id}`}
-                              data-no-longpress="true"
-                              title={canReorder ? 'Arraste para cima ou para baixo para reordenar' : undefined}
-                              onPointerDown={(e) => {
-                                if (!canReorder || e.pointerType === 'mouse') return;
-                                e.stopPropagation();
-                                longPress.cancel();
-                                try {
-                                  e.currentTarget.setPointerCapture?.(e.pointerId);
-                                } catch {
-                                  // Ignore capture errors in synthetic test environments
-                                }
-                                pointerDragRef.current = {
-                                  pointerId: e.pointerId,
-                                  setlistId: sl.id,
-                                  fromIdx: origIdx,
-                                  targetIdx: origIdx,
-                                  position: 'above',
-                                  moved: false,
-                                  startY: e.clientY,
-                                  lastClientY: e.clientY,
-                                  autoScrollRaf: null,
-                                };
-                                setDragState({ setlistId: sl.id, fromIdx: origIdx });
-                                try {
-                                  navigator.vibrate?.(12);
-                                } catch {
-                                  // Ignore
-                                }
-                              }}
-                              onPointerMove={(e) => {
-                                const pd = pointerDragRef.current;
-                                if (!pd || pd.setlistId !== sl.id || pd.pointerId !== e.pointerId) {
-                                  return;
-                                }
-                                e.stopPropagation();
-                                pd.lastClientY = e.clientY;
-                                if (!pd.moved && Math.abs(e.clientY - pd.startY) >= 4) {
-                                  pd.moved = true;
-                                }
-                                startAutoScrollIfNeeded();
-                                const hit = resolvePointerDropTarget(e.clientX, e.clientY);
-                                if (!hit) return;
-                                pd.targetIdx = hit.idx;
-                                pd.position = hit.pos;
-                                pd.moved = true;
-                                setDropTarget((prev) =>
-                                  prev?.setlistId === sl.id &&
-                                  prev.index === hit.idx &&
-                                  prev.position === hit.pos
-                                    ? prev
-                                    : { setlistId: sl.id, index: hit.idx, position: hit.pos },
-                                );
-                              }}
-                              onPointerUp={(e) => {
-                                const pd = pointerDragRef.current;
-                                if (!pd || pd.pointerId !== e.pointerId) return;
-                                e.stopPropagation();
-                                stopPointerDragAutoScroll();
-                                pointerDragRef.current = null;
-                                try {
-                                  if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-                                    e.currentTarget.releasePointerCapture(e.pointerId);
-                                  }
-                                } catch {
-                                  // Ignore
-                                }
-                                if (pd.moved) {
-                                  commitDrop(pd.fromIdx, pd.targetIdx, pd.position);
-                                }
-                                setDragState(null);
-                                setDropTarget(null);
-                              }}
-                              onPointerCancel={(e) => {
-                                const pd = pointerDragRef.current;
-                                if (!pd || pd.pointerId !== e.pointerId) return;
-                                stopPointerDragAutoScroll();
-                                pointerDragRef.current = null;
-                                setDragState(null);
-                                setDropTarget(null);
-                              }}
-                              onClick={(e) => {
-                                if (canReorder) e.stopPropagation();
-                              }}
-                              className={`mr-1.5 flex shrink-0 items-center gap-[2px] rounded py-0.5 pl-0.5 pr-0.5 select-none ${
-                                canReorder
-                                  ? 'cursor-grab active:cursor-grabbing touch-none hover:bg-white/5'
-                                  : ''
-                              }`}
-                            >
-                              {canReorder && (
-                                <svg
-                                  viewBox="0 0 8 14"
-                                  className="h-3 w-[7px] text-neutral-500/75 shrink-0"
-                                  fill="currentColor"
-                                  aria-hidden="true"
-                                >
-                                  <circle cx="2" cy="2.5" r="1.15" />
-                                  <circle cx="6" cy="2.5" r="1.15" />
-                                  <circle cx="2" cy="7" r="1.15" />
-                                  <circle cx="6" cy="7" r="1.15" />
-                                  <circle cx="2" cy="11.5" r="1.15" />
-                                  <circle cx="6" cy="11.5" r="1.15" />
-                                </svg>
-                              )}
-                              <span
-                                data-testid={`setlist-song-pos-${sl.id}-${song.id}`}
-                                className={`min-w-[13px] text-right font-normal tabular-nums text-[13px] leading-tight ${
-                                  active ? 'text-amber-300/80' : 'text-neutral-500'
-                                }`}
-                              >
-                                {position}
-                              </span>
-                            </div>
-
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate">{song.meta.title || 'Sem Título'}</div>
-                              {(song.meta.composer || song.meta.version) && (
-                                <div className="truncate text-[10px] text-neutral-400">
-                                  {song.meta.composer}
-                                  {song.meta.composer && song.meta.version ? ' · ' : ''}
-                                  {song.meta.version && (
-                                    <span className="text-amber-300/80">{song.meta.version}</span>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="ml-1 flex items-center gap-0.5 shrink-0">
-                              <button
-                                type="button"
-                                aria-label={`Tom de ${song.meta.title} na setlist ${sl.name}`}
-                                aria-haspopup="listbox"
-                                aria-expanded={
-                                  keyPicker?.setlistId === sl.id && keyPicker.songId === song.id
-                                }
-                                title={
-                                  hasOverride
-                                    ? `Tom na setlist: ${entry.targetKey} (visualização) · cifra original: ${written.label}`
-                                    : `Alterar tom só na setlist ${sl.name} (original: ${written.label})`
-                                }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (
-                                    keyPicker?.setlistId === sl.id &&
-                                    keyPicker.songId === song.id
-                                  ) {
-                                    setKeyPicker(null);
-                                    return;
-                                  }
-                                  const rect = e.currentTarget.getBoundingClientRect();
-                                  const popoverH = 192;
-                                  const top = Math.max(
-                                    8,
-                                    Math.min(window.innerHeight - popoverH - 8, rect.bottom + 4),
-                                  );
-                                  const left = Math.max(
-                                    8,
-                                    Math.min(window.innerWidth - 208, rect.left - 80),
-                                  );
-                                  setKeyPicker({
-                                    setlistId: sl.id,
-                                    setlistName: sl.name,
-                                    songId: song.id,
-                                    writtenLabel: written.label,
-                                    isMinor: written.isMinor,
-                                    currentKey: entry.targetKey,
-                                    top,
-                                    left,
-                                  });
-                                }}
-                                className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold tracking-tight transition cursor-pointer ${
-                                  hasOverride
-                                    ? 'text-amber-300 hover:bg-amber-400/15'
-                                    : 'text-neutral-400 hover:bg-white/10 hover:text-neutral-100'
-                                }`}
-                              >
-                                {entry.targetKey ?? written.label}
-                              </button>
-
-                              <button
-                                type="button"
-                                data-no-longpress="true"
-                                title="Remover da Setlist ou Apagar de tudo"
-                                aria-label={`Excluir ${song.meta.title} da setlist`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setPendingDelete({ song, setlist: sl });
-                                }}
-                                className="rounded p-1 text-neutral-500 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:hidden hover:bg-red-500/20 hover:text-red-300 transition"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                data-no-longpress="true"
-                                title={`Mais ações para ${song.meta.title}`}
-                                aria-label={`Mais ações para ${song.meta.title} na setlist ${sl.name}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const rect = e.currentTarget.getBoundingClientRect();
-                                  openSongActionMenuAt(rect.left - 160, rect.bottom + 4);
-                                }}
-                                className="hidden [@media(hover:none)]:flex h-7 w-7 items-center justify-center rounded-lg text-neutral-400 active:bg-white/10 active:text-white transition touch-manipulation"
-                              >
-                                <MoreVertical className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
-      </div>
+          {tab === 'all' ? renderAllSongsPane(false) : renderSetlistsPane(false)}
+        </>
+      )}
 
       {/* Floating Setlist Action Menu (Long-press, right-click, or ⋯ button) */}
       {setlistMenu && (
@@ -1664,7 +2987,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
           role="menu"
           aria-label={`Opções da setlist ${setlistMenu.setlist.name}`}
           style={{ top: setlistMenu.top, left: setlistMenu.left }}
-          className="fixed z-50 w-[212px] rounded-xl bg-[#252525] p-1.5 shadow-2xl ring-1 ring-white/15 space-y-0.5"
+          className="fixed z-50 w-[224px] rounded-xl bg-[#252525] p-1.5 shadow-2xl ring-1 ring-white/15 space-y-0.5 max-h-[82vh] overflow-y-auto"
           onPointerDown={(e) => e.stopPropagation()}
         >
           <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-amber-300 truncate">
@@ -1678,7 +3001,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
               setSetlistMenu(null);
               startRenameSetlist(target);
             }}
-            className="flex w-full min-h-[36px] [@media(hover:none)]:min-h-[44px] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
+            className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
           >
             <Pencil className="h-3.5 w-3.5 text-amber-300 shrink-0" />
             <span>Renomear setlist</span>
@@ -1691,11 +3014,101 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
               setSetlistMenu(null);
               addSong(targetId);
             }}
-            className="flex w-full min-h-[36px] [@media(hover:none)]:min-h-[44px] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
+            className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
           >
             <Plus className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
             <span>Nova música nesta setlist</span>
           </button>
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="setlist-copy-whatsapp-btn"
+            onClick={() => {
+              const target = setlistMenu.setlist;
+              setSetlistMenu(null);
+              void handleCopySetlistWhatsApp(target);
+            }}
+            className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
+          >
+            <ClipboardCopy className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
+            <span>Copiar texto (WhatsApp)</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="setlist-duplicate-btn"
+            onClick={() => {
+              const targetId = setlistMenu.setlist.id;
+              setSetlistMenu(null);
+              duplicateSetlist(targetId);
+            }}
+            className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
+          >
+            <Copy className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+            <span>Duplicar setlist</span>
+          </button>
+
+          <div className="my-1 border-t border-white/10" />
+
+          {!setlistMenu.setlist.archived && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="setlist-pin-btn"
+              onClick={() => {
+                const targetId = setlistMenu.setlist.id;
+                setSetlistMenu(null);
+                toggleSetlistPinned(targetId);
+              }}
+              className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
+            >
+              {setlistMenu.setlist.pinned ? (
+                <>
+                  <PinOff className="h-3.5 w-3.5 text-neutral-300 shrink-0" />
+                  <span>Desafixar</span>
+                </>
+              ) : (
+                <>
+                  <Pin className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                  <span>Fixar no topo</span>
+                </>
+              )}
+            </button>
+          )}
+
+          {setlistMenu.canMoveUp && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="setlist-move-up-btn"
+              onClick={() => {
+                const targetId = setlistMenu.setlist.id;
+                setSetlistMenu(null);
+                moveSetlistOrder(targetId, 'up');
+              }}
+              className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
+            >
+              <ArrowUp className="h-3.5 w-3.5 text-neutral-300 shrink-0" />
+              <span>Mover para cima</span>
+            </button>
+          )}
+          {setlistMenu.canMoveDown && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="setlist-move-down-btn"
+              onClick={() => {
+                const targetId = setlistMenu.setlist.id;
+                setSetlistMenu(null);
+                moveSetlistOrder(targetId, 'down');
+              }}
+              className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
+            >
+              <ArrowDown className="h-3.5 w-3.5 text-neutral-300 shrink-0" />
+              <span>Mover para baixo</span>
+            </button>
+          )}
+
           <button
             type="button"
             role="menuitem"
@@ -1704,7 +3117,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
               setSetlistMenu(null);
               handleExportSetlistCifra(target);
             }}
-            className="flex w-full min-h-[36px] [@media(hover:none)]:min-h-[44px] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
+            className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 transition"
           >
             <Share2 className="h-3.5 w-3.5 text-sky-300 shrink-0" />
             <span>Exportar (.cifra)</span>
@@ -1718,12 +3131,37 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
               setSetlistMenu(null);
               void handleExportSetlistPdf(target);
             }}
-            className="flex w-full min-h-[36px] [@media(hover:none)]:min-h-[44px] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 disabled:opacity-40 transition"
+            className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-100 hover:bg-white/10 active:bg-white/15 disabled:opacity-40 transition"
           >
             <FileDown className="h-3.5 w-3.5 text-amber-300 shrink-0" />
             <span>Exportar PDF</span>
           </button>
+
           <div className="my-1 border-t border-white/10" />
+
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="setlist-archive-btn"
+            onClick={() => {
+              const targetId = setlistMenu.setlist.id;
+              setSetlistMenu(null);
+              toggleSetlistArchived(targetId);
+            }}
+            className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-neutral-200 hover:bg-white/10 active:bg-white/15 transition"
+          >
+            {setlistMenu.setlist.archived ? (
+              <>
+                <ArchiveRestore className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
+                <span>Restaurar setlist</span>
+              </>
+            ) : (
+              <>
+                <Archive className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                <span>Arquivar setlist</span>
+              </>
+            )}
+          </button>
           <button
             type="button"
             role="menuitem"
@@ -1732,7 +3170,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
               setSetlistMenu(null);
               deleteSetlist(targetId);
             }}
-            className="flex w-full min-h-[36px] [@media(hover:none)]:min-h-[44px] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-300 hover:bg-rose-500/20 active:bg-rose-500/25 transition"
+            className="flex w-full min-h-[34px] [@media(hover:none)]:min-h-[42px] items-center gap-2 rounded-lg px-2.5 py-1 text-left text-xs text-rose-300 hover:bg-rose-500/20 active:bg-rose-500/25 transition"
           >
             <Trash2 className="h-3.5 w-3.5 shrink-0" />
             <span>Excluir setlist</span>
@@ -2032,25 +3470,27 @@ export const Sidebar: React.FC<SidebarProps> = ({ resizable = true }) => {
         </div>
       )}
 
-      {/* Footer shortcuts hint */}
-      <div className="mt-2.5 rounded-xl bg-[#2c2c2c] px-2.5 py-2 text-[10.5px] leading-relaxed text-neutral-400">
-        <div className="flex justify-between">
-          <span>Play/Pause</span>
-          <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">Espaço</kbd>
+      {/* Footer shortcuts hint (hidden while batch selection bar or 2-column expanded mode is active) */}
+      {!selectionMode && !isExpanded && (
+        <div className="mt-2.5 rounded-xl bg-[#2c2c2c] px-2.5 py-2 text-[10.5px] leading-relaxed text-neutral-400">
+          <div className="flex justify-between">
+            <span>Play/Pause</span>
+            <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">Espaço</kbd>
+          </div>
+          <div className="flex justify-between">
+            <span>Próx. tempo / comp.</span>
+            <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">Enter / Tab</kbd>
+          </div>
+          <div className="flex justify-between">
+            <span>Seções (colar)</span>
+            <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">Alt + A..E</kbd>
+          </div>
+          <div className="flex justify-between">
+            <span>Seleção múltipla</span>
+            <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">Ctrl/⌘ + Clique</kbd>
+          </div>
         </div>
-        <div className="flex justify-between">
-          <span>Próx. tempo / comp.</span>
-          <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">Enter / Tab</kbd>
-        </div>
-        <div className="flex justify-between">
-          <span>Seções (colar)</span>
-          <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">Alt + A..E</kbd>
-        </div>
-        <div className="flex justify-between">
-          <span>Atalhos iReal</span>
-          <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">% x w n :</kbd>
-        </div>
-      </div>
+      )}
     </aside>
   );
 };

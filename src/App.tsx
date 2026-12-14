@@ -20,6 +20,7 @@ import { StageMiniPlayer } from './ui/components/StageMiniPlayer';
 import { UpdateCheckButton } from './ui/components/UpdateCheckButton';
 import { GoogleOAuthSetupModal, GoogleSyncButton } from './ui/components/GoogleSyncButton';
 import { SettingsModal } from './ui/components/SettingsModal';
+import { DuplicateVersionsModal } from './ui/components/DuplicateVersionsModal';
 import { useGoogleSyncStore } from './sync/useGoogleSyncStore';
 import { SheetCanvas } from './ui/sheet/SheetCanvas';
 import {
@@ -40,6 +41,7 @@ export const App: React.FC = () => {
   const stageTransposeSemitones = useCifraStore((s) => s.stageTransposeSemitones);
   const stagePreferFlat = useCifraStore((s) => s.stagePreferFlat);
   const sidebarOpen = useCifraStore((s) => s.sidebarOpen);
+  const sidebarExpanded = useCifraStore((s) => s.sidebarExpanded);
   const inspectorOpen = useCifraStore((s) => s.inspectorOpen);
   const toastMessage = useCifraStore((s) => s.toastMessage);
 
@@ -319,13 +321,19 @@ export const App: React.FC = () => {
           {!stageFullscreen && stageSidebarOpen && (
             <div
               data-testid="stage-sidebar-panel"
-              className="fixed inset-0 z-40 flex md:static md:inset-auto md:z-auto md:h-full md:shrink-0"
+              className={`fixed inset-0 z-40 flex md:static md:inset-auto md:z-auto md:h-full md:shrink-0 ${
+                sidebarExpanded ? 'md:w-2/3' : ''
+              }`}
             >
               <div
                 className="absolute inset-0 bg-black/60 backdrop-blur-[1px] md:hidden"
                 onClick={() => setStageSidebarOpen(false)}
               />
-              <div className="relative z-10 flex h-full max-w-[84vw] safe-area-drawer-left md:max-w-none md:p-0">
+              <div
+                className={`relative z-10 flex h-full max-w-[84vw] safe-area-drawer-left md:max-w-none md:p-0 ${
+                  sidebarExpanded ? 'md:w-full' : ''
+                }`}
+              >
                 <Sidebar />
                 <button
                   type="button"
@@ -387,6 +395,7 @@ export const App: React.FC = () => {
 
         {!stageFullscreen && <StageMiniPlayer audioController={audioRef.current} />}
         <ImportConflictModal />
+        <DuplicateVersionsModal />
         <GoogleOAuthSetupModal />
         <SettingsModal />
         {dropOverlay}
@@ -405,7 +414,10 @@ export const App: React.FC = () => {
       <div className="flex min-h-0 flex-1 gap-3">
         {/* Left Sidebar: Músicas / Setlists (Desktop) */}
         {!focusMode && sidebarOpen && (
-          <div className="hidden md:flex h-full">
+          <div
+            data-testid="editor-sidebar-panel"
+            className={`hidden md:flex h-full ${sidebarExpanded ? 'md:w-2/3 md:shrink-0' : ''}`}
+          >
             <Sidebar />
           </div>
         )}
@@ -422,9 +434,9 @@ export const App: React.FC = () => {
           </main>
         </div>
 
-        {/* Right Inspector: Metadata + 4x8 iReal Symbol Palette (Desktop) */}
-        {!focusMode && inspectorOpen && (
-          <div className="hidden lg:flex h-full">
+        {/* Right Inspector: Metadata + 4x8 iReal Symbol Palette (Desktop; auto-hidden when Sidebar is expanded to 2/3) */}
+        {!focusMode && inspectorOpen && !sidebarExpanded && (
+          <div data-testid="editor-inspector-panel" className="hidden lg:flex h-full">
             <Inspector />
           </div>
         )}
@@ -505,6 +517,7 @@ export const App: React.FC = () => {
       <PatternCompactorModal />
       <CommandPaletteModal />
       <ImportConflictModal />
+      <DuplicateVersionsModal />
       <GoogleOAuthSetupModal />
       <SettingsModal />
       {dropOverlay}

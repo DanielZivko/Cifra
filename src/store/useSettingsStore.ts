@@ -17,6 +17,7 @@ export const DEFAULT_FORM_HIGHLIGHT_GROUPS: FormHighlightGroupFlags = {
 };
 
 export type AllSongsSortBy = 'alpha' | 'bpm' | 'lastViewed' | 'lastEdited';
+export type AllSongsAudioFilter = '' | 'has-audio' | 'synced' | 'no-audio';
 export type SortDirection = 'asc' | 'desc';
 
 export const SIDEBAR_DEFAULT_WIDTH = 240;
@@ -47,6 +48,14 @@ export interface UserSettingsData {
   allSongsFilterArtist: string;
   /** "Todas as músicas" filter by genre/style ('' = all, '__none__' = sem estilo) */
   allSongsFilterGenre: string;
+  /** "Todas as músicas" filter by written key label ('' = all) */
+  allSongsFilterKey: string;
+  /** "Todas as músicas" filter by audio / beat-sync availability */
+  allSongsFilterAudio: AllSongsAudioFilter;
+  /** "Todas as músicas" filter to show only songs not belonging to any setlist */
+  allSongsFilterOrphan: boolean;
+  /** "Todas as músicas" filter to show only songs with multiple versions */
+  allSongsFilterMultiVersion: boolean;
   /** "Todas as músicas" sort criterion */
   allSongsSortBy: AllSongsSortBy;
   /** "Todas as músicas" sort direction */
@@ -64,6 +73,10 @@ export const DEFAULT_USER_SETTINGS: UserSettingsData = {
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
   allSongsFilterArtist: '',
   allSongsFilterGenre: '',
+  allSongsFilterKey: '',
+  allSongsFilterAudio: '',
+  allSongsFilterOrphan: false,
+  allSongsFilterMultiVersion: false,
   allSongsSortBy: 'alpha',
   allSongsSortDir: 'asc',
 };
@@ -76,6 +89,7 @@ function loadPersistedSettings(): UserSettingsData {
     const parsed = JSON.parse(raw) as Partial<UserSettingsData>;
     const validColors: Array<FormHighlightColor | null> = ['yellow', 'orange', 'green', 'blue', null];
     const validSorts: AllSongsSortBy[] = ['alpha', 'bpm', 'lastViewed', 'lastEdited'];
+    const validAudioFilters: AllSongsAudioFilter[] = ['', 'has-audio', 'synced', 'no-audio'];
     const parsedGroups = parsed.formHighlightGroups;
     return {
       syncAudioWithDrive: Boolean(parsed.syncAudioWithDrive),
@@ -100,6 +114,14 @@ function loadPersistedSettings(): UserSettingsData {
         typeof parsed.allSongsFilterArtist === 'string' ? parsed.allSongsFilterArtist : '',
       allSongsFilterGenre:
         typeof parsed.allSongsFilterGenre === 'string' ? parsed.allSongsFilterGenre : '',
+      allSongsFilterKey:
+        typeof parsed.allSongsFilterKey === 'string' ? parsed.allSongsFilterKey : '',
+      allSongsFilterAudio:
+        parsed.allSongsFilterAudio && validAudioFilters.includes(parsed.allSongsFilterAudio)
+          ? parsed.allSongsFilterAudio
+          : '',
+      allSongsFilterOrphan: Boolean(parsed.allSongsFilterOrphan),
+      allSongsFilterMultiVersion: Boolean(parsed.allSongsFilterMultiVersion),
       allSongsSortBy:
         parsed.allSongsSortBy && validSorts.includes(parsed.allSongsSortBy)
           ? parsed.allSongsSortBy
@@ -161,6 +183,10 @@ interface SettingsStoreState extends UserSettingsData {
   setSidebarWidth: (width: number) => void;
   setAllSongsFilterArtist: (artist: string) => void;
   setAllSongsFilterGenre: (genre: string) => void;
+  setAllSongsFilterKey: (key: string) => void;
+  setAllSongsFilterAudio: (audio: AllSongsAudioFilter) => void;
+  setAllSongsFilterOrphan: (orphan: boolean) => void;
+  setAllSongsFilterMultiVersion: (multiVersion: boolean) => void;
   setAllSongsSortBy: (sortBy: AllSongsSortBy) => void;
   setAllSongsSortDir: (dir: SortDirection) => void;
   toggleAllSongsSortDir: () => void;
@@ -180,6 +206,10 @@ function extractData(s: SettingsStoreState): UserSettingsData {
     sidebarWidth: s.sidebarWidth,
     allSongsFilterArtist: s.allSongsFilterArtist,
     allSongsFilterGenre: s.allSongsFilterGenre,
+    allSongsFilterKey: s.allSongsFilterKey,
+    allSongsFilterAudio: s.allSongsFilterAudio,
+    allSongsFilterOrphan: s.allSongsFilterOrphan,
+    allSongsFilterMultiVersion: s.allSongsFilterMultiVersion,
     allSongsSortBy: s.allSongsSortBy,
     allSongsSortDir: s.allSongsSortDir,
   };
@@ -235,6 +265,26 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
     persistSettings(extractData(get()));
   },
 
+  setAllSongsFilterKey: (key) => {
+    set({ allSongsFilterKey: key });
+    persistSettings(extractData(get()));
+  },
+
+  setAllSongsFilterAudio: (audio) => {
+    set({ allSongsFilterAudio: audio });
+    persistSettings(extractData(get()));
+  },
+
+  setAllSongsFilterOrphan: (orphan) => {
+    set({ allSongsFilterOrphan: orphan });
+    persistSettings(extractData(get()));
+  },
+
+  setAllSongsFilterMultiVersion: (multiVersion) => {
+    set({ allSongsFilterMultiVersion: multiVersion });
+    persistSettings(extractData(get()));
+  },
+
   setAllSongsSortBy: (sortBy) => {
     // Default to descending ("most recent first") when switching to date-based sorting,
     // and ascending ("A->Z" / slowest->fastest) for alpha/bpm.
@@ -256,7 +306,14 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   },
 
   resetAllSongsFilters: () => {
-    set({ allSongsFilterArtist: '', allSongsFilterGenre: '' });
+    set({
+      allSongsFilterArtist: '',
+      allSongsFilterGenre: '',
+      allSongsFilterKey: '',
+      allSongsFilterAudio: '',
+      allSongsFilterOrphan: false,
+      allSongsFilterMultiVersion: false,
+    });
     persistSettings(extractData(get()));
   },
 

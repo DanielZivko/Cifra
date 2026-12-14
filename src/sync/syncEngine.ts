@@ -188,12 +188,15 @@ export function computeCanonicalHash(value: unknown): string {
  * Used by conflict reconciliation so two musically identical charts NEVER spawn a false
  * "Conflito DD/MM" duplicate copy!
  */
-export function computeMusicalContentHash(song: SongDocument): string {
+export function computeMusicalContentHash(
+  song: SongDocument,
+  options?: { ignoreVersion?: boolean },
+): string {
   const cleanMeta = {
     title: (song.meta.title ?? '').trim(),
     composer: (song.meta.composer ?? '').trim(),
     arranger: (song.meta.arranger ?? '').trim(),
-    version: (song.meta.version ?? '').trim(),
+    version: options?.ignoreVersion ? '' : (song.meta.version ?? '').trim(),
     genre: (song.meta.genre ?? '').trim(),
     key: (song.meta.key ?? '').trim(),
     bpm: typeof song.meta.bpm === 'number' && Number.isFinite(song.meta.bpm) ? song.meta.bpm : 0,
@@ -384,11 +387,17 @@ export function computeSongSyncHash(
   return computeCanonicalHash(content);
 }
 
+export function computeMusicalContentHashIgnoringVersion(song: SongDocument): string {
+  return computeMusicalContentHash(song, { ignoreVersion: true });
+}
+
 export function computeSetlistSyncHash(setlist: Setlist): string {
   const normalized = {
     id: setlist.id,
     name: setlist.name,
     order: setlist.order,
+    ...(setlist.pinned ? { pinned: true } : {}),
+    ...(setlist.archived ? { archived: true } : {}),
     entries: (setlist.entries ?? []).map((e) => ({
       songId: e.songId,
       ...(e.targetKey ? { targetKey: e.targetKey } : {}),
@@ -422,6 +431,8 @@ export function serializeSetlistForDrive(setlist: Setlist): string {
       name: setlist.name,
       order: setlist.order,
       collapsed: false,
+      ...(setlist.pinned ? { pinned: true } : {}),
+      ...(setlist.archived ? { archived: true } : {}),
       updatedAt: setlist.updatedAt ?? 0,
       entries: (setlist.entries ?? []).map((e) => ({
         songId: e.songId,
@@ -438,6 +449,8 @@ export function parseSetlistFromDrive(rawText: string): Setlist {
     id?: string;
     name?: string;
     order?: number;
+    pinned?: boolean;
+    archived?: boolean;
     updatedAt?: number;
     entries?: Setlist['entries'];
   };
@@ -450,6 +463,8 @@ export function parseSetlistFromDrive(rawText: string): Setlist {
     name: sl.name || 'Setlist',
     order: typeof sl.order === 'number' ? sl.order : 0,
     collapsed: false,
+    ...(sl.pinned ? { pinned: true } : {}),
+    ...(sl.archived ? { archived: true } : {}),
     updatedAt: typeof sl.updatedAt === 'number' ? sl.updatedAt : undefined,
     entries: Array.isArray(sl.entries) ? sl.entries : [],
   };
@@ -721,7 +736,8 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     }
 
     if (!local && remoteActive && remote) {
-      // Missing locally: was it deleted locally (tombstone) or is it a new song from another device?
+      // Missing locally: was it deleted locally (tombstone or previously synced unchanged base)
+      // or is it a brand-new song from another device?
       if (localTomb) {
         if (remoteChanged && remote.updatedAt > localTomb.deletedAt) {
           // Remote was updated AFTER our local deletion -> keep remote!
@@ -729,6 +745,10 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
         } else {
           songActions.push({ kind: 'trash-remote', id, deletedAt: localTomb.deletedAt, remote });
         }
+      } else if (base && !remoteChanged) {
+        // 3-way merge guarantee: we ALREADY had this exact unchanged version synced before
+        // and it is now gone locally -> propagate deletion instead of resurrecting!
+        songActions.push({ kind: 'trash-remote', id, deletedAt: now, remote });
       } else {
         songActions.push({ kind: 'download', id, remote });
       }
@@ -807,6 +827,8 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
         } else {
           setlistActions.push({ kind: 'trash-remote', id, deletedAt: localTomb.deletedAt, remote });
         }
+      } else if (base && !remoteChanged) {
+        setlistActions.push({ kind: 'trash-remote', id, deletedAt: now, remote });
       } else {
         setlistActions.push({ kind: 'download', id, remote });
       }
@@ -1190,5 +1212,142 @@ export async function runDriveSyncCycle(input: SyncCycleInput): Promise<SyncCycl
     conflicts,
     changedLocal,
     changedRemote,
+  };
+}
+
+export interface ReconcileInFlightInput {
+  snapshotSongs: SongDocument[];
+  snapshotSetlists: Setlist[];
+  liveSongs: SongDocument[];
+  liveSetlists: Setlist[];
+  syncResult: Pick<
+    SyncCycleResult,
+    'songs' | 'setlists' | 'deletedSongIds' | 'deletedSetlistIds'
+  >;
+  preservedTombstones: Record<string, SyncTombstone>;
+}
+
+export interface ReconcileInFlightResult {
+  songs: SongDocument[];
+  setlists: Setlist[];
+  deletedSongIds: string[];
+  deletedSetlistIds: string[];
+  hasInFlightLocalChanges: boolean;
+}
+
+/**
+ * Reconciles a finished sync cycle's output against local edits/deletions/additions
+ * that occurred WHILE the sync cycle was awaiting Google Drive over the network.
+ *
+ * Guarantees:
+ * - Songs/setlists deleted locally during an in-flight sync are NEVER resurrected.
+ * - Songs/setlists added or edited locally during an in-flight sync are NEVER overwritten.
+ */
+export function reconcileSyncResultWithLiveState(
+  input: ReconcileInFlightInput,
+): ReconcileInFlightResult {
+  const {
+    snapshotSongs,
+    snapshotSetlists,
+    liveSongs,
+    liveSetlists,
+    syncResult,
+    preservedTombstones,
+  } = input;
+
+  const snapshotSongMap = new Map(snapshotSongs.map((s) => [s.id, s]));
+  const liveSongMap = new Map(liveSongs.map((s) => [s.id, s]));
+  const snapshotSetlistMap = new Map(snapshotSetlists.map((sl) => [sl.id, sl]));
+  const liveSetlistMap = new Map(liveSetlists.map((sl) => [sl.id, sl]));
+
+  let hasInFlightLocalChanges = Object.keys(preservedTombstones).length > 0;
+
+  // 1. Identify songs deleted locally while the sync cycle was running
+  const inFlightDeletedSongs = new Set<string>();
+  for (const id of snapshotSongMap.keys()) {
+    if (!liveSongMap.has(id)) {
+      inFlightDeletedSongs.add(id);
+      hasInFlightLocalChanges = true;
+    }
+  }
+  for (const [id, tomb] of Object.entries(preservedTombstones)) {
+    if (tomb.type === 'song' && !liveSongMap.has(id)) {
+      inFlightDeletedSongs.add(id);
+    }
+  }
+
+  // Build final songs map starting from syncResult.songs, dropping in-flight local deletions
+  const finalSongsMap = new Map<string, SongDocument>();
+  for (const song of syncResult.songs) {
+    if (inFlightDeletedSongs.has(song.id)) continue;
+    finalSongsMap.set(song.id, song);
+  }
+
+  // Preserve any songs added or edited locally while the sync was in flight
+  for (const liveSong of liveSongs) {
+    const snap = snapshotSongMap.get(liveSong.id);
+    if (!snap) {
+      // Created/duplicated locally during sync
+      finalSongsMap.set(liveSong.id, liveSong);
+      hasInFlightLocalChanges = true;
+    } else if (liveSong !== snap && (liveSong.updatedAt ?? 0) > (snap.updatedAt ?? 0)) {
+      // Edited locally during sync -> keep local edits so next sync cycle reconciles/uploads them
+      finalSongsMap.set(liveSong.id, liveSong);
+      hasInFlightLocalChanges = true;
+    }
+  }
+
+  // 2. Identify setlists deleted locally while the sync cycle was running
+  const inFlightDeletedSetlists = new Set<string>();
+  for (const id of snapshotSetlistMap.keys()) {
+    if (!liveSetlistMap.has(id)) {
+      inFlightDeletedSetlists.add(id);
+      hasInFlightLocalChanges = true;
+    }
+  }
+  for (const [id, tomb] of Object.entries(preservedTombstones)) {
+    if (tomb.type === 'setlist' && !liveSetlistMap.has(id)) {
+      inFlightDeletedSetlists.add(id);
+    }
+  }
+
+  const finalSetlistsMap = new Map<string, Setlist>();
+  for (const sl of syncResult.setlists) {
+    if (inFlightDeletedSetlists.has(sl.id)) continue;
+    finalSetlistsMap.set(sl.id, sl);
+  }
+
+  for (const liveSl of liveSetlists) {
+    const snap = snapshotSetlistMap.get(liveSl.id);
+    if (!snap) {
+      finalSetlistsMap.set(liveSl.id, liveSl);
+      hasInFlightLocalChanges = true;
+    } else if (liveSl !== snap && (liveSl.updatedAt ?? 0) > (snap.updatedAt ?? 0)) {
+      finalSetlistsMap.set(liveSl.id, liveSl);
+      hasInFlightLocalChanges = true;
+    }
+  }
+
+  const finalSongs = Array.from(finalSongsMap.values()).sort(
+    (a, b) => (a.order ?? 0) - (b.order ?? 0),
+  );
+  const finalSetlists = normalizeLibrarySetlists(
+    Array.from(finalSetlistsMap.values()).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)),
+    finalSongs,
+  );
+
+  const deletedSongIds = Array.from(
+    new Set([...syncResult.deletedSongIds, ...inFlightDeletedSongs]),
+  ).filter((id) => !finalSongsMap.has(id));
+  const deletedSetlistIds = Array.from(
+    new Set([...syncResult.deletedSetlistIds, ...inFlightDeletedSetlists]),
+  ).filter((id) => !finalSetlistsMap.has(id));
+
+  return {
+    songs: finalSongs,
+    setlists: finalSetlists,
+    deletedSongIds,
+    deletedSetlistIds,
+    hasInFlightLocalChanges,
   };
 }

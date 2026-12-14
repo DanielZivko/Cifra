@@ -333,3 +333,342 @@ export function getEffectiveSongBpm(
   }
   return { bpm: undefined, fromSync: false };
 }
+
+export interface SyncTimelineMarker {
+  timeMs: number;
+  tapIndex: number;
+  unrolledIndex: number;
+  measureIndex: number;
+  isDownbeat: boolean;
+  /** Short badge symbol displayed on hover (e.g. "In", "A", "B", "𝄋", "⊕") */
+  formBadge?: string;
+  /** Readable section title for the hover popover (e.g. "Intro", "A", "B", "Segno", "Coda") */
+  formTitle?: string;
+  /** 1-based occurrence number when a section repeats via retornello / D.S. */
+  occurrence?: number;
+  /** Total occurrences of this same section label across the unrolled song */
+  totalOccurrences?: number;
+}
+
+function formatSectionPopoverTitle(sectionRaw: string): string {
+  const trimmed = sectionRaw.trim();
+  const upper = trimmed.toUpperCase();
+  if (upper === 'IN' || upper === 'I' || upper === 'INTRO') return 'Intro';
+  if (upper === 'V') return 'Verso';
+  return trimmed;
+}
+
+/**
+ * Maps every effective beat tick in a BeatSyncMap to its unrolled measure and
+ * identifies downbeats that coincide with musical form markers (Intro/In, A, B,
+ * C, D, E, Segno 𝄋, Coda ⊕) for blue timeline indicators + hover popovers.
+ */
+export function getSyncTimelineMarkers(
+  measures: Measure[],
+  timeSignature: TimeSignature,
+  map: BeatSyncMap | undefined,
+): SyncTimelineMarker[] {
+  if (!map || map.timestampsMs.length === 0 || measures.length === 0) return [];
+
+  const defaultBeats = Math.max(1, timeSignature.beats);
+  const beatTimes = getEffectiveBeatTimestamps(map, defaultBeats);
+  if (beatTimes.length === 0) return [];
+
+  const unrolled = unrollForm(measures);
+  if (unrolled.length === 0) return [];
+
+  let anchorTotalBeats = Math.max(0, map.anchorBeat - 1);
+  for (let u = 0; u < Math.min(map.anchorUnrolledIndex, unrolled.length); u++) {
+    anchorTotalBeats += Math.max(
+      1,
+      getEffectiveTimeSignature(measures, timeSignature, unrolled[u].measureIndex).beats,
+    );
+  }
+
+  // First pass: map each tapIndex to its unrolled measure & form metadata
+  interface DownbeatInfo {
+    unrolledIndex: number;
+    measureIndex: number;
+    formBadge?: string;
+    formTitle?: string;
+    formKey?: string;
+    occurrence?: number;
+  }
+  const byTapIndex = new Map<number, { unrolledIndex: number; measureIndex: number; isDownbeat: boolean }>();
+  const formByTapIndex = new Map<number, DownbeatInfo>();
+  const formTotalCounts = new Map<string, number>();
+
+  let accBeats = 0;
+  for (let u = 0; u < unrolled.length; u++) {
+    const mIdx = unrolled[u].measureIndex;
+    const m = measures[mIdx];
+    const barBeats = Math.max(1, getEffectiveTimeSignature(measures, timeSignature, mIdx).beats);
+
+    const downbeatTapIdx = accBeats - anchorTotalBeats;
+    if (downbeatTapIdx >= 0 && downbeatTapIdx < beatTimes.length && m) {
+      const sec = m.section?.trim();
+      const hasSegno = Boolean(m.navMarkers?.includes('segno'));
+      const hasCoda = Boolean(m.navMarkers?.includes('coda'));
+
+      let formBadge: string | undefined;
+      let formTitle: string | undefined;
+      if (sec) {
+        formBadge = sec;
+        const readable = formatSectionPopoverTitle(sec);
+        if (hasSegno) formTitle = `${readable} · 𝄋 Segno`;
+        else if (hasCoda) formTitle = `${readable} · ⊕ Coda`;
+        else formTitle = readable;
+      } else if (hasSegno) {
+        formBadge = '𝄋';
+        formTitle = 'Segno';
+      } else if (hasCoda) {
+        formBadge = '⊕';
+        formTitle = 'Coda';
+      }
+
+      if (formBadge && formTitle) {
+        const formKey = `${formBadge}::${formTitle}`;
+        const occ = (formTotalCounts.get(formKey) ?? 0) + 1;
+        formTotalCounts.set(formKey, occ);
+        formByTapIndex.set(downbeatTapIdx, {
+          unrolledIndex: u,
+          measureIndex: mIdx,
+          formBadge,
+          formTitle,
+          formKey,
+          occurrence: occ,
+        });
+      }
+    }
+
+    for (let b = 0; b < barBeats; b++) {
+      const tIdx = accBeats + b - anchorTotalBeats;
+      if (tIdx >= 0 && tIdx < beatTimes.length) {
+        byTapIndex.set(tIdx, {
+          unrolledIndex: u,
+          measureIndex: mIdx,
+          isDownbeat: b === 0,
+        });
+      }
+    }
+
+    accBeats += barBeats;
+  }
+
+  return beatTimes.map((timeMs, tapIndex) => {
+    const pos = byTapIndex.get(tapIndex);
+    const form = formByTapIndex.get(tapIndex);
+    const totalOcc = form?.formKey ? formTotalCounts.get(form.formKey) : undefined;
+    return {
+      timeMs,
+      tapIndex,
+      unrolledIndex: pos?.unrolledIndex ?? -1,
+      measureIndex: pos?.measureIndex ?? -1,
+      isDownbeat: pos?.isDownbeat ?? (map.mode === 'per-bar' ? tapIndex % defaultBeats === 0 : false),
+      ...(form
+        ? {
+            formBadge: form.formBadge,
+            formTitle: form.formTitle,
+            occurrence: form.occurrence,
+            totalOccurrences: totalOcc,
+          }
+        : {}),
+    };
+  });
+}
+
+export interface SyncBarCheckpoint {
+  unrolledIndex: number;
+  timeMs: number;
+}
+
+export type InterpolateCheckpointResult =
+  | {
+      ok: true;
+      nextMap: BeatSyncMap;
+      nextCheckpoints: SyncBarCheckpoint[];
+      addedBarsCount: number;
+      msPerBar: number | null;
+      wasPunchIn: boolean;
+    }
+  | {
+      ok: false;
+      reason: 'timestamp-not-after-previous';
+    };
+
+/**
+ * Rebuilds a `per-bar` BeatSyncMap from sparse measure-click checkpoints by
+ * linearly interpolating every intermediate bar between consecutive checkpoints.
+ * Clicking an earlier measure automatically performs a clean punch-in from the
+ * preceding checkpoint.
+ */
+export function interpolateBarCheckpoint(
+  existingCheckpoints: SyncBarCheckpoint[],
+  clickedUnrolledIndex: number,
+  rawAudioTimeMs: number,
+  latencyOffsetMs = 35,
+): InterpolateCheckpointResult {
+  const safeBarIdx = Math.max(0, Math.round(clickedUnrolledIndex));
+  const compensatedMs = Math.max(0, Math.round(rawAudioTimeMs - latencyOffsetMs));
+
+  const sortedExisting = [...existingCheckpoints].sort(
+    (a, b) => a.unrolledIndex - b.unrolledIndex,
+  );
+  const lastExisting = sortedExisting[sortedExisting.length - 1];
+  const wasPunchIn = Boolean(lastExisting && safeBarIdx <= lastExisting.unrolledIndex);
+
+  const baseCheckpoints = wasPunchIn
+    ? sortedExisting.filter((cp) => cp.unrolledIndex < safeBarIdx)
+    : sortedExisting;
+
+  if (baseCheckpoints.length === 0) {
+    const nextCheckpoints: SyncBarCheckpoint[] = [
+      { unrolledIndex: safeBarIdx, timeMs: compensatedMs },
+    ];
+    return {
+      ok: true,
+      nextMap: {
+        mode: 'per-bar',
+        anchorUnrolledIndex: safeBarIdx,
+        anchorBeat: 1,
+        latencyOffsetMs,
+        timestampsMs: [compensatedMs],
+      },
+      nextCheckpoints,
+      addedBarsCount: 1,
+      msPerBar: null,
+      wasPunchIn,
+    };
+  }
+
+  const prevCp = baseCheckpoints[baseCheckpoints.length - 1];
+  if (compensatedMs <= prevCp.timeMs + 60) {
+    return { ok: false, reason: 'timestamp-not-after-previous' };
+  }
+
+  const nextCheckpoints: SyncBarCheckpoint[] = [
+    ...baseCheckpoints,
+    { unrolledIndex: safeBarIdx, timeMs: compensatedMs },
+  ];
+
+  // Rebuild every bar timestamp across all checkpoint segments cleanly
+  const timestampsMs: number[] = [nextCheckpoints[0].timeMs];
+  for (let i = 1; i < nextCheckpoints.length; i++) {
+    const a = nextCheckpoints[i - 1];
+    const b = nextCheckpoints[i];
+    const deltaBars = b.unrolledIndex - a.unrolledIndex;
+    const stepMs = (b.timeMs - a.timeMs) / deltaBars;
+    for (let k = 1; k <= deltaBars; k++) {
+      timestampsMs.push(k === deltaBars ? b.timeMs : Math.round(a.timeMs + stepMs * k));
+    }
+  }
+
+  const deltaLastBars = safeBarIdx - prevCp.unrolledIndex;
+  const msPerBar = (compensatedMs - prevCp.timeMs) / deltaLastBars;
+
+  return {
+    ok: true,
+    nextMap: {
+      mode: 'per-bar',
+      anchorUnrolledIndex: nextCheckpoints[0].unrolledIndex,
+      anchorBeat: 1,
+      latencyOffsetMs,
+      timestampsMs,
+    },
+    nextCheckpoints,
+    addedBarsCount: deltaLastBars,
+    msPerBar,
+    wasPunchIn,
+  };
+}
+
+/**
+ * Estimates total measures for the song based on the first 2 bar checkpoints
+ * and total audio duration, clamped to sensible rendering bounds [minMeasures..600].
+ */
+export function estimateTotalMeasuresFromFirstTwoCheckpoints(
+  cp1: SyncBarCheckpoint,
+  cp2: SyncBarCheckpoint,
+  audioDurationMs: number,
+  minMeasures: number,
+  maxMeasures = 600,
+): number {
+  const deltaBars = cp2.unrolledIndex - cp1.unrolledIndex;
+  const deltaMs = cp2.timeMs - cp1.timeMs;
+  if (deltaBars <= 0 || deltaMs <= 0 || !Number.isFinite(audioDurationMs) || audioDurationMs <= cp1.timeMs) {
+    return minMeasures;
+  }
+  const msPerBar = Math.max(250, deltaMs / deltaBars);
+  const estimated = Math.ceil((audioDurationMs - cp1.timeMs) / msPerBar) + cp1.unrolledIndex;
+  return Math.max(minMeasures, Math.min(maxMeasures, estimated));
+}
+
+export type AutoCompleteSyncResult =
+  | {
+      ok: true;
+      nextMap: BeatSyncMap;
+      addedCount: number;
+      estimatedBpm: number | null;
+    }
+  | {
+      ok: false;
+      reason: 'insufficient-points' | 'missing-duration' | 'invalid-tempo' | 'already-complete';
+    };
+
+/**
+ * Extrapolates remaining beat/bar sync points from the last recorded point to
+ * the end of the audio track using the exact floating-point average period of
+ * the existing points (avoids rounding drift for metronome-recorded songs).
+ */
+export function autoCompleteSyncMap(
+  map: BeatSyncMap | undefined,
+  audioDurationMs: number,
+  beatsPerBar: number,
+): AutoCompleteSyncResult {
+  if (!map || map.timestampsMs.length < 2) {
+    return { ok: false, reason: 'insufficient-points' };
+  }
+  if (!Number.isFinite(audioDurationMs) || audioDurationMs <= 0) {
+    return { ok: false, reason: 'missing-duration' };
+  }
+
+  const pts = map.timestampsMs;
+  const tFirst = pts[0];
+  const tLast = pts[pts.length - 1];
+  const intervals = pts.length - 1;
+  const avgStepMs = (tLast - tFirst) / intervals;
+  const minStepMs = map.mode === 'per-bar' ? 300 : 150;
+
+  if (!Number.isFinite(avgStepMs) || avgStepMs < minStepMs) {
+    return { ok: false, reason: 'invalid-tempo' };
+  }
+
+  const endLimitMs = audioDurationMs - 50;
+  if (tLast + avgStepMs > endLimitMs) {
+    return { ok: false, reason: 'already-complete' };
+  }
+
+  const generated: number[] = [];
+  const MAX_GENERATED = 2000;
+  for (let k = 1; k <= MAX_GENERATED; k++) {
+    const nextT = Math.round(tLast + k * avgStepMs);
+    if (nextT > endLimitMs) break;
+    generated.push(nextT);
+  }
+
+  if (generated.length === 0) {
+    return { ok: false, reason: 'already-complete' };
+  }
+
+  const nextMap: BeatSyncMap = {
+    ...map,
+    timestampsMs: [...pts, ...generated],
+  };
+
+  return {
+    ok: true,
+    nextMap,
+    addedCount: generated.length,
+    estimatedBpm: estimateBpm(nextMap, beatsPerBar),
+  };
+}

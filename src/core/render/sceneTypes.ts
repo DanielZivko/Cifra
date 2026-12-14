@@ -153,6 +153,8 @@ export interface MeasureHitBox {
   rhythmBoxes?: RhythmHitBox[];
   ossiaBox?: OssiaHitBox;
   navJumpBox?: NavJumpHitBox;
+  /** True for ephemeral ghost measures rendered at 50% opacity during sync recording */
+  isGhost?: boolean;
 }
 
 export type FormHighlightGroup = 'repeats' | 'nav' | 'voltasAndCounts';
@@ -174,6 +176,8 @@ export interface RenderPage {
   width: number;
   height: number;
   primitives: RenderPrimitive[];
+  /** Ephemeral ghost-measure primitives rendered in a unified 50% opacity SVG group */
+  ghostPrimitives?: RenderPrimitive[];
   measureBoxes: MeasureHitBox[];
   /** Bounding boxes of all musical form & navigation elements on this page (for Stage Mode highlighter) */
   formHighlights?: FormHighlightBox[];

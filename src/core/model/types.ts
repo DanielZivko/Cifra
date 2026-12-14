@@ -216,9 +216,13 @@ export interface Setlist {
   name: string;
   order: number;
   collapsed?: boolean;
+  /** Pin this setlist to the top of the Setlists list */
+  pinned?: boolean;
+  /** Archive old gig setlists into a collapsible section at the bottom */
+  archived?: boolean;
   /** Ordered song memberships and per-playlist key overrides */
   entries?: SetlistEntry[];
-  /** Epoch ms of last structural change (name, order, entries, targetKey) */
+  /** Epoch ms of last structural change (name, order, entries, targetKey, pinned, archived) */
   updatedAt?: number;
 }
 
