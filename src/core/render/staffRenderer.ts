@@ -734,6 +734,8 @@ export function renderOssiaMeasurePrimitives(
       y: staffTopY - 7,
       width: 11,
       height: OSSIA_STAFF_HEIGHT + 12,
+      startQ: p.startQ,
+      durQ: p.durQ,
     });
 
     if (p.isRest) {

@@ -83,6 +83,8 @@ import {
   analyzePatterns,
   applyPatternSuggestion,
   autoCompactMeasures,
+  filterDismissedSuggestions,
+  getSuggestionDismissKey,
   type PatternSuggestion,
 } from '../core/patterns/patternEngine';
 import {
@@ -109,6 +111,7 @@ import {
   createEmptySyncMap,
   estimateBpm,
   estimateTotalMeasuresFromFirstTwoCheckpoints,
+  getActiveSubBeatSignature,
   getActiveSyncPosition,
   interpolateBarCheckpoint,
   preparePunchInSync,
@@ -350,6 +353,20 @@ interface CifraStoreState {
   linearView: boolean;
   /** Page visual zoom multiplier (0.6..2.0, default 1.0) */
   sheetZoom: number;
+  /** Read-only Visualization Mode zoom multiplier (0.5..3.0, default 1.0 = fit-to-screen) */
+  stageZoom: number;
+  /** 0-based active page index when Visualization Mode is in single-page layout */
+  stageCurrentPage: number;
+  /** Total rendered page count in Visualization Mode (kept in sync by SheetCanvas) */
+  stageTotalPages: number;
+  /** Independent (no-audio) teleprompter Auto-Scroll state in "Em linha" Visualization Mode */
+  stageAutoScrollActive: boolean;
+  stageAutoScrollBeat: number;
+  stageAutoScrollTotalBeats: number;
+  stageAutoScrollEffectiveBpm: number;
+  stageAutoScrollCountInBeat: number | null;
+  stageAutoScrollSeekNonce: number;
+  stageAutoScrollSeekTargetBeat: number | null;
   stageTransposeSemitones: number;
   stagePreferFlat: boolean;
   sidebarOpen: boolean;
@@ -455,6 +472,22 @@ interface CifraStoreState {
   toggleLinearView: () => void;
   setSheetZoom: (zoom: number) => void;
   adjustSheetZoom: (delta: number) => void;
+  setStageZoom: (zoom: number) => void;
+  adjustStageZoom: (delta: number) => void;
+  resetStageZoom: () => void;
+  setStageCurrentPage: (page: number) => void;
+  setStageTotalPages: (total: number) => void;
+  stepStagePage: (delta: -1 | 1) => boolean;
+  setStageAutoScrollActive: (active: boolean) => void;
+  toggleStageAutoScroll: () => void;
+  seekStageAutoScrollBeat: (beat: number) => void;
+  syncStageAutoScrollTelemetry: (patch: {
+    beat?: number;
+    totalBeats?: number;
+    effectiveBpm?: number;
+    countInBeat?: number | null;
+  }) => void;
+  resetStageAutoScroll: () => void;
   setStageTranspose: (semitones: number, preferFlat?: boolean) => void;
   stepActiveSongInSetlist: (delta: -1 | 1) => void;
   toggleSidebar: () => void;
@@ -566,6 +599,7 @@ interface CifraStoreState {
   setSlotBreakHit: (count: 1 | 2 | 3 | undefined) => void;
   setRowSpaceAbove: (level: 1 | 2 | 3) => void;
   toggleLineBreakAfter: (measureIndex: number) => void;
+  togglePageBreakAfter: (measureIndex: number) => void;
   addAnnotation: (measureIndex: number, text: string, position?: 'above' | 'below') => void;
   removeAnnotation: (measureIndex: number, annotationId: string) => void;
 
@@ -594,6 +628,7 @@ interface CifraStoreState {
   // Pattern Recognition & Form Conversion
   applySuggestion: (suggestion: PatternSuggestion) => void;
   dismissSuggestion: (id: string) => void;
+  restoreDismissedSuggestions: () => void;
   runAutoCompact: (options: {
     oneBar: boolean;
     twoBar: boolean;
@@ -700,6 +735,72 @@ function findPreviousSectionSlice(
   return hasContent ? slice : null;
 }
 
+function songHasSyncPoints(song: SongDocument | undefined): boolean {
+  return Boolean(song?.audio?.syncMap && song.audio.syncMap.timestampsMs.length > 0);
+}
+
+function isMeasureEmpty(m: Measure): boolean {
+  if (m.section && m.section.trim().length > 0) return false;
+  if (m.repeatSymbol) return false;
+  if (m.volta !== undefined || (m.voltas && m.voltas.length > 0)) return false;
+  if (m.navMarkers && m.navMarkers.length > 0) return false;
+  if (m.timeSignature) return false;
+  if (m.pageBreakAfter) return false;
+  if (m.leftBarline && m.leftBarline !== 'single') return false;
+  if (m.rightBarline && m.rightBarline !== 'single' && m.rightBarline !== 'double') return false;
+  if (
+    m.slots.some(
+      (s) =>
+        s.rawText.trim().length > 0 ||
+        Boolean(s.secondaryChord?.trim()) ||
+        Boolean(s.fermata) ||
+        Boolean(s.diamond) ||
+        Boolean(s.breakHit),
+    )
+  ) {
+    return false;
+  }
+  if (m.annotations && m.annotations.some((a) => a.text.trim().length > 0)) return false;
+  if (m.rhythmAnnotations && m.rhythmAnnotations.some((r) => r.events && r.events.length > 0)) {
+    return false;
+  }
+  if (m.ossia && m.ossia.events.length > 0) return false;
+  return true;
+}
+
+function hasTrailingEmptyMeasures(measures: Measure[]): boolean {
+  if (measures.length <= 1) return false;
+  const lastIdx = measures.length - 1;
+  if (measures[lastIdx - 1]?.repeatSymbol === 'two-bar') return false;
+  return isMeasureEmpty(measures[lastIdx]);
+}
+
+function trimTrailingEmptyMeasures(draft: SongDocument): number {
+  const originalLen = draft.measures.length;
+  if (originalLen <= 1) return 0;
+
+  let removedDoubleBarline = false;
+  while (draft.measures.length > 1) {
+    const lastIdx = draft.measures.length - 1;
+    const last = draft.measures[lastIdx];
+    const prev = draft.measures[lastIdx - 1];
+    // Preserve the second bar of a two-bar repeat (//) even though its slots are blank
+    if (prev?.repeatSymbol === 'two-bar') break;
+    if (!isMeasureEmpty(last)) break;
+    if (last.rightBarline === 'double') removedDoubleBarline = true;
+    draft.measures.pop();
+  }
+
+  const removed = originalLen - draft.measures.length;
+  if (removed > 0 && removedDoubleBarline) {
+    const newLast = draft.measures[draft.measures.length - 1];
+    if (newLast && (!newLast.rightBarline || newLast.rightBarline === 'single')) {
+      newLast.rightBarline = 'double';
+    }
+  }
+  return removed;
+}
+
 function ensureMeasuresForSyncMap(draft: SongDocument): number {
   const needed = computeNeededAdditionalMeasures(
     draft.measures,
@@ -756,13 +857,21 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     updater(nextSong);
     nextSong.updatedAt = Date.now();
 
+    const computeLiveSuggestions = (song: SongDocument | undefined): PatternSuggestion[] => {
+      if (!song) return [];
+      return filterDismissedSuggestions(
+        song.measures,
+        analyzePatterns(song.measures),
+        song.dismissedSuggestionIds,
+      );
+    };
+
     const nextSongs = state.songs.map((s) => (s.id === nextSong.id ? nextSong : s));
-    const suggestions = analyzePatterns(nextSong.measures).filter(
-      (s) => !state.dismissedSuggestionIds.includes(s.id),
-    );
+    const suggestions = computeLiveSuggestions(nextSong);
 
     set({
       songs: nextSongs,
+      dismissedSuggestionIds: nextSong.dismissedSuggestionIds ?? [],
       liveSuggestions: suggestions,
       sidebarNavActive: false,
       ghostSectionPaste: clearGhost ? null : state.ghostSectionPaste,
@@ -773,6 +882,25 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     });
 
     void saveSongToDb(nextSong);
+  };
+
+  const trimSyncedSongIfNeeded = (
+    songs: SongDocument[],
+    songId: string,
+  ): { songs: SongDocument[]; trimmedSong: SongDocument | null } => {
+    const target = songs.find((s) => s.id === songId);
+    if (!target || !songHasSyncPoints(target) || !hasTrailingEmptyMeasures(target.measures)) {
+      return { songs, trimmedSong: null };
+    }
+    const cloned = cloneSong(target);
+    if (trimTrailingEmptyMeasures(cloned) <= 0) {
+      return { songs, trimmedSong: null };
+    }
+    cloned.updatedAt = Date.now();
+    return {
+      songs: songs.map((s) => (s.id === cloned.id ? cloned : s)),
+      trimmedSong: cloned,
+    };
   };
 
   return {
@@ -789,6 +917,16 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     focusMode: true,
     linearView: false,
     sheetZoom: 1.0,
+    stageZoom: 1.0,
+    stageCurrentPage: 0,
+    stageTotalPages: 1,
+    stageAutoScrollActive: false,
+    stageAutoScrollBeat: 0,
+    stageAutoScrollTotalBeats: 1,
+    stageAutoScrollEffectiveBpm: 100,
+    stageAutoScrollCountInBeat: null,
+    stageAutoScrollSeekNonce: 0,
+    stageAutoScrollSeekTargetBeat: null,
     stageTransposeSemitones: 0,
     stagePreferFlat: false,
     sidebarOpen: true,
@@ -806,8 +944,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     ghostSectionPaste: null,
     pendingImportConflicts: null,
 
-    liveSuggestions: analyzePatterns(initialDemo.songs[0].measures),
-    dismissedSuggestionIds: [],
+    liveSuggestions: filterDismissedSuggestions(
+      initialDemo.songs[0].measures,
+      analyzePatterns(initialDemo.songs[0].measures),
+      initialDemo.songs[0].dismissedSuggestionIds,
+    ),
+    dismissedSuggestionIds: initialDemo.songs[0].dismissedSuggestionIds ?? [],
 
     undoStack: [],
     redoStack: [],
@@ -848,7 +990,14 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           songs,
           activeSongId: restoredSong?.id ?? '',
           activeSetlistId: matchingSetlist?.id ?? null,
-          liveSuggestions: restoredSong ? analyzePatterns(restoredSong.measures) : [],
+          dismissedSuggestionIds: restoredSong?.dismissedSuggestionIds ?? [],
+          liveSuggestions: restoredSong
+            ? filterDismissedSuggestions(
+                restoredSong.measures,
+                analyzePatterns(restoredSong.measures),
+                restoredSong.dismissedSuggestionIds,
+              )
+            : [],
         });
       } catch {
         set({ initialized: true });
@@ -884,7 +1033,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         activeSetlistId: stillHasActiveSetlist,
         cursor: { measureIndex: clampedMeasureIdx, slotIndex: clampedSlotIdx },
         selection: null,
-        liveSuggestions: analyzePatterns(nextActiveSong.measures),
+        dismissedSuggestionIds: nextActiveSong.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          nextActiveSong.measures,
+          analyzePatterns(nextActiveSong.measures),
+          nextActiveSong.dismissedSuggestionIds,
+        ),
       });
     },
 
@@ -907,6 +1061,16 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const state = get();
       const target = state.songs.find((s) => s.id === songId);
       if (!target) return;
+
+      // If leaving editor mode on a song that has audio sync points, trim trailing empty bars
+      let nextSongs = state.songs;
+      let trimmedOutgoing: SongDocument | null = null;
+      if ((!state.focusMode || state.syncMode === 'active') && state.activeSongId !== songId) {
+        const res = trimSyncedSongIfNeeded(state.songs, state.activeSongId);
+        nextSongs = res.songs;
+        trimmedOutgoing = res.trimmedSong;
+      }
+
       let nextSetlistId: string | null = state.activeSetlistId;
       if (setlistId !== undefined) {
         nextSetlistId = setlistId;
@@ -923,6 +1087,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       saveLastActiveSongId(songId);
       useSettingsStore.getState().recordSongViewed(songId);
       set({
+        ...(trimmedOutgoing ? { songs: nextSongs } : {}),
         activeSongId: songId,
         activeSetlistId: nextSetlistId,
         cursor: { measureIndex: 0, slotIndex: 0 },
@@ -931,18 +1096,30 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         inlineTextEdit: null,
         rhythmEdit: null,
         staffEdit: null,
+        stageCurrentPage: 0,
+        stageAutoScrollActive: false,
+        stageAutoScrollBeat: 0,
+        stageAutoScrollCountInBeat: null,
+        stageAutoScrollSeekTargetBeat: null,
         stageTransposeSemitones: stageOverride.semitones,
         stagePreferFlat: stageOverride.preferFlat,
         undoStack: [],
         redoStack: [],
-        dismissedSuggestionIds: [],
-        liveSuggestions: analyzePatterns(target.measures),
+        dismissedSuggestionIds: target.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          target.measures,
+          analyzePatterns(target.measures),
+          target.dismissedSuggestionIds,
+        ),
         syncMode: 'off',
         pickingAnchor: false,
         activeSyncPosition: null,
         syncCheckpoints: [],
         syncGhostEstimatedTotal: null,
       });
+      if (trimmedOutgoing) {
+        void saveSongToDb(trimmedOutgoing);
+      }
     },
 
     addSong: (setlistId, title = 'Nova Música', genre = 'Samba') => {
@@ -963,8 +1140,13 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         });
       }
 
+      const trimmedRes =
+        !state.focusMode || state.syncMode === 'active'
+          ? trimSyncedSongIfNeeded(state.songs, state.activeSongId)
+          : { songs: state.songs, trimmedSong: null };
+
       set({
-        songs: [...state.songs, song],
+        songs: [...trimmedRes.songs, song],
         setlists: nextSetlists,
         activeSongId: song.id,
         activeSetlistId: targetSetlistId ?? null,
@@ -974,12 +1156,19 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         inlineTextEdit: null,
         rhythmEdit: null,
         staffEdit: null,
+        stageCurrentPage: 0,
+        stageAutoScrollActive: false,
+        stageAutoScrollBeat: 0,
+        stageAutoScrollCountInBeat: null,
+        stageAutoScrollSeekTargetBeat: null,
         stageTransposeSemitones: 0,
         stagePreferFlat: false,
         undoStack: [],
         redoStack: [],
+        dismissedSuggestionIds: [],
         liveSuggestions: [],
       });
+      if (trimmedRes.trimmedSong) void saveSongToDb(trimmedRes.trimmedSong);
       void saveSongToDb(song);
       if (updatedSl) void saveSetlistToDb(updatedSl);
       saveLastActiveSongId(song.id);
@@ -995,6 +1184,22 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const normTitle = normalizeSongTitleKey(source.meta.title);
       const nextVersionLabel = getNextAutoVersionLabel(state.songs, normTitle);
 
+      const freshMeasures = cloneMeasuresFresh(cloned.measures);
+      let remappedDismissed: string[] | undefined;
+      if (cloned.dismissedSuggestionIds && cloned.dismissedSuggestionIds.length > 0) {
+        const idMap = new Map<string, string>();
+        cloned.measures.forEach((m, idx) => {
+          const fresh = freshMeasures[idx];
+          if (m.id && fresh?.id) idMap.set(m.id, fresh.id);
+        });
+        remappedDismissed = cloned.dismissedSuggestionIds.map((entry) =>
+          entry
+            .split(':')
+            .map((part) => idMap.get(part) ?? part)
+            .join(':'),
+        );
+      }
+
       const duplicate: SongDocument = {
         ...cloned,
         id: genId('song'),
@@ -1003,7 +1208,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           ...cloned.meta,
           version: nextVersionLabel,
         },
-        measures: cloneMeasuresFresh(cloned.measures),
+        measures: freshMeasures,
+        ...(remappedDismissed ? { dismissedSuggestionIds: remappedDismissed } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -1023,12 +1229,21 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         inlineTextEdit: null,
         rhythmEdit: null,
         staffEdit: null,
+        stageCurrentPage: 0,
+        stageAutoScrollActive: false,
+        stageAutoScrollBeat: 0,
+        stageAutoScrollCountInBeat: null,
+        stageAutoScrollSeekTargetBeat: null,
         stageTransposeSemitones: 0,
         stagePreferFlat: false,
         undoStack: [],
         redoStack: [],
-        dismissedSuggestionIds: [],
-        liveSuggestions: analyzePatterns(duplicate.measures),
+        dismissedSuggestionIds: duplicate.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          duplicate.measures,
+          analyzePatterns(duplicate.measures),
+          duplicate.dismissedSuggestionIds,
+        ),
         syncMode: 'off',
         pickingAnchor: false,
         activeSyncPosition: null,
@@ -1091,7 +1306,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         activeSetlistId: updatedSl ? targetSetlist : state.activeSetlistId,
         cursor: { measureIndex: 0, slotIndex: 0 },
         selection: null,
-        liveSuggestions: analyzePatterns(normalized.measures),
+        dismissedSuggestionIds: normalized.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          normalized.measures,
+          analyzePatterns(normalized.measures),
+          normalized.dismissedSuggestionIds,
+        ),
       });
       void saveSongToDb(normalized);
       if (updatedSl) void saveSetlistToDb(updatedSl);
@@ -1185,7 +1405,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           selection: null,
           ghostSectionPaste: null,
           inlineTextEdit: null,
-          liveSuggestions: analyzePatterns(firstSong.measures),
+          dismissedSuggestionIds: firstSong.dismissedSuggestionIds ?? [],
+          liveSuggestions: filterDismissedSuggestions(
+            firstSong.measures,
+            analyzePatterns(firstSong.measures),
+            firstSong.dismissedSuggestionIds,
+          ),
         });
 
         void saveSetlistToDb(updatedTargetSetlist);
@@ -1258,7 +1483,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         inlineTextEdit: null,
         rhythmEdit: null,
         staffEdit: null,
-        liveSuggestions: analyzePatterns(firstSong.measures),
+        dismissedSuggestionIds: firstSong.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          firstSong.measures,
+          analyzePatterns(firstSong.measures),
+          firstSong.dismissedSuggestionIds,
+        ),
       });
 
       for (const sl of newSetlists) void saveSetlistToDb(sl);
@@ -1464,7 +1694,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         inlineTextEdit: null,
         rhythmEdit: null,
         staffEdit: null,
-        liveSuggestions: analyzePatterns(activeSong.measures),
+        dismissedSuggestionIds: activeSong.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          activeSong.measures,
+          analyzePatterns(activeSong.measures),
+          activeSong.dismissedSuggestionIds,
+        ),
       });
 
       for (const sl of setlistsToPersist) void saveSetlistToDb(sl);
@@ -1524,7 +1759,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         activeSongId: nextActive,
         cursor: { measureIndex: 0, slotIndex: 0 },
         selection: null,
-        liveSuggestions: analyzePatterns(activeObj.measures),
+        dismissedSuggestionIds: activeObj.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          activeObj.measures,
+          analyzePatterns(activeObj.measures),
+          activeObj.dismissedSuggestionIds,
+        ),
       });
       saveLastActiveSongId(nextActive);
       for (const sl of changedSetlists) void saveSetlistToDb(sl);
@@ -1583,7 +1823,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         activeSongId: nextActive,
         cursor: { measureIndex: 0, slotIndex: 0 },
         selection: null,
-        liveSuggestions: analyzePatterns(activeObj.measures),
+        dismissedSuggestionIds: activeObj.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          activeObj.measures,
+          analyzePatterns(activeObj.measures),
+          activeObj.dismissedSuggestionIds,
+        ),
       });
       saveLastActiveSongId(nextActive);
       for (const sl of changedSetlists) void saveSetlistToDb(sl);
@@ -1680,7 +1925,12 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         activeSongId: nextActive,
         cursor: { measureIndex: 0, slotIndex: 0 },
         selection: null,
-        liveSuggestions: analyzePatterns(activeObj.measures),
+        dismissedSuggestionIds: activeObj.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          activeObj.measures,
+          analyzePatterns(activeObj.measures),
+          activeObj.dismissedSuggestionIds,
+        ),
       });
       saveLastActiveSongId(nextActive);
       for (const sl of changedSetlists) void saveSetlistToDb(sl);
@@ -1830,9 +2080,19 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         ...(wasActiveInThisSetlist
           ? {
               activeSongId: targetSongId,
+              stageCurrentPage: 0,
+              stageAutoScrollActive: false,
+              stageAutoScrollBeat: 0,
+              stageAutoScrollCountInBeat: null,
+              stageAutoScrollSeekTargetBeat: null,
               cursor: { measureIndex: 0, slotIndex: 0 },
               selection: null,
-              liveSuggestions: analyzePatterns(targetSong.measures),
+              dismissedSuggestionIds: targetSong.dismissedSuggestionIds ?? [],
+              liveSuggestions: filterDismissedSuggestions(
+                targetSong.measures,
+                analyzePatterns(targetSong.measures),
+                targetSong.dismissedSuggestionIds,
+              ),
               ...(stageOverride
                 ? {
                     stageTransposeSemitones: stageOverride.semitones,
@@ -2237,25 +2497,155 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const clamped = Math.max(0.6, Math.min(2.0, Math.round(next * 100) / 100));
       set({ sheetZoom: clamped });
     },
-    toggleFocusMode: () =>
-      set((s) => {
-        const entering = !s.focusMode;
-        const activeSong = s.songs.find((song) => song.id === s.activeSongId) ?? s.songs[0];
-        const stageOverride =
-          entering && activeSong
-            ? resolvePlaylistStageTranspose(activeSong, s.setlists, s.activeSetlistId)
-            : { semitones: 0, preferFlat: false };
-        return {
-          focusMode: entering,
-          inlineTextEdit: null,
-          rhythmEdit: null,
-          staffEdit: null,
-          ghostSectionPaste: null,
-          selection: null,
-          stageTransposeSemitones: stageOverride.semitones,
-          stagePreferFlat: stageOverride.preferFlat,
-        };
-      }),
+    setStageZoom: (zoom) => {
+      const clamped = Math.max(0.5, Math.min(3.0, Math.round(zoom * 100) / 100));
+      set({ stageZoom: clamped });
+    },
+    adjustStageZoom: (delta) => {
+      const next = get().stageZoom + delta;
+      const clamped = Math.max(0.5, Math.min(3.0, Math.round(next * 100) / 100));
+      set({ stageZoom: clamped });
+    },
+    resetStageZoom: () => {
+      set({ stageZoom: 1.0 });
+    },
+    setStageCurrentPage: (page) => {
+      const maxPage = Math.max(0, get().stageTotalPages - 1);
+      const clamped = Math.max(0, Math.min(maxPage, Math.floor(page)));
+      if (clamped !== get().stageCurrentPage) {
+        set({ stageCurrentPage: clamped });
+      }
+    },
+    setStageTotalPages: (total) => {
+      const safeTotal = Math.max(1, Math.floor(total));
+      const prevTotal = get().stageTotalPages;
+      const prevPage = get().stageCurrentPage;
+      const clampedPage = Math.min(prevPage, safeTotal - 1);
+      if (safeTotal !== prevTotal || clampedPage !== prevPage) {
+        set({ stageTotalPages: safeTotal, stageCurrentPage: clampedPage });
+      }
+    },
+    stepStagePage: (delta) => {
+      const layout = useSettingsStore.getState().stagePageLayout;
+      const { stageCurrentPage, stageTotalPages } = get();
+      if (layout !== 'single' || stageTotalPages <= 1) return false;
+      const next = stageCurrentPage + delta;
+      if (next < 0 || next >= stageTotalPages) return false;
+      set({ stageCurrentPage: next });
+      return true;
+    },
+    setStageAutoScrollActive: (active) => {
+      const prev = get();
+      if (prev.stageAutoScrollActive === active) return;
+      set({
+        stageAutoScrollActive: active,
+        ...(active ? {} : { stageAutoScrollCountInBeat: null }),
+      });
+    },
+    toggleStageAutoScroll: () => {
+      const next = !get().stageAutoScrollActive;
+      set({
+        stageAutoScrollActive: next,
+        ...(next ? {} : { stageAutoScrollCountInBeat: null }),
+      });
+    },
+    seekStageAutoScrollBeat: (beat) => {
+      const st = get();
+      const clamped = Math.max(0, Math.min(Math.max(0, st.stageAutoScrollTotalBeats), beat));
+      set({
+        stageAutoScrollBeat: clamped,
+        stageAutoScrollCountInBeat: null,
+        stageAutoScrollSeekNonce: st.stageAutoScrollSeekNonce + 1,
+        stageAutoScrollSeekTargetBeat: clamped,
+      });
+    },
+    syncStageAutoScrollTelemetry: (patch) => {
+      const st = get();
+      const nextBeat = patch.beat !== undefined ? patch.beat : st.stageAutoScrollBeat;
+      const nextTotal = patch.totalBeats !== undefined ? patch.totalBeats : st.stageAutoScrollTotalBeats;
+      const nextBpm = patch.effectiveBpm !== undefined ? patch.effectiveBpm : st.stageAutoScrollEffectiveBpm;
+      const nextCount =
+        patch.countInBeat !== undefined ? patch.countInBeat : st.stageAutoScrollCountInBeat;
+      if (
+        nextBeat === st.stageAutoScrollBeat &&
+        nextTotal === st.stageAutoScrollTotalBeats &&
+        nextBpm === st.stageAutoScrollEffectiveBpm &&
+        nextCount === st.stageAutoScrollCountInBeat
+      ) {
+        return;
+      }
+      set({
+        stageAutoScrollBeat: nextBeat,
+        stageAutoScrollTotalBeats: nextTotal,
+        stageAutoScrollEffectiveBpm: nextBpm,
+        stageAutoScrollCountInBeat: nextCount,
+      });
+    },
+    resetStageAutoScroll: () => {
+      set({
+        stageAutoScrollActive: false,
+        stageAutoScrollBeat: 0,
+        stageAutoScrollCountInBeat: null,
+        stageAutoScrollSeekTargetBeat: null,
+      });
+    },
+    toggleFocusMode: () => {
+      const s = get();
+      const entering = !s.focusMode;
+      const activeSong = s.songs.find((song) => song.id === s.activeSongId) ?? s.songs[0];
+
+      let nextSongs = s.songs;
+      let trimmedSong: SongDocument | null = null;
+      if (entering && activeSong) {
+        const res = trimSyncedSongIfNeeded(s.songs, activeSong.id);
+        nextSongs = res.songs;
+        trimmedSong = res.trimmedSong;
+      }
+
+      const effectiveSong = trimmedSong ?? activeSong;
+      const stageOverride =
+        entering && effectiveSong
+          ? resolvePlaylistStageTranspose(effectiveSong, s.setlists, s.activeSetlistId)
+          : { semitones: 0, preferFlat: false };
+
+      const maxMeasureIdx = Math.max(0, (effectiveSong?.measures.length ?? 1) - 1);
+      const clampedMeasureIdx = Math.min(s.cursor.measureIndex, maxMeasureIdx);
+      const maxSlotIdx = Math.max(
+        0,
+        (effectiveSong?.measures[clampedMeasureIdx]?.slots.length ?? 1) - 1,
+      );
+      const clampedSlotIdx = Math.min(s.cursor.slotIndex, maxSlotIdx);
+
+      set({
+        ...(trimmedSong
+          ? {
+              songs: nextSongs,
+              cursor: { measureIndex: clampedMeasureIdx, slotIndex: clampedSlotIdx },
+              liveSuggestions: filterDismissedSuggestions(
+                trimmedSong.measures,
+                analyzePatterns(trimmedSong.measures),
+                trimmedSong.dismissedSuggestionIds,
+              ),
+            }
+          : {}),
+        focusMode: entering,
+        inlineTextEdit: null,
+        rhythmEdit: null,
+        staffEdit: null,
+        ghostSectionPaste: null,
+        selection: null,
+        stageCurrentPage: 0,
+        stageAutoScrollActive: false,
+        stageAutoScrollBeat: 0,
+        stageAutoScrollCountInBeat: null,
+        stageAutoScrollSeekTargetBeat: null,
+        stageTransposeSemitones: stageOverride.semitones,
+        stagePreferFlat: stageOverride.preferFlat,
+      });
+      if (trimmedSong) {
+        void saveSongToDb(trimmedSong);
+      }
+    },
     toggleLinearView: () => {
       const next = !get().linearView;
       set({ linearView: next, selection: null, inlineTextEdit: null, ghostSectionPaste: null });
@@ -4741,6 +5131,14 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       });
     },
 
+    togglePageBreakAfter: (measureIndex) => {
+      commitSongChange((draft) => {
+        const target = draft.measures[measureIndex];
+        if (!target) return;
+        target.pageBreakAfter = target.pageBreakAfter === true ? undefined : true;
+      });
+    },
+
     addAnnotation: (measureIndex, text, position = 'above') => {
       const clean = text.trim();
       if (!clean) return;
@@ -4854,11 +5252,15 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         );
         const newMeasure = createEmptyMeasure(activeTs);
 
-        // Transfer explicit lineBreakAfter (both manual break `true` and suppressed section break `false`)
-        // from the selected measure to the newly added measure right after it so line boundaries stay intact.
+        // Transfer explicit lineBreakAfter / pageBreakAfter from the selected measure
+        // to the newly added measure right after it so line & page boundaries stay intact.
         if (anchorMeasure && anchorMeasure.lineBreakAfter !== undefined) {
           newMeasure.lineBreakAfter = anchorMeasure.lineBreakAfter;
           delete anchorMeasure.lineBreakAfter;
+        }
+        if (anchorMeasure && anchorMeasure.pageBreakAfter !== undefined) {
+          newMeasure.pageBreakAfter = anchorMeasure.pageBreakAfter;
+          delete anchorMeasure.pageBreakAfter;
         }
 
         insertedIdx = anchorIdx + 1;
@@ -5184,10 +5586,48 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     },
 
     dismissSuggestion: (id) => {
-      set((s) => ({
-        dismissedSuggestionIds: [...s.dismissedSuggestionIds, id],
-        liveSuggestions: s.liveSuggestions.filter((x) => x.id !== id),
-      }));
+      const state = get();
+      const current = state.songs.find((s) => s.id === state.activeSongId) ?? state.songs[0];
+      if (!current) return;
+      const matched = state.liveSuggestions.find((x) => x.id === id);
+      const dismissKey = matched ? getSuggestionDismissKey(current.measures, matched) : id;
+      const prevIds = current.dismissedSuggestionIds ?? [];
+      const nextDismissed = prevIds.includes(dismissKey)
+        ? prevIds
+        : [...prevIds, dismissKey];
+      const nextSong: SongDocument = {
+        ...current,
+        dismissedSuggestionIds: nextDismissed,
+        updatedAt: Date.now(),
+      };
+      const nextSongs = state.songs.map((s) => (s.id === nextSong.id ? nextSong : s));
+      set({
+        songs: nextSongs,
+        dismissedSuggestionIds: nextDismissed,
+        liveSuggestions: state.liveSuggestions.filter(
+          (x) => x.id !== id && getSuggestionDismissKey(current.measures, x) !== dismissKey,
+        ),
+      });
+      void saveSongToDb(nextSong);
+    },
+
+    restoreDismissedSuggestions: () => {
+      const state = get();
+      const current = state.songs.find((s) => s.id === state.activeSongId) ?? state.songs[0];
+      if (!current || !current.dismissedSuggestionIds?.length) return;
+      const { dismissedSuggestionIds: _cleared, ...rest } = current;
+      const nextSong: SongDocument = {
+        ...rest,
+        updatedAt: Date.now(),
+      };
+      const nextSongs = state.songs.map((s) => (s.id === nextSong.id ? nextSong : s));
+      set({
+        songs: nextSongs,
+        dismissedSuggestionIds: [],
+        liveSuggestions: analyzePatterns(nextSong.measures),
+      });
+      void saveSongToDb(nextSong);
+      get().showToast('Sugestões ignoradas restauradas nesta cifra.');
     },
 
     runAutoCompact: (options) => {
@@ -5227,14 +5667,28 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     undo: () => {
       const state = get();
       if (state.undoStack.length === 0) return;
-      const previous = { ...state.undoStack[state.undoStack.length - 1], updatedAt: Date.now() };
       const current = state.getActiveSong();
+      const prevBase = state.undoStack[state.undoStack.length - 1];
+      const dismissed =
+        current.dismissedSuggestionIds && current.dismissedSuggestionIds.length > 0
+          ? current.dismissedSuggestionIds
+          : prevBase.dismissedSuggestionIds;
+      const previous: SongDocument = {
+        ...prevBase,
+        ...(dismissed && dismissed.length > 0 ? { dismissedSuggestionIds: dismissed } : {}),
+        updatedAt: Date.now(),
+      };
       const nextSongs = state.songs.map((s) => (s.id === previous.id ? previous : s));
       set({
         songs: nextSongs,
         undoStack: state.undoStack.slice(0, -1),
         redoStack: [cloneSong(current), ...state.redoStack.slice(0, 79)],
-        liveSuggestions: analyzePatterns(previous.measures),
+        dismissedSuggestionIds: previous.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          previous.measures,
+          analyzePatterns(previous.measures),
+          previous.dismissedSuggestionIds,
+        ),
         ghostSectionPaste: null,
       });
       void saveSongToDb(previous);
@@ -5243,14 +5697,28 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     redo: () => {
       const state = get();
       if (state.redoStack.length === 0) return;
-      const nextSnap = { ...state.redoStack[0], updatedAt: Date.now() };
       const current = state.getActiveSong();
+      const nextBase = state.redoStack[0];
+      const dismissed =
+        current.dismissedSuggestionIds && current.dismissedSuggestionIds.length > 0
+          ? current.dismissedSuggestionIds
+          : nextBase.dismissedSuggestionIds;
+      const nextSnap: SongDocument = {
+        ...nextBase,
+        ...(dismissed && dismissed.length > 0 ? { dismissedSuggestionIds: dismissed } : {}),
+        updatedAt: Date.now(),
+      };
       const nextSongs = state.songs.map((s) => (s.id === nextSnap.id ? nextSnap : s));
       set({
         songs: nextSongs,
         redoStack: state.redoStack.slice(1),
         undoStack: [...state.undoStack, cloneSong(current)],
-        liveSuggestions: analyzePatterns(nextSnap.measures),
+        dismissedSuggestionIds: nextSnap.dismissedSuggestionIds ?? [],
+        liveSuggestions: filterDismissedSuggestions(
+          nextSnap.measures,
+          analyzePatterns(nextSnap.measures),
+          nextSnap.dismissedSuggestionIds,
+        ),
         ghostSectionPaste: null,
       });
       void saveSongToDb(nextSnap);
@@ -5306,21 +5774,56 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     },
 
     setSyncMode: (mode) => {
+      const prevMode = get().syncMode;
+      let trimmedCount = 0;
+
       if (mode === 'active') {
-        commitSongChange(
-          (draft) => {
-            ensureMeasuresForSyncMap(draft);
-          },
-          { pushUndo: false, clearGhost: false },
+        const current = get().getActiveSong();
+        const needed = computeNeededAdditionalMeasures(
+          current.measures,
+          current.meta.timeSignature,
+          current.audio?.syncMap,
         );
+        if (needed > 0) {
+          commitSongChange(
+            (draft) => {
+              ensureMeasuresForSyncMap(draft);
+            },
+            { pushUndo: false, clearGhost: false },
+          );
+        }
+      } else if (mode === 'off' && prevMode === 'active') {
+        const current = get().getActiveSong();
+        if (songHasSyncPoints(current) && hasTrailingEmptyMeasures(current.measures)) {
+          commitSongChange(
+            (draft) => {
+              trimmedCount = trimTrailingEmptyMeasures(draft);
+            },
+            { pushUndo: false, clearGhost: false },
+          );
+        }
       }
+
+      const afterState = get();
+      const afterSong = afterState.getActiveSong();
+      const maxMeasureIdx = Math.max(0, afterSong.measures.length - 1);
+      const clampedMeasureIdx = Math.min(afterState.cursor.measureIndex, maxMeasureIdx);
+      const maxSlotIdx = Math.max(0, (afterSong.measures[clampedMeasureIdx]?.slots.length ?? 1) - 1);
+      const clampedSlotIdx = Math.min(afterState.cursor.slotIndex, maxSlotIdx);
+
       set({
         syncMode: mode,
         editorMode: mode === 'recording' ? 'sync-tap' : 'chord',
-        pickingAnchor: mode === 'recording' ? false : get().pickingAnchor,
-        activeSyncPosition: mode === 'active' ? get().activeSyncPosition : null,
+        pickingAnchor: mode === 'recording' ? false : afterState.pickingAnchor,
+        activeSyncPosition: mode === 'active' ? afterState.activeSyncPosition : null,
         syncCheckpoints: [],
         syncGhostEstimatedTotal: null,
+        ...(trimmedCount > 0
+          ? {
+              cursor: { measureIndex: clampedMeasureIdx, slotIndex: clampedSlotIdx },
+              selection: null,
+            }
+          : {}),
       });
       if (mode === 'active') {
         get().syncFollowTime(get().audioRuntime.currentTimeMs, true);
@@ -5699,17 +6202,22 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         pos?.measureIndex !== prev?.measureIndex ||
         pos?.slotIndex !== prev?.slotIndex ||
         pos?.tapIndex !== prev?.tapIndex;
+      const subBeatChanged =
+        !positionChanged &&
+        pos !== null &&
+        getActiveSubBeatSignature(song.measures, song.meta.timeSignature, pos) !==
+          getActiveSubBeatSignature(song.measures, song.meta.timeSignature, prev);
       const cursorDrifted =
         pos !== null &&
         (force || state.audioRuntime.isPlaying) &&
         (state.cursor.measureIndex !== pos.measureIndex ||
           state.cursor.slotIndex !== pos.slotIndex);
 
-      if (force || positionChanged || cursorDrifted) {
+      if (force || positionChanged || subBeatChanged || cursorDrifted) {
         if (pos) {
           // While playing (or forced on play/sync-enable), follow the green playhead with the cursor;
           // while paused, only update activeSyncPosition so manual beat clicks are never overridden!
-          if (force || state.audioRuntime.isPlaying) {
+          if ((force || state.audioRuntime.isPlaying) && (force || positionChanged || cursorDrifted)) {
             set({
               activeSyncPosition: pos,
               cursor: { measureIndex: pos.measureIndex, slotIndex: pos.slotIndex },

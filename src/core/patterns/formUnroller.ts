@@ -6,6 +6,8 @@ export interface UnrolledStep {
   unrolledIndex: number;
   measureIndex: number;
   pass: number;
+  /** True when revisiting this measure via a ritornello ({: :}) loop within the same D.S./D.C. cycle */
+  isRitornelloRepeat?: boolean;
 }
 
 export interface FormRealBarStats {
@@ -93,6 +95,9 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
   const regionPass = new Map<number, number>();
   // Track how many times each D.S. / D.C. measure has jumped back (supports 1x, 2x, 3x, 4x!)
   const navJumpsDone = new Map<number, number>();
+  // Track measures already visited within the current navigation cycle (cleared on D.S. / D.C. / To Coda jumps)
+  // so linear expansion suppresses duplicate section/text labels on ritornello loops while keeping them on D.S./D.C. returns!
+  const seenInCurrentNavCycle = new Set<number>();
   let activeNavJump: { kind: 'coda' | 'fine' | 'plain'; isFinalReturn: boolean } | null = null;
   let jumpingToCoda = false;
 
@@ -170,11 +175,14 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
 
     const activeStart = findRepeatStartBefore(idx);
     const currentPass = regionPass.get(activeStart) ?? 1;
+    const isRitornelloRepeat = seenInCurrentNavCycle.has(idx);
+    seenInCurrentNavCycle.add(idx);
 
     steps.push({
       unrolledIndex: steps.length,
       measureIndex: idx,
       pass: currentPass,
+      ...(isRitornelloRepeat ? { isRitornelloRepeat: true } : {}),
     });
 
     // If we are on the final D.S./D.C. return and hit Fine -> stop
@@ -192,6 +200,7 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
       const codaIdx = findCodaIndex();
       if (codaIdx !== -1) {
         jumpingToCoda = true;
+        seenInCurrentNavCycle.clear();
         idx = codaIdx;
         continue;
       }
@@ -240,6 +249,7 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
         };
         regionPass.clear();
         repeatLoopsDone.clear();
+        seenInCurrentNavCycle.clear();
         idx = segnoIdx;
         continue;
       }
@@ -261,6 +271,7 @@ export function unrollForm(measures: Measure[]): UnrolledStep[] {
         };
         regionPass.clear();
         repeatLoopsDone.clear();
+        seenInCurrentNavCycle.clear();
         idx = 0;
         continue;
       }
@@ -327,15 +338,24 @@ function stripNavigationAnnotations(annotations: Measure['annotations']): Measur
   return out;
 }
 
+export interface LinearViewOptions {
+  /** When true, keeps local 1-bar (%) and 2-bar (//) repeat symbols instead of expanding them into chords */
+  preserveRepeatSymbols?: boolean;
+}
+
 /**
  * Builds a non-destructive linear view of a SongDocument, resolving all repeats ({: :}),
- * voltas (1..4), D.S./D.C., Segno/Coda, and local repeat symbols (% and //) while preserving
+ * voltas (1..4), D.S./D.C., Segno/Coda, and (optionally) local repeat symbols (% and //) while preserving
  * mid-song time signatures and returning the exact UnrolledStep[] mapping back to song.measures!
  */
-export function buildLinearViewSong(song: SongDocument): {
+export function buildLinearViewSong(
+  song: SongDocument,
+  options?: LinearViewOptions,
+): {
   linearSong: SongDocument;
   steps: UnrolledStep[];
 } {
+  const preserveRepeatSymbols = options?.preserveRepeatSymbols === true;
   const steps = unrollForm(song.measures);
   const linearMeasures: Measure[] = [];
   let prevEffTs: TimeSignature = song.meta.timeSignature;
@@ -348,32 +368,56 @@ export function buildLinearViewSong(song: SongDocument): {
       step.measureIndex,
     );
 
-    // Resolve % (one-bar) and // (two-bar) into actual visible chords in Linear View
+    const canKeepTwoBarPair =
+      src.repeatSymbol === 'two-bar' &&
+      step.measureIndex + 1 < song.measures.length &&
+      steps[i + 1]?.measureIndex === step.measureIndex + 1;
+    const isPreservedTwoBarSecondHalf =
+      preserveRepeatSymbols &&
+      i > 0 &&
+      linearMeasures[i - 1]?.repeatSymbol === 'two-bar';
+    const keptRepeatSymbol =
+      preserveRepeatSymbols
+        ? src.repeatSymbol === 'one-bar'
+          ? 'one-bar'
+          : canKeepTwoBarPair
+            ? 'two-bar'
+            : undefined
+        : undefined;
+
+    // Resolve % (one-bar) and // (two-bar) into actual visible chords unless preserveRepeatSymbols is enabled
     let resolvedSlots = src.slots;
-    if (src.repeatSymbol === 'one-bar' && i >= 1) {
-      resolvedSlots = linearMeasures[i - 1].slots;
-    } else if (src.repeatSymbol === 'two-bar' && i >= 2) {
-      resolvedSlots = linearMeasures[i - 2].slots;
-    } else if (
-      step.measureIndex >= 1 &&
-      song.measures[step.measureIndex - 1]?.repeatSymbol === 'two-bar' &&
-      i >= 2
-    ) {
-      // Second bar of a // two-bar repeat pair
-      resolvedSlots = linearMeasures[i - 2].slots;
+    if (!keptRepeatSymbol && !isPreservedTwoBarSecondHalf) {
+      if (src.repeatSymbol === 'one-bar' && i >= 1) {
+        resolvedSlots = linearMeasures[i - 1].slots;
+      } else if (src.repeatSymbol === 'two-bar' && i >= 2) {
+        resolvedSlots = linearMeasures[i - 2].slots;
+      } else if (
+        step.measureIndex >= 1 &&
+        song.measures[step.measureIndex - 1]?.repeatSymbol === 'two-bar' &&
+        i >= 2
+      ) {
+        // Second bar of a // two-bar repeat pair
+        resolvedSlots = linearMeasures[i - 2].slots;
+      }
     }
 
     const meterChanged =
       i > 0 && (effTs.beats !== prevEffTs.beats || effTs.beatType !== prevEffTs.beatType);
     prevEffTs = effTs;
 
-    const cleanAnns = stripNavigationAnnotations(src.annotations);
+    // On ritornello repeat passes (2nd, 3rd... time through {: :}), omit duplicate section
+    // badges and text annotations — keeping them on the 1st pass AND on D.S./D.C./Coda returns!
+    const showSectionAndText = !step.isRitornelloRepeat;
+    const section = showSectionAndText ? src.section : undefined;
+    const cleanAnns = showSectionAndText ? stripNavigationAnnotations(src.annotations) : [];
 
     linearMeasures.push({
       id: `lin_${i}_${src.id}`,
-      section: src.section,
-      leftBarline: i === 0 ? 'double' : src.section ? 'double' : 'single',
+      section,
+      leftBarline: i === 0 ? 'double' : section ? 'double' : 'single',
       rightBarline: i === steps.length - 1 ? 'double' : 'single',
+      ...(keptRepeatSymbol ? { repeatSymbol: keptRepeatSymbol } : {}),
       timeSignature: meterChanged ? { ...effTs } : i === 0 ? src.timeSignature : undefined,
       widthScale: src.widthScale,
       slots: resolvedSlots.map((s, sIdx) => ({ ...s, id: `lin_${i}_s_${sIdx}` })),
@@ -383,6 +427,19 @@ export function buildLinearViewSong(song: SongDocument): {
         id: `lin_${i}_r_${rIdx}`,
         events: r.events.map((ev, eIdx) => ({ ...ev, id: `lin_${i}_r_${rIdx}_e_${eIdx}` })),
       })),
+      ...(src.ossia
+        ? {
+            ossia: {
+              ...src.ossia,
+              events: src.ossia.events.map((ev, eIdx) => ({
+                ...ev,
+                id: `lin_${i}_o_${eIdx}`,
+                pitches: ev.pitches.map((p) => ({ ...p })),
+                ...(ev.articulations ? { articulations: [...ev.articulations] } : {}),
+              })),
+            },
+          }
+        : {}),
     });
   });
 

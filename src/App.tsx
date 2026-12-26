@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Headphones, Music, X } from 'lucide-react';
+import { Headphones, Music, RotateCcw, X } from 'lucide-react';
 import { useCifraStore } from './store/useCifraStore';
+import { useSettingsStore } from './store/useSettingsStore';
 import { cifraDb, flushPendingDbWrites } from './store/db';
 import type { IrealPlaylistInput } from './core/library/libraryUtils';
 import { isNativeMacApp } from './platform/tauriBridge';
@@ -24,6 +25,7 @@ import { SettingsModal } from './ui/components/SettingsModal';
 import { DuplicateVersionsModal } from './ui/components/DuplicateVersionsModal';
 import { useGoogleSyncStore } from './sync/useGoogleSyncStore';
 import { SheetCanvas } from './ui/sheet/SheetCanvas';
+import { LineStripCanvas } from './ui/sheet/LineStripCanvas';
 import {
   CommandPaletteModal,
   ImportConflictModal,
@@ -41,6 +43,12 @@ export const App: React.FC = () => {
   const focusMode = useCifraStore((s) => s.focusMode);
   const stageTransposeSemitones = useCifraStore((s) => s.stageTransposeSemitones);
   const stagePreferFlat = useCifraStore((s) => s.stagePreferFlat);
+  const stageZoom = useCifraStore((s) => s.stageZoom);
+  const resetStageZoom = useCifraStore((s) => s.resetStageZoom);
+  const stagePageLayout = useSettingsStore((s) => s.stagePageLayout);
+  const stageLineZoom = useSettingsStore((s) => s.stageLineZoom);
+  const resetStageLineZoom = useSettingsStore((s) => s.resetStageLineZoom);
+  const activeStageZoom = stagePageLayout === 'line' ? stageLineZoom : stageZoom;
   const sidebarOpen = useCifraStore((s) => s.sidebarOpen);
   const sidebarExpanded = useCifraStore((s) => s.sidebarExpanded);
   const inspectorOpen = useCifraStore((s) => s.inspectorOpen);
@@ -311,16 +319,55 @@ export const App: React.FC = () => {
     const absX = Math.abs(dx);
     const absY = Math.abs(dy);
 
-    // Horizontal finger swipe (>48px and clearly horizontal): next/previous song in setlist!
+    // In "Em linha" mode, horizontal dragging scrolls/peeks the strip instead of switching songs
+    if (useSettingsStore.getState().stagePageLayout === 'line') {
+      if (absX >= 10 || absY >= 10) {
+        suppressStageClickUntilRef.current = performance.now() + 300;
+      }
+      return;
+    }
+
+    // When zoomed in, dragging pans the zoomed sheet instead of swiping songs or toggling fullscreen
+    if (useCifraStore.getState().stageZoom > 1.001) {
+      if (absX >= 10 || absY >= 10) {
+        suppressStageClickUntilRef.current = performance.now() + 300;
+      }
+      return;
+    }
+
+    // Horizontal drag / finger swipe (>48px and clearly horizontal):
+    // In single-page mode with 2+ pages, turn pages first; at page boundaries (or 'all' mode), step song in setlist!
     if (absX >= 48 && absX > absY * 1.25) {
       suppressStageClickUntilRef.current = performance.now() + 400;
-      useCifraStore.getState().stepActiveSongInSetlist(dx < 0 ? 1 : -1);
+      const delta: -1 | 1 = dx < 0 ? 1 : -1;
+      const st = useCifraStore.getState();
+      if (!st.stepStagePage(delta)) {
+        st.stepActiveSongInSetlist(delta);
+      }
     }
   };
 
   const handleStageSheetClick = (e: React.MouseEvent<HTMLElement>) => {
     if (performance.now() < suppressStageClickUntilRef.current) return;
     if (isInteractiveStageTarget(e.target)) return;
+
+    const st = useCifraStore.getState();
+    const layout = useSettingsStore.getState().stagePageLayout;
+    if (layout === 'single' && st.stageTotalPages > 1 && st.stageZoom <= 1.001) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width > 0) {
+        const relX = (e.clientX - rect.left) / rect.width;
+        if (relX >= 0.65) {
+          st.stepStagePage(1);
+          return;
+        }
+        if (relX <= 0.35) {
+          st.stepStagePage(-1);
+          return;
+        }
+      }
+    }
+
     setStageFullscreen((v) => !v);
   };
 
@@ -379,6 +426,11 @@ export const App: React.FC = () => {
             data-testid="stage-sheet-area"
             onClick={handleStageSheetClick}
             onTouchStart={(e) => {
+              if (e.touches.length >= 2) {
+                stageGestureRef.current = null;
+                suppressStageClickUntilRef.current = performance.now() + 500;
+                return;
+              }
               if (e.touches.length === 1) {
                 handleStageGestureStart(e.touches[0].clientX, e.touches[0].clientY, e.target);
               }
@@ -398,7 +450,13 @@ export const App: React.FC = () => {
                 handleStageGestureEnd(e.clientX, e.clientY);
               }
             }}
-            className={`relative flex min-w-0 flex-1 items-center justify-center overflow-hidden touch-pan-y cursor-pointer ${
+            className={`relative flex min-w-0 flex-1 items-center justify-center overflow-hidden ${
+              stagePageLayout === 'line'
+                ? 'touch-none'
+                : stageZoom > 1.001
+                  ? 'touch-pan-x touch-pan-y'
+                  : 'touch-pan-y cursor-pointer'
+            } ${
               stageFullscreen
                 ? 'rounded-lg bg-[#242424] p-0'
                 : 'rounded-2xl bg-[#303030] p-1.5 sm:p-2'
@@ -412,12 +470,67 @@ export const App: React.FC = () => {
               </div>
             )}
 
-            <SheetCanvas
-              audioController={audioRef.current}
-              readOnly
-              transposeSemitones={stageTransposeSemitones}
-              preferFlat={stagePreferFlat}
-            />
+            {stagePageLayout === 'line' ? (
+              <LineStripCanvas
+                audioController={audioRef.current}
+                transposeSemitones={stageTransposeSemitones}
+                preferFlat={stagePreferFlat}
+                onStagePinchStart={() => {
+                  stageGestureRef.current = null;
+                  suppressStageClickUntilRef.current = performance.now() + 500;
+                }}
+                onStagePinchEnd={() => {
+                  stageGestureRef.current = null;
+                  suppressStageClickUntilRef.current = performance.now() + 450;
+                }}
+                onStageDragEnd={() => {
+                  stageGestureRef.current = null;
+                  suppressStageClickUntilRef.current = performance.now() + 350;
+                }}
+              />
+            ) : (
+              <SheetCanvas
+                audioController={audioRef.current}
+                readOnly
+                transposeSemitones={stageTransposeSemitones}
+                preferFlat={stagePreferFlat}
+                onStagePinchStart={() => {
+                  stageGestureRef.current = null;
+                  suppressStageClickUntilRef.current = performance.now() + 500;
+                }}
+                onStagePinchEnd={() => {
+                  stageGestureRef.current = null;
+                  suppressStageClickUntilRef.current = performance.now() + 450;
+                }}
+                onStagePanEnd={() => {
+                  stageGestureRef.current = null;
+                  suppressStageClickUntilRef.current = performance.now() + 350;
+                }}
+              />
+            )}
+
+            {/* Floating bottom-right button to reset zoom back to 100% whenever zoomed */}
+            {Math.round(activeStageZoom * 100) !== 100 && (
+              <button
+                type="button"
+                data-testid="stage-zoom-reset-btn"
+                aria-label="Voltar visualização ao normal (100%)"
+                title="Voltar visualização ao normal (100% · Ctrl+0)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (stagePageLayout === 'line') {
+                    resetStageLineZoom();
+                  } else {
+                    resetStageZoom();
+                  }
+                }}
+                className="absolute bottom-3 right-3 z-30 flex [@media(hover:none)]:min-h-[42px] [@media(hover:none)]:px-4 [@media(hover:none)]:text-sm items-center gap-1.5 rounded-full bg-[#1f1f1f]/92 px-3 py-1.5 text-xs font-semibold text-amber-300 shadow-2xl ring-1 ring-amber-400/45 backdrop-blur hover:bg-[#2a2a2a] hover:text-amber-200 active:scale-95 transition cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                <span className="tabular-nums">{Math.round(activeStageZoom * 100)}%</span>
+                <span className="font-medium text-neutral-300">· Normal</span>
+              </button>
+            )}
           </main>
         </div>
 

@@ -58,6 +58,8 @@ export interface TextPrimitive {
   fontSize: number;
   color: string;
   align: 'left' | 'center' | 'right';
+  /** Marks bottom-right page number footer (e.g. "1/3") so cropped stage view anchors it to the visible bottom edge */
+  isPageFooter?: boolean;
 }
 
 export interface ScaleXGroupPrimitive {
@@ -96,6 +98,19 @@ export interface AnnotationHitBox {
   text: string;
 }
 
+export interface RhythmEventHitBox {
+  eventId: string;
+  eventIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** 0-based start offset in quarter-note beats inside the measure */
+  startQ: number;
+  /** Duration in quarter-note beats */
+  durQ: number;
+}
+
 export interface RhythmHitBox {
   rhythmId: string;
   measureIndex: number;
@@ -104,6 +119,7 @@ export interface RhythmHitBox {
   width: number;
   height: number;
   position: 'above' | 'below';
+  events: RhythmEventHitBox[];
 }
 
 export interface OssiaEventHitBox {
@@ -113,6 +129,10 @@ export interface OssiaEventHitBox {
   y: number;
   width: number;
   height: number;
+  /** 0-based start offset in quarter-note beats inside the measure */
+  startQ: number;
+  /** Duration in quarter-note beats */
+  durQ: number;
 }
 
 export interface OssiaHitBox {

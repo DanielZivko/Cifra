@@ -18,6 +18,7 @@ import {
 import { transposeSongForView } from '../../core/chord/chordEngine';
 import type { PatternSuggestion } from '../../core/patterns/patternEngine';
 import { buildLinearViewSong } from '../../core/patterns/formUnroller';
+import { parseNavJumpText, parseRepeatCountText } from '../../core/patterns/navTextParser';
 import {
   PAGE_WIDTH,
   type FontKey,
@@ -26,6 +27,7 @@ import {
   type RenderPrimitive,
 } from '../../core/render/sceneTypes';
 import {
+  findActiveTimedEventIndex,
   getAudioTimeForPosition,
   getAudioTimeForUnrolledPosition,
 } from '../../core/sync/beatSyncEngine';
@@ -36,6 +38,9 @@ interface SheetCanvasProps {
   readOnly?: boolean;
   transposeSemitones?: number;
   preferFlat?: boolean;
+  onStagePinchStart?: () => void;
+  onStagePinchEnd?: () => void;
+  onStagePanEnd?: () => void;
 }
 
 interface BarlineDragState {
@@ -237,7 +242,11 @@ function alignToAnchor(align: 'left' | 'center' | 'right'): 'start' | 'middle' |
   return 'start';
 }
 
-function renderSvgPrimitive(prim: RenderPrimitive, idx: number): React.ReactNode {
+function renderSvgPrimitive(
+  prim: RenderPrimitive,
+  idx: number,
+  effectivePageHeight?: number,
+): React.ReactNode {
   if (prim.type === 'rect') {
     return (
       <rect
@@ -305,11 +314,16 @@ function renderSvgPrimitive(prim: RenderPrimitive, idx: number): React.ReactNode
   }
   if (prim.type === 'text') {
     const fp = fontProps(prim.font);
+    const y =
+      prim.isPageFooter && effectivePageHeight !== undefined
+        ? effectivePageHeight - 10
+        : prim.y;
     return (
       <text
         key={idx}
+        data-testid={prim.isPageFooter ? 'sheet-page-number' : undefined}
         x={prim.x}
-        y={prim.y}
+        y={y}
         fontFamily={fp.fontFamily}
         fontWeight={fp.fontWeight}
         fontSize={prim.fontSize}
@@ -329,10 +343,14 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   readOnly = false,
   transposeSemitones = 0,
   preferFlat = false,
+  onStagePinchStart,
+  onStagePinchEnd,
+  onStagePanEnd,
 }) => {
   const songs = useCifraStore((s) => s.songs);
   const formHighlightColor = useSettingsStore((s) => s.formHighlightColor);
   const formHighlightGroups = useSettingsStore((s) => s.formHighlightGroups);
+  const stagePageLayout = useSettingsStore((s) => s.stagePageLayout);
   const formHighlightSwatch = useMemo(
     () => (readOnly ? getFormHighlightSwatch(formHighlightColor) : null),
     [readOnly, formHighlightColor],
@@ -354,6 +372,11 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const linearView = useCifraStore((s) => s.linearView);
   const sheetZoom = useCifraStore((s) => s.sheetZoom);
   const adjustSheetZoom = useCifraStore((s) => s.adjustSheetZoom);
+  const stageZoom = useCifraStore((s) => s.stageZoom);
+  const setStageZoom = useCifraStore((s) => s.setStageZoom);
+  const adjustStageZoom = useCifraStore((s) => s.adjustStageZoom);
+  const stageCurrentPage = useCifraStore((s) => s.stageCurrentPage);
+  const setStageTotalPages = useCifraStore((s) => s.setStageTotalPages);
 
   const setCursor = useCifraStore((s) => s.setCursor);
   const setSelectionRange = useCifraStore((s) => s.setSelectionRange);
@@ -518,6 +541,21 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     return layoutSongScene(augmentedSong, { ghostFromMeasureIndex: realCount });
   }, [displayedSong, showSyncGhosts, syncGhostEstimatedTotal]);
 
+  const isSinglePageStage = readOnly && stagePageLayout === 'single';
+  const clampedStagePage = Math.max(0, Math.min(scene.pages.length - 1, stageCurrentPage));
+  const visiblePages = useMemo(() => {
+    if (!isSinglePageStage) return scene.pages;
+    const single = scene.pages[clampedStagePage];
+    return single ? [single] : scene.pages.slice(0, 1);
+  }, [isSinglePageStage, scene.pages, clampedStagePage]);
+
+  // Keep total page count synchronized with store for stage page navigation
+  useEffect(() => {
+    if (readOnly) {
+      setStageTotalPages(scene.pages.length);
+    }
+  }, [readOnly, scene.pages.length, setStageTotalPages]);
+
   // Click + Drag selection anchor (tracks start coordinates so dragging >=6px inside 1 measure selects that whole measure!)
   const dragSelectRef = useRef<{
     measureIndex: number;
@@ -529,6 +567,16 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const barlineDragRef = useRef<BarlineDragState | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [stageViewport, setStageViewport] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  // Reset scroll position when turning pages in single-page Visualization Mode
+  useEffect(() => {
+    if (!isSinglePageStage) return;
+    const el = containerRef.current;
+    if (el) {
+      el.scrollLeft = 0;
+      el.scrollTop = 0;
+    }
+  }, [isSinglePageStage, clampedStagePage]);
 
   // Measure available stage container size in Visualization Mode so the sheet ALWAYS fits 100% on screen
   useEffect(() => {
@@ -551,7 +599,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     return () => window.removeEventListener('resize', measure);
   }, [readOnly]);
 
-  // Ctrl+Scroll / Cmd+Scroll (and trackpad pinch) page zoom (disabled in Visualization Mode!)
+  // Ctrl+Scroll / Cmd+Scroll (and trackpad pinch) page zoom in BOTH Editor & Visualization Mode
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -559,16 +607,220 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
-      if (readOnly) return;
       const rawStep = -e.deltaY * 0.002;
-      const step = Math.max(-0.15, Math.min(0.15, rawStep));
+      const step = Math.max(-0.18, Math.min(0.18, rawStep));
       if (step !== 0) {
-        adjustSheetZoom(step);
+        if (readOnly) {
+          adjustStageZoom(step);
+        } else {
+          adjustSheetZoom(step);
+        }
       }
     };
     target.addEventListener('wheel', onWheel, { passive: false });
     return () => target.removeEventListener('wheel', onWheel);
-  }, [adjustSheetZoom, readOnly]);
+  }, [adjustSheetZoom, adjustStageZoom, readOnly]);
+
+  // Two-finger pinch-to-zoom on tablet/smartphone in Visualization Mode:
+  // Uses GPU CSS transform scale() during touchmove (zero React/SVG re-renders while pinching!),
+  // then commits exact crisp vector `stageZoom` anchored to the pinch midpoint on touchend!
+  const stagePinchWrapRef = useRef<HTMLDivElement | null>(null);
+  const pinchRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    pendingZoom: number;
+  } | null>(null);
+  const zoomFocalRef = useRef<{ relX: number; relY: number } | null>(null);
+
+  useEffect(() => {
+    if (!readOnly) return;
+    const el = containerRef.current;
+    if (!el) return;
+
+    const touchDist = (touches: TouchList): number => {
+      if (touches.length < 2) return 0;
+      return Math.hypot(
+        touches[1].clientX - touches[0].clientX,
+        touches[1].clientY - touches[0].clientY,
+      );
+    };
+
+    const updateFocal = (touches: TouchList) => {
+      if (touches.length < 2) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const midX = (touches[0].clientX + touches[1].clientX) / 2;
+      const midY = (touches[0].clientY + touches[1].clientY) / 2;
+      zoomFocalRef.current = {
+        relX: Math.max(0, Math.min(rect.width, midX - rect.left)),
+        relY: Math.max(0, Math.min(rect.height, midY - rect.top)),
+      };
+      const wrap = stagePinchWrapRef.current;
+      if (wrap) {
+        const wRect = wrap.getBoundingClientRect();
+        if (wRect.width > 0 && wRect.height > 0) {
+          const ox = Math.max(0, Math.min(wRect.width, midX - wRect.left));
+          const oy = Math.max(0, Math.min(wRect.height, midY - wRect.top));
+          wrap.style.transformOrigin = `${ox.toFixed(1)}px ${oy.toFixed(1)}px`;
+        }
+      }
+    };
+
+    const clearPinchTransform = () => {
+      const wrap = stagePinchWrapRef.current;
+      if (wrap) {
+        wrap.style.transform = '';
+        wrap.style.transformOrigin = '';
+        wrap.style.willChange = '';
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        const dist = touchDist(e.touches);
+        if (dist > 10) {
+          e.preventDefault();
+          const currentZoom = useCifraStore.getState().stageZoom;
+          updateFocal(e.touches);
+          if (stagePinchWrapRef.current) {
+            stagePinchWrapRef.current.style.willChange = 'transform';
+          }
+          pinchRef.current = {
+            startDist: dist,
+            startZoom: currentZoom,
+            pendingZoom: currentZoom,
+          };
+          onStagePinchStart?.();
+        }
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 && pinchRef.current) {
+        e.preventDefault();
+        const dist = touchDist(e.touches);
+        if (dist > 10) {
+          updateFocal(e.touches);
+          const ratio = dist / Math.max(10, pinchRef.current.startDist);
+          const clampedZoom = Math.max(
+            0.5,
+            Math.min(3.0, Math.round(pinchRef.current.startZoom * ratio * 100) / 100),
+          );
+          pinchRef.current.pendingZoom = clampedZoom;
+          const wrap = stagePinchWrapRef.current;
+          if (wrap) {
+            const visualScale = clampedZoom / Math.max(0.5, pinchRef.current.startZoom);
+            wrap.style.transform = `scale(${visualScale.toFixed(4)})`;
+          }
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (pinchRef.current && e.touches.length < 2) {
+        const finalZoom = pinchRef.current.pendingZoom;
+        const startZoom = pinchRef.current.startZoom;
+        pinchRef.current = null;
+        clearPinchTransform();
+        if (Math.abs(finalZoom - startZoom) >= 0.005) {
+          setStageZoom(finalZoom);
+        }
+        queueMicrotask(() => {
+          zoomFocalRef.current = null;
+        });
+        onStagePinchEnd?.();
+      }
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: false });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd);
+    el.addEventListener('touchcancel', onTouchEnd);
+    return () => {
+      clearPinchTransform();
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, [readOnly, setStageZoom, onStagePinchStart, onStagePinchEnd]);
+
+  // Keep viewport anchored smoothly on the pinch midpoint (or viewport center) when stageZoom changes
+  const prevStageZoomRef = useRef(stageZoom);
+  useEffect(() => {
+    const prev = prevStageZoomRef.current;
+    prevStageZoomRef.current = stageZoom;
+    if (!readOnly || Math.abs(stageZoom - prev) < 0.001) return;
+    const el = containerRef.current;
+    if (!el) return;
+    if (stageZoom <= 1) {
+      el.scrollLeft = 0;
+      el.scrollTop = 0;
+      return;
+    }
+    const ratio = stageZoom / Math.max(0.5, prev);
+    const focalX = zoomFocalRef.current ? zoomFocalRef.current.relX : el.clientWidth / 2;
+    const focalY = zoomFocalRef.current ? zoomFocalRef.current.relY : el.clientHeight / 2;
+    const cx = el.scrollLeft + focalX;
+    const cy = el.scrollTop + focalY;
+    el.scrollLeft = Math.max(0, cx * ratio - focalX);
+    el.scrollTop = Math.max(0, cy * ratio - focalY);
+  }, [readOnly, stageZoom]);
+
+  // Click-and-drag panning in Visualization Mode when zoomed in (stageZoom > 1)
+  const stagePanRef = useRef<{
+    startX: number;
+    startY: number;
+    startScrollLeft: number;
+    startScrollTop: number;
+    moved: boolean;
+  } | null>(null);
+  const [isStagePanning, setIsStagePanning] = useState(false);
+
+  useEffect(() => {
+    if (!readOnly || stageZoom <= 1.001) {
+      stagePanRef.current = null;
+      setIsStagePanning(false);
+      return;
+    }
+
+    const onPointerMove = (e: PointerEvent) => {
+      const pan = stagePanRef.current;
+      const el = containerRef.current;
+      if (!pan || !el) return;
+      const dx = e.clientX - pan.startX;
+      const dy = e.clientY - pan.startY;
+      if (!pan.moved && Math.hypot(dx, dy) >= 4) {
+        pan.moved = true;
+        setIsStagePanning(true);
+      }
+      if (pan.moved) {
+        e.preventDefault();
+        el.scrollLeft = pan.startScrollLeft - dx;
+        el.scrollTop = pan.startScrollTop - dy;
+      }
+    };
+
+    const onPointerEnd = () => {
+      const pan = stagePanRef.current;
+      if (!pan) return;
+      const didMove = pan.moved;
+      stagePanRef.current = null;
+      setIsStagePanning(false);
+      if (didMove) {
+        onStagePanEnd?.();
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { passive: false });
+    window.addEventListener('pointerup', onPointerEnd);
+    window.addEventListener('pointercancel', onPointerEnd);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerEnd);
+      window.removeEventListener('pointercancel', onPointerEnd);
+    };
+  }, [readOnly, stageZoom, onStagePanEnd]);
   const [hoveredBarlineIdx, setHoveredBarlineIdx] = useState<number | null>(null);
   const [hoveredSuggestionId, setHoveredSuggestionId] = useState<string | null>(null);
   const [hoveredAnchorTarget, setHoveredAnchorTarget] = useState<{
@@ -842,6 +1094,13 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     let inlineTopPct = 0;
     if (activeInlineBox && inlineTextEdit) {
       const m = song.measures[inlineTextEdit.measureIndex];
+      const existingAnnBox = inlineTextEdit.annotationId
+        ? activeInlineBox.annotations.find((ab) => ab.annotationId === inlineTextEdit.annotationId)
+        : undefined;
+      const isRepeatCountEdit =
+        m?.rightBarline === 'repeat-end' &&
+        parseNavJumpText(inlineTextEdit.text) === null &&
+        parseRepeatCountText(inlineTextEdit.text) !== null;
       const slotCount = Math.max(1, activeInlineBox.slots.length);
       const slotTarget =
         activeInlineBox.slots[
@@ -862,10 +1121,18 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         const leftMarkerX = m.section ? activeInlineBox.x + 24 : activeInlineBox.x + 7;
         clearX = Math.max(clearX, leftMarkerX + 11);
       }
-      const annX =
-        inlineTextEdit.position === 'below' ? rawAnnX : Math.max(rawAnnX, clearX);
-      const annY =
-        inlineTextEdit.position === 'below'
+      const annX = isRepeatCountEdit
+        ? existingAnnBox
+          ? existingAnnBox.x
+          : Math.max(activeInlineBox.x, activeInlineBox.x + activeInlineBox.width - 36)
+        : inlineTextEdit.position === 'below'
+          ? rawAnnX
+          : Math.max(rawAnnX, clearX);
+      const annY = isRepeatCountEdit
+        ? inlineTextEdit.position === 'below'
+          ? activeInlineBox.y + activeInlineBox.height - 2
+          : activeInlineBox.y - 11
+        : inlineTextEdit.position === 'below'
           ? activeInlineBox.y + activeInlineBox.height + 2
           : activeInlineBox.y - 14;
       inlineLeftPct = Math.min(78, (annX / page.width) * 100);
@@ -916,7 +1183,8 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         }
       }
       if (maxBottomY <= 0) return p.height;
-      return Math.min(p.height, Math.max(220, Math.ceil(maxBottomY + 24)));
+      const bottomPad = scene.pages.length > 1 ? 30 : 24;
+      return Math.min(p.height, Math.max(220, Math.ceil(maxBottomY + bottomPad)));
     };
 
     const effectivePageHeight = computeEffectiveHeight(page);
@@ -925,12 +1193,12 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
 
     let pageStyle: React.CSSProperties;
     if (readOnly) {
-      const pageCount = Math.max(1, scene.pages.length);
+      const pageCount = isSinglePageStage ? 1 : Math.max(1, scene.pages.length);
       const gapTotal = (pageCount - 1) * 12;
       const availW = Math.max(0, stageViewport.w - 16 - gapTotal) / pageCount;
       const availH = Math.max(0, stageViewport.h - 16);
       if (availW > 40 && availH > 40) {
-        const scale = Math.min(availW / page.width, availH / effectivePageHeight);
+        const scale = Math.min(availW / page.width, availH / effectivePageHeight) * stageZoom;
         pageStyle = {
           width: `${Math.floor(page.width * scale)}px`,
           height: `${Math.floor(effectivePageHeight * scale)}px`,
@@ -938,10 +1206,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       } else {
         pageStyle = {
           aspectRatio: `${page.width} / ${effectivePageHeight}`,
-          maxWidth: '100%',
-          maxHeight: '100%',
-          height: '100%',
+          height: `${Math.round(stageZoom * 100)}%`,
           width: 'auto',
+          ...(stageZoom <= 1 ? { maxWidth: '100%', maxHeight: '100%' } : {}),
         };
       }
     } else {
@@ -994,7 +1261,9 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                   </g>
                 );
               })()}
-            {page.primitives.slice(1).map((prim, idx) => renderSvgPrimitive(prim, idx + 1))}
+            {page.primitives
+              .slice(1)
+              .map((prim, idx) => renderSvgPrimitive(prim, idx + 1, effectivePageHeight))}
             {page.ghostPrimitives && page.ghostPrimitives.length > 0 && (
               <g opacity={0.5} data-testid="ghost-measures-layer">
                 {page.ghostPrimitives.map((prim, idx) => renderSvgPrimitive(prim, idx))}
@@ -1644,6 +1913,63 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                     );
                   })()}
 
+                  {/* Live green Audio Sync playhead following staff (ossia) notes & rhythmic conventions */}
+                  {syncMode === 'active' &&
+                    activeSyncPosition !== null &&
+                    !pickingAnchor &&
+                    (linearView
+                      ? activeSyncPosition.unrolledIndex === mbox.measureIndex
+                      : activeSyncPosition.measureIndex === mbox.measureIndex) && (
+                      <g pointerEvents="none">
+                        {mbox.ossiaBox &&
+                          (() => {
+                            const obox = mbox.ossiaBox;
+                            const activeEvIdx = findActiveTimedEventIndex(
+                              obox.events,
+                              activeSyncPosition.beatOffsetQ,
+                            );
+                            if (activeEvIdx < 0) return null;
+                            const evBox = obox.events[activeEvIdx];
+                            return (
+                              <rect
+                                data-testid={`ossia-sync-playhead-${mbox.measureIndex}-${evBox.eventIndex}`}
+                                x={evBox.x}
+                                y={evBox.y}
+                                width={evBox.width}
+                                height={evBox.height}
+                                rx={2.5}
+                                fill="rgba(16, 185, 129, 0.28)"
+                                stroke="#059669"
+                                strokeWidth={1.4}
+                              />
+                            );
+                          })()}
+
+                        {(mbox.rhythmBoxes ?? []).map((rbox) => {
+                          const activeEvIdx = findActiveTimedEventIndex(
+                            rbox.events,
+                            activeSyncPosition.beatOffsetQ,
+                          );
+                          if (activeEvIdx < 0) return null;
+                          const evBox = rbox.events[activeEvIdx];
+                          return (
+                            <rect
+                              key={`rhy-sync-${rbox.rhythmId}`}
+                              data-testid={`rhythm-sync-playhead-${mbox.measureIndex}-${rbox.rhythmId}-${evBox.eventIndex}`}
+                              x={evBox.x}
+                              y={evBox.y}
+                              width={evBox.width}
+                              height={evBox.height}
+                              rx={2.5}
+                              fill="rgba(16, 185, 129, 0.28)"
+                              stroke="#059669"
+                              strokeWidth={1.4}
+                            />
+                          );
+                        })}
+                      </g>
+                    )}
+
                   {/* Live insertion caret showing exact beat position where next rhythm figure will be placed */}
                   {!linearView &&
                     !pickingAnchor &&
@@ -2086,9 +2412,31 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     );
   };
 
+  const isStageZoomedIn = readOnly && stageZoom > 1.001;
+
   return (
     <div
       ref={containerRef}
+      data-stage-zoom={readOnly ? Math.round(stageZoom * 100) : undefined}
+      data-stage-page-layout={readOnly ? stagePageLayout : undefined}
+      data-stage-page={readOnly && isSinglePageStage ? clampedStagePage + 1 : undefined}
+      onPointerDown={(e) => {
+        if (!isStageZoomedIn) return;
+        if (e.pointerType === 'touch' || e.button !== 0) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, a, input, textarea, select, [role="button"], [role="dialog"]')) {
+          return;
+        }
+        const el = containerRef.current;
+        if (!el) return;
+        stagePanRef.current = {
+          startX: e.clientX,
+          startY: e.clientY,
+          startScrollLeft: el.scrollLeft,
+          startScrollTop: el.scrollTop,
+          moved: false,
+        };
+      }}
       onPointerDownCapture={() => {
         if (!readOnly && useCifraStore.getState().sidebarNavActive) {
           useCifraStore.getState().setSidebarNavActive(false);
@@ -2096,11 +2444,27 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       }}
       className={
         readOnly
-          ? 'flex h-full w-full flex-row items-center justify-center gap-3 overflow-hidden p-2'
+          ? isStageZoomedIn
+            ? `flex h-full w-full overflow-auto p-2 ${isStagePanning ? 'cursor-grabbing' : 'cursor-grab'}`
+            : 'flex h-full w-full flex-row items-center justify-center gap-3 overflow-hidden p-2'
           : 'flex flex-col gap-6 py-4 px-3 md:px-6 min-h-full w-fit min-w-full'
       }
     >
-      {scene.pages.map((p) => renderPage(p))}
+      {readOnly ? (
+        <div
+          ref={stagePinchWrapRef}
+          data-testid="stage-pinch-wrap"
+          className={
+            isStageZoomedIn
+              ? 'm-auto flex flex-row items-center gap-3'
+              : 'flex h-full w-full flex-row items-center justify-center gap-3'
+          }
+        >
+          {visiblePages.map((p) => renderPage(p))}
+        </div>
+      ) : (
+        visiblePages.map((p) => renderPage(p))
+      )}
     </div>
   );
 };

@@ -307,6 +307,7 @@ export function computeMusicalContentHash(
     widthScale: typeof m.widthScale === 'number' && Math.abs(m.widthScale - 1) > 1e-4 ? m.widthScale : undefined,
     spaceAbove: m.spaceAbove,
     lineBreakAfter: m.lineBreakAfter ? true : undefined,
+    pageBreakAfter: m.pageBreakAfter ? true : undefined,
     slots: (m.slots ?? []).map((s) => ({
       beat: s.beat,
       rawText: (s.rawText ?? '').trim(),
@@ -444,6 +445,19 @@ function mergeIdenticalSongs(local: SongDocument, remote: SongDocument): SongDoc
     base.audio.syncMap = remote.audio.syncMap;
   } else if (localTaps > remoteTaps && local.audio?.syncMap && base.audio) {
     base.audio.syncMap = local.audio.syncMap;
+  }
+
+  // Union dismissed pattern suggestions from both sides so neither device loses dismissed decisions
+  const mergedDismissed = Array.from(
+    new Set([
+      ...(local.dismissedSuggestionIds ?? []),
+      ...(remote.dismissedSuggestionIds ?? []),
+    ]),
+  );
+  if (mergedDismissed.length > 0) {
+    base.dismissedSuggestionIds = mergedDismissed;
+  } else {
+    delete base.dismissedSuggestionIds;
   }
 
   base.updatedAt = Math.max(local.updatedAt ?? 0, remote.updatedAt ?? 0);

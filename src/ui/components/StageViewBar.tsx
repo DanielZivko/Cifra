@@ -1,14 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Highlighter,
   ListMusic,
   Minus,
+  MoveHorizontal,
   PenLine,
   Plus,
+  RectangleVertical,
   RotateCcw,
+  ZoomIn,
 } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
 import { useSettingsStore } from '../../store/useSettingsStore';
@@ -20,7 +25,7 @@ import {
 import { getSongWrittenKey, KEY_OPTIONS } from '../../core/chord/chordEngine';
 import { getSetlistEntries } from '../../core/model/defaults';
 import { getEffectiveSongBpm } from '../../core/sync/beatSyncEngine';
-import { AppSelect } from './CustomControls';
+import { AppSelect, AppSlider } from './CustomControls';
 
 interface StageViewBarProps {
   sidebarOpen?: boolean;
@@ -44,8 +49,14 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   const activeSongId = useCifraStore((s) => s.activeSongId);
   const activeSetlistId = useCifraStore((s) => s.activeSetlistId);
   const stageTransposeSemitones = useCifraStore((s) => s.stageTransposeSemitones);
+  const stageZoom = useCifraStore((s) => s.stageZoom);
 
   const setStageTranspose = useCifraStore((s) => s.setStageTranspose);
+  const setStageZoom = useCifraStore((s) => s.setStageZoom);
+  const adjustStageZoom = useCifraStore((s) => s.adjustStageZoom);
+  const resetStageZoom = useCifraStore((s) => s.resetStageZoom);
+  const setStageCurrentPage = useCifraStore((s) => s.setStageCurrentPage);
+  const resetStageAutoScroll = useCifraStore((s) => s.resetStageAutoScroll);
   const stepActiveSongInSetlist = useCifraStore((s) => s.stepActiveSongInSetlist);
   const toggleFocusMode = useCifraStore((s) => s.toggleFocusMode);
 
@@ -53,19 +64,66 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   const formHighlightGroups = useSettingsStore((s) => s.formHighlightGroups);
   const setFormHighlightColor = useSettingsStore((s) => s.setFormHighlightColor);
   const toggleFormHighlightGroup = useSettingsStore((s) => s.toggleFormHighlightGroup);
+  const stagePageLayout = useSettingsStore((s) => s.stagePageLayout);
+  const setStagePageLayout = useSettingsStore((s) => s.setStagePageLayout);
+  const stageLineExpandRepeats = useSettingsStore((s) => s.stageLineExpandRepeats);
+  const setStageLineExpandRepeats = useSettingsStore((s) => s.setStageLineExpandRepeats);
+  const stageLineScrollMode = useSettingsStore((s) => s.stageLineScrollMode);
+  const setStageLineScrollMode = useSettingsStore((s) => s.setStageLineScrollMode);
+  const stageLineZoom = useSettingsStore((s) => s.stageLineZoom);
+  const setStageLineZoom = useSettingsStore((s) => s.setStageLineZoom);
+  const adjustStageLineZoom = useSettingsStore((s) => s.adjustStageLineZoom);
+  const resetStageLineZoom = useSettingsStore((s) => s.resetStageLineZoom);
+  const stageLineCountIn = useSettingsStore((s) => s.stageLineCountIn);
+  const setStageLineCountIn = useSettingsStore((s) => s.setStageLineCountIn);
+  const stageLineShowGuide = useSettingsStore((s) => s.stageLineShowGuide);
+  const setStageLineShowGuide = useSettingsStore((s) => s.setStageLineShowGuide);
+
+  const isLineMode = stagePageLayout === 'line';
   const activeSwatch = getFormHighlightSwatch(formHighlightColor);
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  const [lineSettingsOpen, setLineSettingsOpen] = useState(false);
+  const layoutMenuRef = useRef<HTMLDivElement | null>(null);
   const [highlightMenuOpen, setHighlightMenuOpen] = useState(false);
   const highlightMenuRef = useRef<HTMLDivElement | null>(null);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const zoomMenuRef = useRef<HTMLDivElement | null>(null);
+  const activeStageZoom = isLineMode ? stageLineZoom : stageZoom;
+  const stageZoomPct = Math.round(activeStageZoom * 100);
+  const stageLineZoomPct = Math.round(stageLineZoom * 100);
+  const isStageZoomed = stageZoomPct !== 100;
 
   useEffect(() => {
-    if (!highlightMenuOpen) return;
+    if (!highlightMenuOpen && !zoomMenuOpen && !layoutMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (highlightMenuRef.current && !highlightMenuRef.current.contains(e.target as Node)) {
+      if (
+        layoutMenuOpen &&
+        layoutMenuRef.current &&
+        !layoutMenuRef.current.contains(e.target as Node)
+      ) {
+        setLayoutMenuOpen(false);
+      }
+      if (
+        highlightMenuOpen &&
+        highlightMenuRef.current &&
+        !highlightMenuRef.current.contains(e.target as Node)
+      ) {
         setHighlightMenuOpen(false);
+      }
+      if (
+        zoomMenuOpen &&
+        zoomMenuRef.current &&
+        !zoomMenuRef.current.contains(e.target as Node)
+      ) {
+        setZoomMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setHighlightMenuOpen(false);
+      if (e.key === 'Escape') {
+        setLayoutMenuOpen(false);
+        setHighlightMenuOpen(false);
+        setZoomMenuOpen(false);
+      }
     };
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -73,7 +131,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [highlightMenuOpen]);
+  }, [highlightMenuOpen, zoomMenuOpen, layoutMenuOpen]);
 
   const song = useMemo(
     () => songs.find((s) => s.id === activeSongId) ?? songs[0],
@@ -296,9 +354,420 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
           </button>
         </div>
 
-        {/* Right Zone: Form-Symbol Highlighter (icon-only) + Switch to Editor Mode */}
+        {/* Right Zone: Unified View Mode Popover + Zoom Popover + Form-Symbol Highlighter + Switch to Editor Mode */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <div ref={highlightMenuRef} className="relative">
+          <div ref={layoutMenuRef} className="sm:relative">
+            <button
+              type="button"
+              data-testid="stage-page-layout-btn"
+              aria-label="Modo de visualização da cifra"
+              aria-expanded={layoutMenuOpen}
+              aria-haspopup="dialog"
+              title={
+                stagePageLayout === 'line'
+                  ? 'Modo de visualização: Em linha (clique para alterar ou configurar)'
+                  : stagePageLayout === 'single'
+                    ? 'Modo de visualização: 1 página por vez (clique para alterar)'
+                    : 'Modo de visualização: Todas as páginas (clique para alterar)'
+              }
+              onClick={(e) => {
+                e.stopPropagation();
+                setZoomMenuOpen(false);
+                setHighlightMenuOpen(false);
+                setLayoutMenuOpen((o) => !o);
+              }}
+              className={`flex h-8 w-8 [@media(hover:none)]:h-10 [@media(hover:none)]:w-10 items-center justify-center rounded-xl transition cursor-pointer ${
+                stagePageLayout !== 'all'
+                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/50 hover:bg-amber-500/30'
+                  : 'bg-[#232323] text-neutral-200 hover:bg-[#424242] hover:text-white'
+              }`}
+            >
+              {stagePageLayout === 'line' ? (
+                <MoveHorizontal className="h-4 w-4" />
+              ) : stagePageLayout === 'single' ? (
+                <RectangleVertical className="h-4 w-4" />
+              ) : (
+                <Columns2 className="h-4 w-4" />
+              )}
+            </button>
+
+            {layoutMenuOpen && (
+              <div
+                role="dialog"
+                aria-label="Modo de visualização"
+                data-testid="stage-layout-popover"
+                onClick={(e) => e.stopPropagation()}
+                className="absolute inset-x-0 top-[calc(100%+8px)] z-50 mx-auto w-full max-w-[320px] max-h-[calc(100dvh-110px)] overflow-y-auto overscroll-contain sm:inset-x-auto sm:right-0 sm:mx-0 sm:w-72 sm:max-w-none sm:max-h-[calc(100dvh-88px)] rounded-xl bg-[#252525] p-2 shadow-2xl ring-1 ring-white/15 space-y-1.5"
+              >
+                <div className="px-1.5 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                  Modo de visualização
+                </div>
+
+                {/* Option 1: All pages */}
+                <button
+                  type="button"
+                  data-testid="stage-layout-opt-all"
+                  onClick={() => {
+                    resetStageAutoScroll();
+                    setStagePageLayout('all');
+                    setLayoutMenuOpen(false);
+                  }}
+                  className={`flex w-full [@media(hover:none)]:min-h-[44px] items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition cursor-pointer ${
+                    stagePageLayout === 'all'
+                      ? 'bg-white/14 font-semibold text-white ring-1 ring-amber-400/50'
+                      : 'bg-[#2f2f2f] text-neutral-200 hover:bg-white/10'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Columns2 className="h-4 w-4 shrink-0 text-amber-300/90" />
+                    <span className="min-w-0">
+                      <span className="block leading-tight">Todas as páginas</span>
+                      <span className="block text-[10px] font-normal text-neutral-400">
+                        Exibe todas as páginas lado a lado
+                      </span>
+                    </span>
+                  </span>
+                  {stagePageLayout === 'all' && <Check className="h-3.5 w-3.5 text-amber-300 shrink-0" />}
+                </button>
+
+                {/* Option 2: Single page */}
+                <button
+                  type="button"
+                  data-testid="stage-layout-opt-single"
+                  onClick={() => {
+                    resetStageAutoScroll();
+                    setStageCurrentPage(0);
+                    setStagePageLayout('single');
+                    setLayoutMenuOpen(false);
+                  }}
+                  className={`flex w-full [@media(hover:none)]:min-h-[44px] items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition cursor-pointer ${
+                    stagePageLayout === 'single'
+                      ? 'bg-white/14 font-semibold text-white ring-1 ring-amber-400/50'
+                      : 'bg-[#2f2f2f] text-neutral-200 hover:bg-white/10'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <RectangleVertical className="h-4 w-4 shrink-0 text-amber-300/90" />
+                    <span className="min-w-0">
+                      <span className="block leading-tight">1 página por vez</span>
+                      <span className="block text-[10px] font-normal text-neutral-400">
+                        Toque nas laterais ou arraste para trocar
+                      </span>
+                    </span>
+                  </span>
+                  {stagePageLayout === 'single' && <Check className="h-3.5 w-3.5 text-amber-300 shrink-0" />}
+                </button>
+
+                {/* Option 3: Single Line ("Em linha") + dedicated side arrow for its settings */}
+                <div
+                  className={`flex items-stretch gap-1 rounded-lg p-0.5 transition ${
+                    stagePageLayout === 'line'
+                      ? 'bg-white/14 ring-1 ring-amber-400/50'
+                      : 'bg-[#2f2f2f]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    data-testid="stage-layout-opt-line"
+                    onClick={() => {
+                      setStagePageLayout('line');
+                    }}
+                    className={`flex flex-1 [@media(hover:none)]:min-h-[44px] items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition cursor-pointer ${
+                      stagePageLayout === 'line'
+                        ? 'font-semibold text-white'
+                        : 'text-neutral-200 hover:bg-white/8'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <MoveHorizontal className="h-4 w-4 shrink-0 text-amber-300/90" />
+                      <span className="min-w-0">
+                        <span className="block leading-tight">Em linha</span>
+                        <span className="block text-[10px] font-normal text-neutral-400">
+                          Faixa contínua ampliada com scroll
+                        </span>
+                      </span>
+                    </span>
+                    {stagePageLayout === 'line' && <Check className="h-3.5 w-3.5 text-amber-300 shrink-0" />}
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="stage-line-settings-toggle"
+                    aria-label="Configurações do modo Em linha"
+                    aria-expanded={lineSettingsOpen}
+                    title="Configurações do modo Em linha"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setLineSettingsOpen((open) => !open);
+                    }}
+                    className={`flex w-8 [@media(hover:none)]:w-11 shrink-0 items-center justify-center rounded-md border-l border-white/10 transition cursor-pointer ${
+                      lineSettingsOpen
+                        ? 'bg-amber-400/20 text-amber-300'
+                        : 'text-neutral-300 hover:bg-white/10 hover:text-white'
+                    }`}
+                  >
+                    {lineSettingsOpen ? (
+                      <ChevronDown className="h-4 w-4" />
+                    ) : (
+                      <ChevronRight className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+
+                {/* Expandable settings panel for "Em linha" mode */}
+                {lineSettingsOpen && (
+                  <div
+                    data-testid="stage-line-settings-panel"
+                    className="mt-1 space-y-2.5 rounded-lg bg-[#1d1d1d] p-2.5 ring-1 ring-white/10"
+                  >
+                    {/* 1. Repeats behavior */}
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                        Retornellos e voltas
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        <button
+                          type="button"
+                          data-testid="stage-line-repeats-keep"
+                          aria-pressed={!stageLineExpandRepeats}
+                          onClick={() => setStageLineExpandRepeats(false)}
+                          className={`[@media(hover:none)]:min-h-[40px] rounded-md px-2 py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                            !stageLineExpandRepeats
+                              ? 'bg-amber-400 text-neutral-950 font-semibold'
+                              : 'bg-[#2c2c2c] text-neutral-300 hover:bg-white/10'
+                          }`}
+                        >
+                          Manter símbolos
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="stage-line-repeats-expand"
+                          aria-pressed={stageLineExpandRepeats}
+                          onClick={() => setStageLineExpandRepeats(true)}
+                          className={`[@media(hover:none)]:min-h-[40px] rounded-md px-2 py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                            stageLineExpandRepeats
+                              ? 'bg-amber-400 text-neutral-950 font-semibold'
+                              : 'bg-[#2c2c2c] text-neutral-300 hover:bg-white/10'
+                          }`}
+                        >
+                          Expandir linear
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 2. Scroll speed mode */}
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                        Velocidade do auto-scroll
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        <button
+                          type="button"
+                          data-testid="stage-line-scroll-bpm"
+                          aria-pressed={stageLineScrollMode === 'bpm'}
+                          onClick={() => setStageLineScrollMode('bpm')}
+                          className={`[@media(hover:none)]:min-h-[40px] rounded-md px-2 py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                            stageLineScrollMode === 'bpm'
+                              ? 'bg-amber-400 text-neutral-950 font-semibold'
+                              : 'bg-[#2c2c2c] text-neutral-300 hover:bg-white/10'
+                          }`}
+                        >
+                          Scroll por BPM
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="stage-line-scroll-adaptive"
+                          aria-pressed={stageLineScrollMode === 'adaptive'}
+                          onClick={() => setStageLineScrollMode('adaptive')}
+                          className={`[@media(hover:none)]:min-h-[40px] rounded-md px-2 py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                            stageLineScrollMode === 'adaptive'
+                              ? 'bg-amber-400 text-neutral-950 font-semibold'
+                              : 'bg-[#2c2c2c] text-neutral-300 hover:bg-white/10'
+                          }`}
+                        >
+                          Scroll adaptativo
+                        </button>
+                      </div>
+                      {stageLineScrollMode === 'adaptive' && (
+                        <div className="text-[10px] text-neutral-400 leading-snug">
+                          Ajusta o andamento pelos últimos 4 arrastes na tela
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 3. Strip size / zoom */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                          Tamanho da faixa
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            data-testid="stage-line-zoom-value"
+                            className="font-mono text-[11px] font-bold text-amber-300 tabular-nums"
+                          >
+                            {stageLineZoomPct}%
+                          </span>
+                          {stageLineZoomPct !== 100 && (
+                            <button
+                              type="button"
+                              onClick={() => resetStageLineZoom()}
+                              className="rounded bg-white/10 px-2 py-1 text-[10px] font-medium text-neutral-200 hover:bg-white/20 transition cursor-pointer"
+                            >
+                              100%
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <AppSlider
+                        ariaLabel="Tamanho da faixa em linha"
+                        min={60}
+                        max={220}
+                        step={5}
+                        value={stageLineZoomPct}
+                        onChange={(pct) => setStageLineZoom(pct / 100)}
+                      />
+                    </div>
+
+                    {/* 4. Visual count-in & Guide arrow toggles */}
+                    <div className="space-y-1 border-t border-white/10 pt-2">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={stageLineCountIn}
+                        data-testid="stage-line-countin-toggle"
+                        onClick={() => setStageLineCountIn(!stageLineCountIn)}
+                        className="flex w-full [@media(hover:none)]:min-h-[40px] items-center justify-between gap-2 rounded-md px-1.5 py-1 text-left text-[11.5px] text-neutral-200 hover:bg-white/8 transition cursor-pointer"
+                      >
+                        <span>Pré-contagem (1 compasso)</span>
+                        <span
+                          className={`inline-flex h-4 w-7 shrink-0 items-center rounded-full p-0.5 transition ${
+                            stageLineCountIn ? 'bg-amber-400 justify-end' : 'bg-neutral-600 justify-start'
+                          }`}
+                        >
+                          <span className="h-3 w-3 rounded-full bg-white shadow" />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={stageLineShowGuide}
+                        data-testid="stage-line-guide-toggle"
+                        onClick={() => setStageLineShowGuide(!stageLineShowGuide)}
+                        className="flex w-full [@media(hover:none)]:min-h-[40px] items-center justify-between gap-2 rounded-md px-1.5 py-1 text-left text-[11.5px] text-neutral-200 hover:bg-white/8 transition cursor-pointer"
+                      >
+                        <span>Seta guia abaixo da cifra</span>
+                        <span
+                          className={`inline-flex h-4 w-7 shrink-0 items-center rounded-full p-0.5 transition ${
+                            stageLineShowGuide ? 'bg-amber-400 justify-end' : 'bg-neutral-600 justify-start'
+                          }`}
+                        >
+                          <span className="h-3 w-3 rounded-full bg-white shadow" />
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div ref={zoomMenuRef} className="sm:relative">
+            <button
+              type="button"
+              data-testid="stage-zoom-btn"
+              title={
+                isStageZoomed
+                  ? `Zoom da visualização (${stageZoomPct}%) · Ctrl + Scroll`
+                  : 'Zoom da visualização (Ctrl + Scroll)'
+              }
+              aria-label="Zoom da visualização"
+              aria-expanded={zoomMenuOpen}
+              aria-haspopup="dialog"
+              onClick={(e) => {
+                e.stopPropagation();
+                setLayoutMenuOpen(false);
+                setHighlightMenuOpen(false);
+                setZoomMenuOpen((o) => !o);
+              }}
+              className={`flex h-8 w-8 [@media(hover:none)]:h-10 [@media(hover:none)]:w-10 items-center justify-center rounded-xl transition cursor-pointer ${
+                isStageZoomed
+                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/50 hover:bg-amber-500/30'
+                  : 'bg-[#232323] text-neutral-200 hover:bg-[#424242] hover:text-white'
+              }`}
+            >
+              <ZoomIn className="h-4 w-4" />
+            </button>
+
+            {zoomMenuOpen && (
+              <div
+                role="dialog"
+                aria-label="Controle de zoom"
+                data-testid="stage-zoom-popover"
+                onClick={(e) => e.stopPropagation()}
+                className="absolute inset-x-0 top-[calc(100%+8px)] z-50 mx-auto w-full max-w-[300px] sm:inset-x-auto sm:right-0 sm:mx-0 sm:w-60 sm:max-w-none rounded-xl bg-[#252525] p-3 shadow-2xl ring-1 ring-white/15 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-semibold uppercase tracking-wider text-neutral-400">
+                    Zoom
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      data-testid="stage-zoom-value"
+                      className="font-mono text-xs font-bold text-amber-300 tabular-nums"
+                    >
+                      {stageZoomPct}%
+                    </span>
+                    {isStageZoomed && (
+                      <button
+                        type="button"
+                        onClick={() => (isLineMode ? resetStageLineZoom() : resetStageZoom())}
+                        className="rounded-md bg-white/10 px-2 py-1 text-[10px] font-medium text-neutral-200 hover:bg-white/20 transition cursor-pointer"
+                      >
+                        100%
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label="Diminuir zoom"
+                    onClick={() => (isLineMode ? adjustStageLineZoom(-0.1) : adjustStageZoom(-0.1))}
+                    className="flex h-7 w-7 [@media(hover:none)]:h-10 [@media(hover:none)]:w-10 shrink-0 items-center justify-center rounded-lg bg-[#323232] text-neutral-200 hover:bg-white/15 transition cursor-pointer"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <AppSlider
+                    ariaLabel="Slider de zoom da visualização"
+                    min={isLineMode ? 60 : 50}
+                    max={isLineMode ? 220 : 300}
+                    step={5}
+                    value={stageZoomPct}
+                    onChange={(pct) =>
+                      isLineMode ? setStageLineZoom(pct / 100) : setStageZoom(pct / 100)
+                    }
+                  />
+                  <button
+                    type="button"
+                    aria-label="Aumentar zoom"
+                    onClick={() => (isLineMode ? adjustStageLineZoom(0.1) : adjustStageZoom(0.1))}
+                    className="flex h-7 w-7 [@media(hover:none)]:h-10 [@media(hover:none)]:w-10 shrink-0 items-center justify-center rounded-lg bg-[#323232] text-neutral-200 hover:bg-white/15 transition cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="text-[10px] text-neutral-400 text-center">
+                  Ctrl + Scroll · Ctrl+0 (100%) · Pinçar
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div ref={highlightMenuRef} className="sm:relative">
             <button
               type="button"
               data-testid="stage-form-highlight-btn"
@@ -312,9 +781,11 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
               aria-haspopup="dialog"
               onClick={(e) => {
                 e.stopPropagation();
+                setLayoutMenuOpen(false);
+                setZoomMenuOpen(false);
                 setHighlightMenuOpen((o) => !o);
               }}
-              className={`flex h-8 w-8 items-center justify-center rounded-xl transition cursor-pointer ${
+              className={`flex h-8 w-8 [@media(hover:none)]:h-10 [@media(hover:none)]:w-10 items-center justify-center rounded-xl transition cursor-pointer ${
                 activeSwatch
                   ? activeSwatch.activeButtonClass
                   : 'bg-[#232323] text-neutral-200 hover:bg-[#424242] hover:text-white'
@@ -329,7 +800,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                 aria-label="Cor do marca-texto de forma"
                 data-testid="stage-form-highlight-popover"
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-0 top-[calc(100%+8px)] z-50 w-60 rounded-xl bg-[#252525] p-2 shadow-2xl ring-1 ring-white/15 space-y-2"
+                className="absolute inset-x-0 top-[calc(100%+8px)] z-50 mx-auto w-full max-w-[300px] max-h-[calc(100dvh-110px)] overflow-y-auto overscroll-contain sm:inset-x-auto sm:right-0 sm:mx-0 sm:w-60 sm:max-w-none sm:max-h-[calc(100dvh-88px)] rounded-xl bg-[#252525] p-2 shadow-2xl ring-1 ring-white/15 space-y-2"
               >
                 <div>
                   <div className="mb-1.5 flex items-center justify-between px-1">

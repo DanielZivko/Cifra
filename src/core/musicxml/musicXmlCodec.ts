@@ -155,6 +155,7 @@ export function exportToMusicXml(song: SongDocument): string {
   // Store exact raw measure slot fidelity map for 100% lossless round-trip of arbitrary strings & widths
   const rawOverlay = measures.map((m) => ({
     lineBreakAfter: m.lineBreakAfter,
+    pageBreakAfter: m.pageBreakAfter,
     widthScale: m.widthScale || undefined,
     spaceAbove: m.spaceAbove || undefined,
     slots: m.slots.map((s) => ({
@@ -457,6 +458,7 @@ export function importFromMusicXml(
 
   let rawOverlay: Array<{
     lineBreakAfter?: boolean;
+    pageBreakAfter?: boolean;
     widthScale?: number;
     spaceAbove?: 1 | 2 | 3;
     slots: Array<{
@@ -625,6 +627,7 @@ export function importFromMusicXml(
         repeatSymbol,
         timeSignature: midSongTimeSig,
         lineBreakAfter: overlay.lineBreakAfter,
+        pageBreakAfter: overlay.pageBreakAfter,
         widthScale: overlay.widthScale,
         spaceAbove: overlay.spaceAbove,
         slots: restoredSlots.length > 0 ? restoredSlots : slots,

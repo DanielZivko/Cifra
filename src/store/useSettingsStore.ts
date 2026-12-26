@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import type { FormHighlightGroup } from '../core/render/sceneTypes';
 
 export type FormHighlightColor = 'yellow' | 'orange' | 'green' | 'blue';
+export type StagePageLayout = 'all' | 'single' | 'line';
+export type StageLineScrollMode = 'bpm' | 'adaptive';
 export type { FormHighlightGroup };
 
 export interface FormHighlightGroupFlags {
@@ -42,6 +44,18 @@ export interface UserSettingsData {
   formHighlightColor: FormHighlightColor | null;
   /** Toggleable form-symbol groups for Visualization Mode highlighter */
   formHighlightGroups: FormHighlightGroupFlags;
+  /** Visualization Mode page layout: all pages side-by-side (default), single page, or continuous horizontal line */
+  stagePageLayout: StagePageLayout;
+  /** In "Em linha" mode: true = unfold repeats/voltas/D.S. linearly; false = keep symbols & jump back smoothly */
+  stageLineExpandRepeats: boolean;
+  /** In "Em linha" mode: 'bpm' (fixed BPM) or 'adaptive' (calibrates from last 4 user drags) */
+  stageLineScrollMode: StageLineScrollMode;
+  /** In "Em linha" mode: strip zoom multiplier (0.6..2.2, default 1.0) */
+  stageLineZoom: number;
+  /** In "Em linha" mode: show 1-bar visual count-in before starting auto-scroll */
+  stageLineCountIn: boolean;
+  /** In "Em linha" mode: show discreet upward guide arrow below chart at ~25% */
+  stageLineShowGuide: boolean;
   /** Resizable desktop left sidebar width in px (persisted across Editor & Visualization modes) */
   sidebarWidth: number;
   /** "Todas as músicas" filter by artist/composer ('' = all, '__none__' = sem artista) */
@@ -70,6 +84,12 @@ export const DEFAULT_USER_SETTINGS: UserSettingsData = {
   autoDownloadDriveAudio: false,
   formHighlightColor: null,
   formHighlightGroups: { ...DEFAULT_FORM_HIGHLIGHT_GROUPS },
+  stagePageLayout: 'all',
+  stageLineExpandRepeats: false,
+  stageLineScrollMode: 'bpm',
+  stageLineZoom: 1.0,
+  stageLineCountIn: false,
+  stageLineShowGuide: true,
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
   allSongsFilterArtist: '',
   allSongsFilterGenre: '',
@@ -81,16 +101,37 @@ export const DEFAULT_USER_SETTINGS: UserSettingsData = {
   allSongsSortDir: 'asc',
 };
 
+/**
+ * Smart default Visualization Mode page layout:
+ * - On narrow portrait smartphones (< 640px), defaults to 'single' (1 readable page at a time).
+ * - On tablets and desktop (>= 640px), defaults to 'all' (all pages side by side).
+ */
+export function getDefaultStagePageLayout(viewportWidth?: number): StagePageLayout {
+  const w =
+    typeof viewportWidth === 'number'
+      ? viewportWidth
+      : typeof window !== 'undefined'
+        ? window.innerWidth
+        : 1024;
+  return w > 0 && w < 640 ? 'single' : 'all';
+}
+
 function loadPersistedSettings(): UserSettingsData {
+  const defaultLayout = getDefaultStagePageLayout();
   try {
-    if (typeof localStorage === 'undefined') return { ...DEFAULT_USER_SETTINGS };
+    if (typeof localStorage === 'undefined') {
+      return { ...DEFAULT_USER_SETTINGS, stagePageLayout: defaultLayout };
+    }
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_USER_SETTINGS };
+    if (!raw) {
+      return { ...DEFAULT_USER_SETTINGS, stagePageLayout: defaultLayout };
+    }
     const parsed = JSON.parse(raw) as Partial<UserSettingsData>;
     const validColors: Array<FormHighlightColor | null> = ['yellow', 'orange', 'green', 'blue', null];
     const validSorts: AllSongsSortBy[] = ['alpha', 'bpm', 'lastViewed', 'lastEdited'];
     const validAudioFilters: AllSongsAudioFilter[] = ['', 'has-audio', 'synced', 'no-audio'];
     const parsedGroups = parsed.formHighlightGroups;
+    const validLayouts: StagePageLayout[] = ['all', 'single', 'line'];
     return {
       syncAudioWithDrive: Boolean(parsed.syncAudioWithDrive),
       autoDownloadDriveAudio: Boolean(parsed.autoDownloadDriveAudio),
@@ -106,6 +147,19 @@ function loadPersistedSettings(): UserSettingsData {
             ? parsedGroups.voltasAndCounts
             : true,
       },
+      stagePageLayout:
+        parsed.stagePageLayout && validLayouts.includes(parsed.stagePageLayout)
+          ? parsed.stagePageLayout
+          : defaultLayout,
+      stageLineExpandRepeats: Boolean(parsed.stageLineExpandRepeats),
+      stageLineScrollMode: parsed.stageLineScrollMode === 'adaptive' ? 'adaptive' : 'bpm',
+      stageLineZoom:
+        typeof parsed.stageLineZoom === 'number' && Number.isFinite(parsed.stageLineZoom)
+          ? Math.max(0.6, Math.min(2.2, Math.round(parsed.stageLineZoom * 100) / 100))
+          : 1.0,
+      stageLineCountIn: Boolean(parsed.stageLineCountIn),
+      stageLineShowGuide:
+        typeof parsed.stageLineShowGuide === 'boolean' ? parsed.stageLineShowGuide : true,
       sidebarWidth:
         typeof parsed.sidebarWidth === 'number'
           ? clampSidebarWidth(parsed.sidebarWidth)
@@ -180,6 +234,15 @@ interface SettingsStoreState extends UserSettingsData {
   setAutoDownloadDriveAudio: (enabled: boolean) => void;
   setFormHighlightColor: (color: FormHighlightColor | null) => void;
   toggleFormHighlightGroup: (group: FormHighlightGroup) => void;
+  setStagePageLayout: (layout: StagePageLayout) => void;
+  toggleStagePageLayout: () => void;
+  setStageLineExpandRepeats: (expand: boolean) => void;
+  setStageLineScrollMode: (mode: StageLineScrollMode) => void;
+  setStageLineZoom: (zoom: number) => void;
+  adjustStageLineZoom: (delta: number) => void;
+  resetStageLineZoom: () => void;
+  setStageLineCountIn: (enabled: boolean) => void;
+  setStageLineShowGuide: (show: boolean) => void;
   setSidebarWidth: (width: number) => void;
   setAllSongsFilterArtist: (artist: string) => void;
   setAllSongsFilterGenre: (genre: string) => void;
@@ -203,6 +266,12 @@ function extractData(s: SettingsStoreState): UserSettingsData {
     autoDownloadDriveAudio: s.autoDownloadDriveAudio,
     formHighlightColor: s.formHighlightColor,
     formHighlightGroups: s.formHighlightGroups,
+    stagePageLayout: s.stagePageLayout,
+    stageLineExpandRepeats: s.stageLineExpandRepeats,
+    stageLineScrollMode: s.stageLineScrollMode,
+    stageLineZoom: s.stageLineZoom,
+    stageLineCountIn: s.stageLineCountIn,
+    stageLineShowGuide: s.stageLineShowGuide,
     sidebarWidth: s.sidebarWidth,
     allSongsFilterArtist: s.allSongsFilterArtist,
     allSongsFilterGenre: s.allSongsFilterGenre,
@@ -245,6 +314,63 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
         [group]: !prev[group],
       },
     });
+    persistSettings(extractData(get()));
+  },
+
+  setStagePageLayout: (layout) => {
+    if (layout === get().stagePageLayout) return;
+    set({ stagePageLayout: layout });
+    persistSettings(extractData(get()));
+  },
+
+  toggleStagePageLayout: () => {
+    const next: StagePageLayout = get().stagePageLayout === 'single' ? 'all' : 'single';
+    set({ stagePageLayout: next });
+    persistSettings(extractData(get()));
+  },
+
+  setStageLineExpandRepeats: (expand) => {
+    if (expand === get().stageLineExpandRepeats) return;
+    set({ stageLineExpandRepeats: expand });
+    persistSettings(extractData(get()));
+  },
+
+  setStageLineScrollMode: (mode) => {
+    if (mode === get().stageLineScrollMode) return;
+    set({ stageLineScrollMode: mode });
+    persistSettings(extractData(get()));
+  },
+
+  setStageLineZoom: (zoom) => {
+    const clamped = Math.max(0.6, Math.min(2.2, Math.round(zoom * 100) / 100));
+    if (clamped === get().stageLineZoom) return;
+    set({ stageLineZoom: clamped });
+    persistSettings(extractData(get()));
+  },
+
+  adjustStageLineZoom: (delta) => {
+    const next = get().stageLineZoom + delta;
+    const clamped = Math.max(0.6, Math.min(2.2, Math.round(next * 100) / 100));
+    if (clamped === get().stageLineZoom) return;
+    set({ stageLineZoom: clamped });
+    persistSettings(extractData(get()));
+  },
+
+  resetStageLineZoom: () => {
+    if (get().stageLineZoom === 1.0) return;
+    set({ stageLineZoom: 1.0 });
+    persistSettings(extractData(get()));
+  },
+
+  setStageLineCountIn: (enabled) => {
+    if (enabled === get().stageLineCountIn) return;
+    set({ stageLineCountIn: enabled });
+    persistSettings(extractData(get()));
+  },
+
+  setStageLineShowGuide: (show) => {
+    if (show === get().stageLineShowGuide) return;
+    set({ stageLineShowGuide: show });
     persistSettings(extractData(get()));
   },
 

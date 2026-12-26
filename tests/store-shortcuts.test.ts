@@ -500,4 +500,122 @@ describe('Ultra-fast writing shortcuts & smart section paste in store', () => {
     expect(getMeasureLineBreakState(song, 2).active).toBe(false);
     expect(getMeasureLineBreakState(song, 3).active).toBe(false);
   });
+
+  it('auto-trims trailing empty measures when turning Sync mode off, preserving middle empty bars and non-chord content', () => {
+    const st = useCifraStore.getState();
+    const otherSongId = st.songs[0].id;
+    st.addSong('setlist_1', 'Trim Trailing On Sync Off', 'Bossa Nova'); // 4/4, 8 empty bars
+    const songId = useCifraStore.getState().activeSongId;
+
+    // Write chords on bar 0 and bar 2 (leaving bar 1 empty in the middle!)
+    useCifraStore.getState().setSlotText(0, 0, 'Cmaj7', false);
+    useCifraStore.getState().setSlotText(2, 0, 'G7', false);
+
+    // Attach a 12-bar per-bar syncMap (48 beats -> ensures 12 measures when Sync is enabled!)
+    const active = useCifraStore.getState().getActiveSong();
+    useCifraStore.setState((s) => ({
+      songs: s.songs.map((x) =>
+        x.id === active.id
+          ? {
+              ...x,
+              audio: {
+                sourceType: 'local' as const,
+                url: '',
+                syncMap: {
+                  mode: 'per-bar' as const,
+                  anchorUnrolledIndex: 0,
+                  anchorBeat: 1,
+                  latencyOffsetMs: 0,
+                  timestampsMs: Array.from({ length: 12 }, (_, i) => i * 2000),
+                },
+              },
+            }
+          : x,
+      ),
+    }));
+
+    // Enable Sync -> expands to 12 measures
+    useCifraStore.getState().setSyncMode('active');
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(12);
+
+    // Put cursor on an empty trailing bar (bar 10), then turn Sync OFF
+    useCifraStore.getState().setCursor({ measureIndex: 10, slotIndex: 0 });
+    useCifraStore.getState().setSyncMode('off');
+
+    const afterOff = useCifraStore.getState().getActiveSong();
+    // Trailing empty bars 3..11 removed! Middle empty bar 1 preserved! Last bar (index 2) gets double barline!
+    expect(afterOff.measures.length).toBe(3);
+    expect(afterOff.measures[0].slots[0].rawText).toBe('Cmaj7');
+    expect(afterOff.measures[1].slots[0].rawText).toBe('');
+    expect(afterOff.measures[2].slots[0].rawText).toBe('G7');
+    expect(afterOff.measures[2].rightBarline).toBe('double');
+    // Cursor clamped cleanly inside remaining measures
+    expect(useCifraStore.getState().cursor.measureIndex).toBe(2);
+
+    // Re-enable Sync (expands back to 12), put a rhythm annotation on bar 4 (no chords!), then switch songs while Sync is active
+    useCifraStore.getState().setSyncMode('active');
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(12);
+    useCifraStore.setState((s) => ({
+      songs: s.songs.map((x) =>
+        x.id === songId
+          ? {
+              ...x,
+              measures: x.measures.map((m, idx) =>
+                idx === 4
+                  ? {
+                      ...m,
+                      rhythmAnnotations: [
+                        { id: 'r_keep', position: 'above' as const, events: [{ id: 'e1', duration: 'quarter' as const }] },
+                      ],
+                    }
+                  : m,
+              ),
+            }
+          : x,
+      ),
+    }));
+
+    // Switching to another song turns Sync off and trims bars 5..11 while preserving bar 4 (has rhythm notation!)
+    useCifraStore.getState().selectSong(otherSongId);
+    const trimmedSong = useCifraStore.getState().songs.find((x) => x.id === songId)!;
+    expect(trimmedSong.measures.length).toBe(5);
+    expect(trimmedSong.measures[4].rhythmAnnotations?.length).toBe(1);
+    expect(trimmedSong.measures[4].rightBarline).toBe('double');
+
+    // Return to songId in Editor Mode (syncMode is 'off', but song HAS sync points!), append 3 empty bars,
+    // and enter Visualization Mode (toggleFocusMode) -> trailing empty bars are trimmed automatically!
+    useCifraStore.getState().selectSong(songId);
+    if (useCifraStore.getState().focusMode) useCifraStore.getState().toggleFocusMode();
+    expect(useCifraStore.getState().syncMode).toBe('off');
+    useCifraStore.getState().insertMeasureAfter(4);
+    useCifraStore.getState().insertMeasureAfter(5);
+    useCifraStore.getState().insertMeasureAfter(6);
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(8);
+
+    useCifraStore.getState().toggleFocusMode(); // Enter Visualization Mode
+    expect(useCifraStore.getState().focusMode).toBe(true);
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(5);
+
+    // Same when leaving Editor Mode by switching songs EVEN with syncMode === 'off'
+    useCifraStore.getState().toggleFocusMode(); // Back to Editor Mode
+    useCifraStore.getState().insertMeasureAfter(4);
+    useCifraStore.getState().insertMeasureAfter(5);
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(7);
+    useCifraStore.getState().selectSong(otherSongId);
+    expect(useCifraStore.getState().songs.find((x) => x.id === songId)!.measures.length).toBe(5);
+
+    // Song WITHOUT sync points keeps its trailing empty bars untouched on both Visualization Mode and song switch!
+    useCifraStore.getState().addSong('setlist_1', 'Sem Pontos Sync', 'Bossa Nova'); // 8 empty bars, no syncMap
+    const unsyncedId = useCifraStore.getState().activeSongId;
+    if (useCifraStore.getState().focusMode) useCifraStore.getState().toggleFocusMode();
+    useCifraStore.getState().setSlotText(0, 0, 'Am7', false);
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(8);
+
+    useCifraStore.getState().toggleFocusMode(); // Enter Visualization Mode
+    expect(useCifraStore.getState().getActiveSong().measures.length).toBe(8);
+
+    useCifraStore.getState().toggleFocusMode(); // Back to Editor Mode
+    useCifraStore.getState().selectSong(otherSongId); // Switch songs
+    expect(useCifraStore.getState().songs.find((x) => x.id === unsyncedId)!.measures.length).toBe(8);
+  });
 });

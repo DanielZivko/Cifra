@@ -3,7 +3,7 @@ import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import { App } from '../src/App';
 import { useCifraStore } from '../src/store/useCifraStore';
-import { useSettingsStore } from '../src/store/useSettingsStore';
+import { getDefaultStagePageLayout, useSettingsStore } from '../src/store/useSettingsStore';
 import { useGoogleSyncStore } from '../src/sync/useGoogleSyncStore';
 import * as googleConfig from '../src/sync/googleConfig';
 import { createDemoLibrary } from '../src/core/model/defaults';
@@ -32,6 +32,16 @@ describe('Cifra App UI & KeyEngine integration', () => {
       undoStack: [],
       redoStack: [],
       focusMode: false,
+      stageZoom: 1.0,
+      stageCurrentPage: 0,
+      stageTotalPages: 1,
+      stageAutoScrollActive: false,
+      stageAutoScrollBeat: 0,
+      stageAutoScrollTotalBeats: 1,
+      stageAutoScrollEffectiveBpm: 100,
+      stageAutoScrollCountInBeat: null,
+      stageAutoScrollSeekNonce: 0,
+      stageAutoScrollSeekTargetBeat: null,
       stageTransposeSemitones: 0,
       stagePreferFlat: false,
       inlineTextEdit: null,
@@ -221,6 +231,78 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(compacted.measures[0].leftBarline).toBe('repeat-start');
     expect(compacted.measures[3].rightBarline).toBe('repeat-end');
     expect(compacted.measures.length).toBe(6); // 4 bars in repeat + 2 C bars
+
+    // Even after compacting earlier bars (shifting the C|C bars from 8..9 to 4..5), the dismissed % suggestion stays dismissed!
+    expect(useCifraStore.getState().liveSuggestions.some((s) => s.kind === 'one-bar-repeat')).toBe(false);
+  });
+
+  it('remembers dismissed pattern suggestions per song across song switches, edits, undo, and reload, with restore in modal', () => {
+    render(<App />);
+
+    let songAId = '';
+    let otherSongId = '';
+    act(() => {
+      const st = useCifraStore.getState();
+      otherSongId = st.songs[0].id;
+      st.addSong('setlist_1', 'Cifra Com Sugestões', 'Bossa Nova');
+      songAId = useCifraStore.getState().activeSongId;
+      useCifraStore.getState().insertMeasureAt(8);
+      useCifraStore.getState().insertMeasureAt(9);
+      const chords = ['F', 'G', 'A', 'B', 'F', 'G', 'A', 'B', 'C', 'C'];
+      chords.forEach((ch, idx) => {
+        useCifraStore.getState().setSlotText(idx, 0, ch, false);
+      });
+    });
+
+    const initialSugs = useCifraStore.getState().liveSuggestions;
+    const repeatSug = initialSugs.find((s) => s.kind === 'simple-repeat');
+    const oneBarSug = initialSugs.find((s) => s.kind === 'one-bar-repeat');
+    expect(repeatSug).toBeDefined();
+    expect(oneBarSug).toBeDefined();
+
+    // Dismiss BOTH suggestions on Song A
+    fireEvent.click(screen.getByLabelText(`Ignorar sugestão: ${repeatSug!.title}`));
+    fireEvent.click(screen.getByLabelText(`Ignorar sugestão: ${oneBarSug!.title}`));
+    expect(useCifraStore.getState().liveSuggestions).toHaveLength(0);
+    expect(useCifraStore.getState().getActiveSong().dismissedSuggestionIds?.length).toBe(2);
+
+    // Switch to another song and come back to Song A -> dismissed suggestions MUST stay dismissed!
+    act(() => {
+      useCifraStore.getState().selectSong(otherSongId);
+    });
+    expect(useCifraStore.getState().activeSongId).toBe(otherSongId);
+
+    act(() => {
+      useCifraStore.getState().selectSong(songAId);
+    });
+    expect(useCifraStore.getState().activeSongId).toBe(songAId);
+    expect(useCifraStore.getState().liveSuggestions).toHaveLength(0);
+    expect(screen.queryByTestId(`suggestion-bubble-${repeatSug!.id}`)).toBeNull();
+    expect(screen.queryByTestId(`suggestion-bubble-${oneBarSug!.id}`)).toBeNull();
+
+    // Editing a chord and pressing Undo preserves dismissed suggestions
+    act(() => {
+      useCifraStore.getState().setSlotText(0, 0, 'Fmaj7', false);
+      useCifraStore.getState().undo();
+    });
+    expect(useCifraStore.getState().liveSuggestions).toHaveLength(0);
+
+    // Simulated reload / library sync hydration preserves dismissed suggestions from SongDocument
+    act(() => {
+      const { setlists, songs } = useCifraStore.getState();
+      const persistedCopy = JSON.parse(JSON.stringify(songs));
+      useCifraStore.getState().applySyncedLibrary(setlists, persistedCopy);
+    });
+    expect(useCifraStore.getState().liveSuggestions).toHaveLength(0);
+
+    // Opening PatternCompactorModal lets the user restore dismissed suggestions if desired
+    act(() => {
+      useCifraStore.getState().setPatternModalOpen(true);
+    });
+    expect(screen.getByText(/2 sugestões ignoradas nesta cifra/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Restaurar' }));
+    expect(useCifraStore.getState().liveSuggestions.length).toBeGreaterThanOrEqual(2);
+    expect(useCifraStore.getState().getActiveSong().dismissedSuggestionIds).toBeUndefined();
   });
 
   it('opens playback speed slider popover snapping in 0.25x steps from 0.25x to 2x', () => {
@@ -3021,5 +3103,564 @@ describe('Cifra App UI & KeyEngine integration', () => {
     fireEvent.change(styleSearch, { target: { value: 'baiao' } });
     const styleOpts = screen.getAllByRole('option');
     expect(styleOpts.some((el) => /Baião/i.test(el.textContent ?? ''))).toBe(true);
+  });
+
+  it('highlights active staff (ossia) notes and rhythmic conventions in green during Audio Sync playback across sub-beats', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong('setlist_1', 'Sync Pauta e Ritmo', 'Samba');
+      // Configure bar 0 with an ossia staff (2 eighths on beat 1 + 1 quarter on beat 2)
+      // AND a rhythmic convention (2 sixteenths + 1 eighth on beat 1, quarter on beat 2)
+      // and a per-beat syncMap (1000ms per beat in 2/4: beat 1 = 0ms, beat 2 = 1000ms, next bar = 2000ms)
+      const active = useCifraStore.getState().getActiveSong();
+      const updated = {
+        ...active,
+        meta: { ...active.meta, timeSignature: { beats: 2, beatType: 4 } },
+        measures: active.measures.map((m, idx) =>
+          idx === 0
+            ? {
+                ...m,
+                slots: [
+                  { id: 's0', beat: 1, rawText: 'Dm7' },
+                  { id: 's1', beat: 2, rawText: 'G7' },
+                ],
+                ossia: {
+                  clef: 'treble' as const,
+                  keySignatureMode: 'auto' as const,
+                  events: [
+                    { id: 'n0', duration: 'eighth' as const, pitches: [{ step: 'D' as const, alter: 0 as const, octave: 4 }] },
+                    { id: 'n1', duration: 'eighth' as const, pitches: [{ step: 'F' as const, alter: 0 as const, octave: 4 }] },
+                    { id: 'n2', duration: 'quarter' as const, pitches: [{ step: 'A' as const, alter: 0 as const, octave: 4 }] },
+                  ],
+                },
+                rhythmAnnotations: [
+                  {
+                    id: 'rhy_sync_1',
+                    position: 'below' as const,
+                    events: [
+                      { id: 'r0', duration: 'sixteenth' as const },
+                      { id: 'r1', duration: 'sixteenth' as const },
+                      { id: 'r2', duration: 'eighth' as const },
+                      { id: 'r3', duration: 'quarter' as const },
+                    ],
+                  },
+                ],
+              }
+            : m,
+        ),
+        audio: {
+          sourceType: 'local' as const,
+          url: '',
+          syncMap: {
+            mode: 'per-beat' as const,
+            anchorUnrolledIndex: 0,
+            anchorBeat: 1,
+            latencyOffsetMs: 0,
+            timestampsMs: [0, 1000, 2000, 3000],
+          },
+        },
+      };
+      useCifraStore.setState((s) => ({
+        songs: s.songs.map((x) => (x.id === updated.id ? updated : x)),
+      }));
+      useCifraStore.getState().setSyncMode('active');
+      useCifraStore.getState().updateAudioRuntime({ isPlaying: true, currentTimeMs: 0 });
+    });
+
+    // t = 50ms (0.05Q): ossia event 0 (1st eighth) & rhythm event 0 (1st sixteenth)
+    act(() => {
+      useCifraStore.getState().syncFollowTime(50);
+    });
+    expect(screen.getByTestId('ossia-sync-playhead-0-0')).toBeTruthy();
+    expect(screen.getByTestId('rhythm-sync-playhead-0-rhy_sync_1-0')).toBeTruthy();
+
+    // t = 300ms (0.30Q — STILL inside beat 1!): ossia still event 0, rhythm advances to event 1 (2nd sixteenth)!
+    act(() => {
+      useCifraStore.getState().syncFollowTime(300);
+    });
+    expect(screen.getByTestId('ossia-sync-playhead-0-0')).toBeTruthy();
+    expect(screen.queryByTestId('rhythm-sync-playhead-0-rhy_sync_1-0')).toBeNull();
+    expect(screen.getByTestId('rhythm-sync-playhead-0-rhy_sync_1-1')).toBeTruthy();
+
+    // t = 600ms (0.60Q — STILL inside beat 1!): ossia advances to event 1 (2nd eighth), rhythm advances to event 2 (eighth)!
+    act(() => {
+      useCifraStore.getState().syncFollowTime(600);
+    });
+    expect(screen.queryByTestId('ossia-sync-playhead-0-0')).toBeNull();
+    expect(screen.getByTestId('ossia-sync-playhead-0-1')).toBeTruthy();
+    expect(screen.getByTestId('rhythm-sync-playhead-0-rhy_sync_1-2')).toBeTruthy();
+
+    // t = 1200ms (1.20Q — beat 2): ossia advances to event 2 (quarter), rhythm advances to event 3 (quarter)!
+    act(() => {
+      useCifraStore.getState().syncFollowTime(1200);
+    });
+    expect(screen.getByTestId('ossia-sync-playhead-0-2')).toBeTruthy();
+    expect(screen.getByTestId('rhythm-sync-playhead-0-rhy_sync_1-3')).toBeTruthy();
+
+    // Turning Sync off clears both green playheads cleanly
+    act(() => {
+      useCifraStore.getState().setSyncMode('off');
+    });
+    expect(screen.queryByTestId('ossia-sync-playhead-0-2')).toBeNull();
+    expect(screen.queryByTestId('rhythm-sync-playhead-0-rhy_sync_1-3')).toBeNull();
+  });
+
+  it('toggles "Quebra de página" next to "Quebra de linha" in Inspector and splits the sheet into two pages', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.setCursor({ measureIndex: 3, slotIndex: 0 });
+    });
+
+    const lineBreakBtn = screen.getByRole('button', { name: 'Quebra de linha' });
+    const pageBreakBtn = screen.getByRole('button', { name: 'Quebra de página' });
+    expect(lineBreakBtn).toBeTruthy();
+    expect(pageBreakBtn).toBeTruthy();
+    expect(pageBreakBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(pageBreakBtn.textContent).toContain('Off');
+
+    // Before page break: O Mar Serenou fits on 1 page
+    expect(layoutSongScene(useCifraStore.getState().getActiveSong()).pages.length).toBe(1);
+
+    // Click "Quebra de página" on measure 3 -> activates button and splits into 2 pages!
+    fireEvent.click(pageBreakBtn);
+    expect(pageBreakBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(pageBreakBtn.textContent).toContain('Ativa');
+    const twoPageScene = layoutSongScene(useCifraStore.getState().getActiveSong());
+    expect(twoPageScene.pages.length).toBe(2);
+    expect(twoPageScene.pages[0].measureBoxes.map((mb) => mb.measureIndex)).toEqual([0, 1, 2, 3]);
+    expect(twoPageScene.pages[1].measureBoxes[0].measureIndex).toBe(4);
+
+    // Inserting a measure after measure 3 transfers pageBreakAfter to measure 4
+    act(() => {
+      useCifraStore.getState().insertMeasureAfter(3);
+    });
+    const afterInsert = useCifraStore.getState().getActiveSong();
+    expect(afterInsert.measures[3].pageBreakAfter).toBeUndefined();
+    expect(afterInsert.measures[4].pageBreakAfter).toBe(true);
+
+    // Clicking "Quebra de página" again turns it off -> back to 1 page
+    fireEvent.click(pageBreakBtn);
+    expect(pageBreakBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(layoutSongScene(useCifraStore.getState().getActiveSong()).pages.length).toBe(1);
+  });
+
+  it('supports Visualization Mode zoom via toolbar magnifying glass slider, Ctrl+Scroll, pinch gesture, and bottom-right reset button', () => {
+    render(<App />);
+
+    // Enter Visualization Mode
+    act(() => {
+      const st = useCifraStore.getState();
+      if (!st.focusMode) st.toggleFocusMode();
+    });
+
+    // At 100%, bottom-right reset button is NOT visible
+    expect(useCifraStore.getState().stageZoom).toBe(1);
+    expect(screen.queryByTestId('stage-zoom-reset-btn')).toBeNull();
+
+    // 1. Toolbar magnifying glass button opens popover with slider
+    const zoomBtn = screen.getByTestId('stage-zoom-btn');
+    fireEvent.click(zoomBtn);
+    expect(screen.getByTestId('stage-zoom-popover')).toBeTruthy();
+    const slider = screen.getByLabelText('Slider de zoom da visualização') as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '160' } });
+    expect(useCifraStore.getState().stageZoom).toBe(1.6);
+    expect(screen.getByTestId('stage-zoom-value').textContent).toBe('160%');
+
+    // Bottom-right reset button appears showing 160%
+    const resetBtn = screen.getByTestId('stage-zoom-reset-btn');
+    expect(resetBtn).toBeTruthy();
+    expect(resetBtn.textContent).toContain('160%');
+
+    // Clicking bottom-right reset button returns to 100% WITHOUT toggling fullscreen!
+    fireEvent.click(resetBtn);
+    expect(useCifraStore.getState().stageZoom).toBe(1);
+    expect(screen.queryByTestId('stage-zoom-reset-btn')).toBeNull();
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+
+    // 2. Ctrl + Scroll zooms smoothly in Visualization Mode
+    const sheetArea = screen.getByTestId('stage-sheet-area');
+    const pageEl = screen.getAllByTestId('sheet-page')[0];
+    const wheelEv = new window.WheelEvent('wheel', {
+      deltaY: -100,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(wheelEv, 'ctrlKey', { value: true });
+    act(() => {
+      pageEl.dispatchEvent(wheelEv);
+    });
+    expect(useCifraStore.getState().stageZoom).toBeGreaterThan(1);
+    expect(screen.getByTestId('stage-zoom-reset-btn')).toBeTruthy();
+
+    // Reset back to 100%
+    fireEvent.click(screen.getByTestId('stage-zoom-reset-btn'));
+    expect(useCifraStore.getState().stageZoom).toBe(1);
+
+    // 3. Two-finger pinch gesture on touch screen zooms smoothly
+    const zoomContainer = sheetArea.querySelector('[data-stage-zoom]')!;
+    expect(zoomContainer).toBeTruthy();
+    fireEvent.touchStart(zoomContainer, {
+      touches: [
+        { clientX: 100, clientY: 200 },
+        { clientX: 200, clientY: 200 },
+      ],
+    });
+    fireEvent.touchMove(zoomContainer, {
+      touches: [
+        { clientX: 50, clientY: 200 },
+        { clientX: 250, clientY: 200 },
+      ],
+    });
+    fireEvent.touchEnd(zoomContainer, { touches: [] });
+    expect(useCifraStore.getState().stageZoom).toBe(2);
+    expect(screen.getByTestId('stage-zoom-reset-btn').textContent).toContain('200%');
+
+    // 4. Click-and-drag panning scrolls the zoomed container cleanly without toggling fullscreen
+    const scrollEl = zoomContainer as HTMLElement;
+    scrollEl.scrollLeft = 100;
+    scrollEl.scrollTop = 100;
+    fireEvent.pointerDown(scrollEl, { pointerType: 'mouse', button: 0, clientX: 200, clientY: 200 });
+    fireEvent.pointerMove(window, { pointerType: 'mouse', clientX: 140, clientY: 120 });
+    fireEvent.pointerUp(window, { pointerType: 'mouse', clientX: 140, clientY: 120 });
+    expect(scrollEl.scrollLeft).toBe(160); // 100 - (140 - 200)
+    expect(scrollEl.scrollTop).toBe(180);  // 100 - (120 - 200)
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+
+    // 5. Ctrl+0 (and Cmd+0) resets Visualization Mode zoom back to 100%
+    fireEvent.keyDown(window, { key: '0', code: 'Digit0', ctrlKey: true });
+    expect(useCifraStore.getState().stageZoom).toBe(1);
+    expect(screen.queryByTestId('stage-zoom-reset-btn')).toBeNull();
+
+    // Also verify Cmd+0 resets zoom
+    act(() => {
+      useCifraStore.getState().setStageZoom(1.5);
+    });
+    expect(useCifraStore.getState().stageZoom).toBe(1.5);
+    fireEvent.keyDown(window, { key: '0', code: 'Digit0', metaKey: true });
+    expect(useCifraStore.getState().stageZoom).toBe(1);
+  });
+
+  it('toggles single-page vs all-pages Visualization Mode and turns pages via side click, horizontal drag, and arrow keys', () => {
+    render(<App />);
+
+    // Split O Mar Serenou into 2 pages and enter Visualization Mode
+    act(() => {
+      const st = useCifraStore.getState();
+      st.togglePageBreakAfter(3);
+      if (!st.focusMode) st.toggleFocusMode();
+    });
+
+    // Default mode ('all'): both pages appear simultaneously with bottom-right "1/2" & "2/2" numbers (no floating overlay pill)
+    expect(useSettingsStore.getState().stagePageLayout).toBe('all');
+    expect(screen.getAllByTestId('sheet-page').length).toBe(2);
+    expect(screen.queryByTestId('stage-page-indicator')).toBeNull();
+    const allPageNumbers = screen.getAllByTestId('sheet-page-number');
+    expect(allPageNumbers.map((el) => el.textContent)).toEqual(['1/2', '2/2']);
+    expect(allPageNumbers[0].getAttribute('font-size')).toBe('12.5');
+    expect(allPageNumbers[0].getAttribute('fill')).toBe('#3a3a3a');
+    expect(allPageNumbers[0].getAttribute('text-anchor')).toBe('end');
+
+    // Open unified view-mode popover and select "1 página por vez"
+    const layoutBtn = screen.getByTestId('stage-page-layout-btn');
+    fireEvent.click(layoutBtn);
+    expect(screen.getByTestId('stage-layout-popover')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('stage-layout-opt-single'));
+
+    expect(useSettingsStore.getState().stagePageLayout).toBe('single');
+    expect(screen.getAllByTestId('sheet-page').length).toBe(1);
+    expect(screen.queryByTestId('stage-page-indicator')).toBeNull();
+    expect(screen.getByTestId('sheet-page-number').textContent).toBe('1/2');
+
+    // Mock bounding box on stage-sheet-area so left/center/right clicks resolve deterministically
+    const sheetArea = screen.getByTestId('stage-sheet-area');
+    vi.spyOn(sheetArea, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 800,
+      width: 1000,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Click right side -> advances to page 2 without toggling fullscreen
+    fireEvent.click(sheetArea, { clientX: 850, clientY: 400 });
+    expect(useCifraStore.getState().stageCurrentPage).toBe(1);
+    expect(screen.getByTestId('sheet-page-number').textContent).toBe('2/2');
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+
+    // Click left side -> returns to page 1 without toggling fullscreen
+    fireEvent.click(sheetArea, { clientX: 150, clientY: 400 });
+    expect(useCifraStore.getState().stageCurrentPage).toBe(0);
+    expect(screen.getByTestId('sheet-page-number').textContent).toBe('1/2');
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+
+    // Click center -> toggles fullscreen cleanly
+    fireEvent.click(sheetArea, { clientX: 500, clientY: 400 });
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('true');
+    fireEvent.click(sheetArea, { clientX: 500, clientY: 400 });
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+
+    // Horizontal mouse drag left -> advances to page 2 (staying on same song!)
+    const songIdBeforeDrag = useCifraStore.getState().activeSongId;
+    fireEvent.pointerDown(sheetArea, { pointerType: 'mouse', button: 0, clientX: 620, clientY: 400 });
+    fireEvent.pointerUp(sheetArea, { pointerType: 'mouse', button: 0, clientX: 420, clientY: 400 });
+    expect(useCifraStore.getState().activeSongId).toBe(songIdBeforeDrag);
+    expect(useCifraStore.getState().stageCurrentPage).toBe(1);
+    expect(screen.getByTestId('sheet-page-number').textContent).toBe('2/2');
+
+    // Horizontal mouse drag right -> returns to page 1
+    fireEvent.pointerDown(sheetArea, { pointerType: 'mouse', button: 0, clientX: 420, clientY: 400 });
+    fireEvent.pointerUp(sheetArea, { pointerType: 'mouse', button: 0, clientX: 620, clientY: 400 });
+    expect(useCifraStore.getState().activeSongId).toBe(songIdBeforeDrag);
+    expect(useCifraStore.getState().stageCurrentPage).toBe(0);
+
+    // Keyboard ArrowRight / ArrowLeft turn pages first before stepping songs
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(useCifraStore.getState().activeSongId).toBe(songIdBeforeDrag);
+    expect(useCifraStore.getState().stageCurrentPage).toBe(1);
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(useCifraStore.getState().activeSongId).toBe(songIdBeforeDrag);
+    expect(useCifraStore.getState().stageCurrentPage).toBe(0);
+
+    // Re-open popover and return to "Todas as páginas" showing both pages
+    fireEvent.click(screen.getByTestId('stage-page-layout-btn'));
+    fireEvent.click(screen.getByTestId('stage-layout-opt-all'));
+    expect(useSettingsStore.getState().stagePageLayout).toBe('all');
+    expect(screen.getAllByTestId('sheet-page').length).toBe(2);
+    expect(screen.queryByTestId('stage-page-indicator')).toBeNull();
+  });
+
+  it('supports "Em linha" Visualization Mode with unified 3-mode popover, line settings arrow, guide arrow, and dedicated no-audio Auto-Scroll', () => {
+    render(<App />);
+
+    // Enter Visualization Mode on O Mar Serenou (no audio linked)
+    act(() => {
+      const st = useCifraStore.getState();
+      if (!st.focusMode) st.toggleFocusMode();
+    });
+
+    // Open unified view-mode popover -> select "Em linha" -> open settings via side arrow
+    fireEvent.click(screen.getByTestId('stage-page-layout-btn'));
+    expect(screen.getByTestId('stage-layout-popover')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('stage-layout-opt-line'));
+    expect(useSettingsStore.getState().stagePageLayout).toBe('line');
+
+    // Line strip canvas renders with discreet bottom guide arrow (▲) at 25%
+    expect(screen.getByTestId('stage-line-strip')).toBeTruthy();
+    expect(screen.getByTestId('stage-line-guide-arrow')).toBeTruthy();
+
+    // Open "Em linha" settings using the dedicated side chevron arrow next to "Em linha"
+    expect(screen.queryByTestId('stage-line-settings-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('stage-line-settings-toggle'));
+    expect(screen.getByTestId('stage-line-settings-panel')).toBeTruthy();
+
+    // Toggle repeats: Manter símbolos -> Expandir linear
+    expect(useSettingsStore.getState().stageLineExpandRepeats).toBe(false);
+    fireEvent.click(screen.getByTestId('stage-line-repeats-expand'));
+    expect(useSettingsStore.getState().stageLineExpandRepeats).toBe(true);
+    expect(screen.getByTestId('stage-line-strip').getAttribute('data-expand-repeats')).toBe('true');
+
+    // Toggle scroll speed: Por BPM -> Adaptativo
+    expect(useSettingsStore.getState().stageLineScrollMode).toBe('bpm');
+    fireEvent.click(screen.getByTestId('stage-line-scroll-adaptive'));
+    expect(useSettingsStore.getState().stageLineScrollMode).toBe('adaptive');
+    expect(screen.getByTestId('stage-line-strip').getAttribute('data-scroll-mode')).toBe('adaptive');
+
+    // Toggle 1-bar visual count-in ON
+    fireEvent.click(screen.getByTestId('stage-line-countin-toggle'));
+    expect(useSettingsStore.getState().stageLineCountIn).toBe(true);
+
+    // Toggle guide arrow OFF -> arrow disappears, then back ON -> reappears
+    fireEvent.click(screen.getByTestId('stage-line-guide-toggle'));
+    expect(screen.queryByTestId('stage-line-guide-arrow')).toBeNull();
+    fireEvent.click(screen.getByTestId('stage-line-guide-toggle'));
+    expect(screen.getByTestId('stage-line-guide-arrow')).toBeTruthy();
+
+    // Adjust strip size slider -> bottom-right reset button appears -> Ctrl+0 resets back to 100%
+    const lineZoomSlider = screen.getByLabelText('Tamanho da faixa em linha') as HTMLInputElement;
+    fireEvent.change(lineZoomSlider, { target: { value: '140' } });
+    expect(useSettingsStore.getState().stageLineZoom).toBe(1.4);
+    expect(screen.getByTestId('stage-zoom-reset-btn').textContent).toContain('140%');
+    fireEvent.keyDown(window, { key: '0', code: 'Digit0', ctrlKey: true });
+    expect(useSettingsStore.getState().stageLineZoom).toBe(1);
+    expect(screen.queryByTestId('stage-zoom-reset-btn')).toBeNull();
+
+    // Close popover with Escape (popover closes while remaining in Visualization Mode)
+    fireEvent.click(screen.getByTestId('stage-page-layout-btn'));
+
+    // Dedicated Auto-Scroll button in StageMiniPlayer is enabled even without audio, while audio play is disabled!
+    const audioPlayBtn = screen.getByTestId('stage-audio-play-btn') as HTMLButtonElement;
+    const autoScrollBtn = screen.getByTestId('stage-autoscroll-btn') as HTMLButtonElement;
+    expect(audioPlayBtn.disabled).toBe(true);
+    expect(autoScrollBtn.disabled).toBe(false);
+
+    // Start Auto-Scroll -> activates count-in and runs WITHOUT starting audio
+    fireEvent.click(autoScrollBtn);
+    expect(useCifraStore.getState().stageAutoScrollActive).toBe(true);
+    expect(useCifraStore.getState().audioRuntime.isPlaying).toBe(false);
+    expect(screen.getByTestId('stage-line-countin')).toBeTruthy();
+
+    // Dragging the horizontal strip moves freely WITHOUT stopping Auto-Scroll and WITHOUT toggling fullscreen
+    const lineStrip = screen.getByTestId('stage-line-strip');
+    fireEvent.pointerDown(lineStrip, { pointerType: 'mouse', button: 0, clientX: 500, clientY: 300 });
+    fireEvent.pointerMove(window, { pointerType: 'mouse', clientX: 300, clientY: 300 });
+    fireEvent.pointerUp(window, { pointerType: 'mouse', clientX: 300, clientY: 300 });
+    expect(useCifraStore.getState().stageAutoScrollActive).toBe(true);
+    expect(useCifraStore.getState().stageAutoScrollBeat).toBeGreaterThan(0);
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+
+    // Stop Auto-Scroll cleanly
+    fireEvent.click(autoScrollBtn);
+    expect(useCifraStore.getState().stageAutoScrollActive).toBe(false);
+  });
+
+  it('locks strip while peeking during audio play, leaves guide arrow on real music position, and waits 500ms after release before returning', () => {
+    // Capture rAF callbacks deterministically so we can test frame-by-frame timing!
+    let nowMs = 1000;
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    let rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    let nextRafId = 1;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, cb });
+      return id;
+    });
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+      rafQueue = rafQueue.filter((item) => item.id !== id);
+    });
+    const flushFrame = (targetMs: number) => {
+      nowMs = targetMs;
+      const batch = rafQueue;
+      rafQueue = [];
+      for (const item of batch) {
+        item.cb(targetMs);
+      }
+    };
+
+    try {
+      render(<App />);
+
+      // Enter Visualization Mode in "Em linha" with audio playing (BPM-driven since no real audio element)
+      act(() => {
+        useSettingsStore.getState().setStagePageLayout('line');
+        const st = useCifraStore.getState();
+        if (!st.focusMode) st.toggleFocusMode();
+        st.updateAudioRuntime({ isPlaying: true, currentTimeMs: 0, durationMs: 60000 });
+      });
+
+      const lineStrip = screen.getByTestId('stage-line-strip');
+      const trackEl = screen.getByTestId('stage-line-track');
+      const arrowEl = screen.getByTestId('stage-line-guide-arrow');
+
+      const parseTx = () => {
+        const m = trackEl.style.transform.match(/translate3d\((-?[\d.]+)px/);
+        return m ? parseFloat(m[1]) : NaN;
+      };
+      const parseArrowLeft = () => parseFloat(arrowEl.style.left);
+
+      // Baseline at 25% of 960px = 240px
+      flushFrame(1000);
+      expect(parseArrowLeft()).toBeCloseTo(240, 1);
+
+      // Start peeking ahead by dragging left (-180px) while holding mouse down
+      fireEvent.pointerDown(lineStrip, { pointerType: 'mouse', button: 0, clientX: 500, clientY: 300 });
+      fireEvent.pointerMove(window, { pointerType: 'mouse', clientX: 320, clientY: 300 });
+      const lockedTx = parseTx();
+      const arrowLeftRightAfterDrag = parseArrowLeft();
+      // Arrow immediately stays behind (left of 240px) showing where the real music is!
+      expect(arrowLeftRightAfterDrag).toBeLessThan(100);
+
+      // Advance audio playback by 400ms while STILL HOLDING ->
+      // 1. Strip stays COMPLETELY FIXED at lockedTx (no auto-scroll drift!)
+      // 2. Guide arrow moves right underneath the stationary strip tracking the real live music!
+      flushFrame(1100);
+      flushFrame(1200);
+      flushFrame(1300);
+      flushFrame(1400);
+      expect(parseTx()).toBeCloseTo(lockedTx, 1);
+      expect(parseArrowLeft()).toBeGreaterThan(arrowLeftRightAfterDrag);
+      expect(parseArrowLeft()).toBeLessThan(240);
+
+      // Release at t=1400ms -> must WAIT 500ms (until t=1900ms) while staying fixed at lockedTx!
+      fireEvent.pointerUp(window, { pointerType: 'mouse', clientX: 320, clientY: 300 });
+      flushFrame(1600); // +200ms after release: still locked!
+      expect(parseTx()).toBeCloseTo(lockedTx, 1);
+      flushFrame(1850); // +450ms after release: still locked!
+      expect(parseTx()).toBeCloseTo(lockedTx, 1);
+
+      // At t=1910ms (> 500ms after release): transitions to returning; by t=2200ms (> +250ms glide):
+      // returns cleanly to real live audio position and guide arrow returns to 240px (25%)!
+      flushFrame(1910);
+      flushFrame(2050);
+      flushFrame(2200);
+      expect(parseArrowLeft()).toBeCloseTo(240, 1);
+      expect(parseTx()).not.toBeCloseTo(lockedTx, 0);
+    } finally {
+      perfSpy.mockRestore();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  it('keeps Visualization Mode popovers scrollable/centered on mobile and uses width-aware scaling in "Em linha" on narrow smartphone viewports', () => {
+    render(<App />);
+
+    act(() => {
+      const st = useCifraStore.getState();
+      if (!st.focusMode) st.toggleFocusMode();
+    });
+
+    // Open unified view-mode popover & verify responsive centering + vertical scrolling + touch-friendly arrow
+    fireEvent.click(screen.getByTestId('stage-page-layout-btn'));
+    const layoutPop = screen.getByTestId('stage-layout-popover');
+    expect(layoutPop.className).toContain('inset-x-0');
+    expect(layoutPop.className).toContain('overflow-y-auto');
+    expect(screen.getByTestId('stage-line-settings-toggle').className).toContain('[@media(hover:none)]:w-11');
+
+    // Switch to "Em linha"
+    fireEvent.click(screen.getByTestId('stage-layout-opt-line'));
+
+    // Mini-player renders compact "Auto" label for mobile + full-width slider row wrapper
+    const autoBtn = screen.getByTestId('stage-autoscroll-btn');
+    expect(autoBtn.textContent).toContain('Auto');
+
+    // Measure strip track width at default desktop viewport (960x600) vs narrow smartphone portrait (375x600)
+    const stripEl = screen.getByTestId('stage-line-strip');
+    const trackEl = screen.getByTestId('stage-line-track');
+    const desktopTrackW = parseFloat(trackEl.style.width);
+
+    vi.spyOn(stripEl, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 375,
+      bottom: 600,
+      width: 375,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    // On a 375px portrait phone, width-aware scaling keeps bars comfortably readable (~2 bars ahead instead of overflowing 1 bar)
+    const phoneTrackW = parseFloat(trackEl.style.width);
+    expect(phoneTrackW).toBeLessThan(desktopTrackW * 0.7);
+
+    // Smart initial default layout: 'single' on narrow portrait smartphones (< 640px), 'all' on tablet/desktop (>= 640px)
+    expect(getDefaultStagePageLayout(375)).toBe('single');
+    expect(getDefaultStagePageLayout(430)).toBe('single');
+    expect(getDefaultStagePageLayout(768)).toBe('all');
+    expect(getDefaultStagePageLayout(1280)).toBe('all');
   });
 });

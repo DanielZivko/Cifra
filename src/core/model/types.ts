@@ -132,6 +132,8 @@ export interface Measure {
   spaceAbove?: 1 | 2 | 3;
   /** Optional explicit line break after this measure */
   lineBreakAfter?: boolean;
+  /** Optional explicit page break after this measure (also ends the current system row) */
+  pageBreakAfter?: boolean;
   slots: BeatSlot[];
   annotations: TextAnnotation[];
   /** Optional tablature-style rhythmic notation (stems + beams, no noteheads) above or below the measure */
@@ -201,6 +203,8 @@ export interface SongDocument {
   meta: SongMeta;
   measures: Measure[];
   audio?: AudioLinkConfig;
+  /** Pattern suggestion keys/IDs explicitly dismissed by the user for this song */
+  dismissedSuggestionIds?: string[];
   createdAt: number;
   updatedAt: number;
 }

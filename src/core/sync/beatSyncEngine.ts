@@ -1,6 +1,11 @@
 import type { BeatSyncMap, Measure, SongDocument, TimeSignature } from '../model/types';
 import { getEffectiveTimeSignature } from '../model/defaults';
 import { unrollForm } from '../patterns/formUnroller';
+import {
+  effectiveEventQuarterBeats,
+  measureCapacityInQuarterBeats,
+} from '../render/rhythmRenderer';
+import { staffEventQuarterBeats } from '../staff/staffEngine';
 
 export interface ActiveSyncPosition {
   unrolledIndex: number;
@@ -9,6 +14,8 @@ export interface ActiveSyncPosition {
   beatNumber: number; // 1-based
   tapIndex: number;
   progressInBeat: number; // 0..1
+  /** 0-based position inside the measure expressed in quarter-note beats (accurate for 4/4, 3/4, 2/4, 6/8, 2/2, etc.) */
+  beatOffsetQ: number;
 }
 
 export function createEmptySyncMap(
@@ -174,6 +181,10 @@ export function getActiveSyncPosition(
     }
   }
 
+  const effTs = getEffectiveTimeSignature(measures, timeSignature, measureIndex);
+  const beatUnitQ = 4 / Math.max(1, effTs.beatType || 4);
+  const beatOffsetQ = (beatNumber - 1 + progressInBeat) * beatUnitQ;
+
   return {
     unrolledIndex,
     measureIndex,
@@ -181,7 +192,83 @@ export function getActiveSyncPosition(
     beatNumber,
     tapIndex,
     progressInBeat,
+    beatOffsetQ,
   };
+}
+
+/**
+ * Finds the index of the rhythmic or staff event whose interval [startQ, startQ + durQ)
+ * contains `beatOffsetQ`. Returns -1 when playback is outside all written events.
+ */
+export function findActiveTimedEventIndex(
+  events: ReadonlyArray<{ startQ: number; durQ: number }>,
+  beatOffsetQ: number,
+): number {
+  const EPS = 1e-4;
+  for (let i = 0; i < events.length; i += 1) {
+    const start = events[i].startQ;
+    const end = start + Math.max(0, events[i].durQ);
+    if (beatOffsetQ >= start - EPS && beatOffsetQ < end - EPS) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Computes a lightweight signature of the currently active sub-beat ossia note and
+ * rhythm-convention event(s) for `pos`. Returns '' on chord-only measures so `syncFollowTime`
+ * avoids any unnecessary sub-beat React state updates when no staff or rhythm notation is present.
+ */
+export function getActiveSubBeatSignature(
+  measures: Measure[],
+  timeSignature: TimeSignature,
+  pos: ActiveSyncPosition | null,
+): string {
+  if (!pos) return '';
+  const m = measures[pos.measureIndex];
+  if (!m) return '';
+  const hasOssia = Boolean(m.ossia && m.ossia.events.length > 0);
+  const hasRhythm = Boolean(m.rhythmAnnotations && m.rhythmAnnotations.length > 0);
+  if (!hasOssia && !hasRhythm) return '';
+
+  const effTs = getEffectiveTimeSignature(measures, timeSignature, pos.measureIndex);
+  const capacityQ = measureCapacityInQuarterBeats(effTs);
+  const parts: string[] = [];
+
+  if (hasOssia && m.ossia) {
+    let cursorQ = Math.max(0, Math.min(capacityQ - 0.25, m.ossia.startBeatOffset ?? 0));
+    let activeIdx = -1;
+    for (let i = 0; i < m.ossia.events.length; i += 1) {
+      const durQ = staffEventQuarterBeats(m.ossia.events[i], capacityQ);
+      if (pos.beatOffsetQ >= cursorQ - 1e-4 && pos.beatOffsetQ < cursorQ + durQ - 1e-4) {
+        activeIdx = i;
+        break;
+      }
+      cursorQ += durQ;
+    }
+    parts.push(`o:${activeIdx}`);
+  }
+
+  if (hasRhythm && m.rhythmAnnotations) {
+    for (let r = 0; r < m.rhythmAnnotations.length; r += 1) {
+      const rhy = m.rhythmAnnotations[r];
+      let cursorQ = Math.max(0, rhy.startBeatOffset ?? 0);
+      let activeIdx = -1;
+      for (let i = 0; i < rhy.events.length; i += 1) {
+        const ev = rhy.events[i];
+        const durQ = effectiveEventQuarterBeats(ev.duration, ev.dotted, capacityQ);
+        if (pos.beatOffsetQ >= cursorQ - 1e-4 && pos.beatOffsetQ < cursorQ + durQ - 1e-4) {
+          activeIdx = i;
+          break;
+        }
+        cursorQ += durQ;
+      }
+      parts.push(`r${r}:${activeIdx}`);
+    }
+  }
+
+  return parts.join('|');
 }
 
 /**

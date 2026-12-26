@@ -6,6 +6,8 @@ import {
   createEmptySyncMap,
   estimateBpm,
   estimateTotalMeasuresFromFirstTwoCheckpoints,
+  findActiveTimedEventIndex,
+  getActiveSubBeatSignature,
   getActiveSyncPosition,
   getAudioTimeForPosition,
   getAudioTimeForUnrolledPosition,
@@ -371,5 +373,68 @@ describe('beatSyncEngine', () => {
 
     const res2 = autoCompleteSyncMap(res.nextMap, 15200, 4);
     expect(res2).toEqual({ ok: false, reason: 'already-complete' });
+  });
+
+  it('computes quarter-note beatOffsetQ and sub-beat signatures accurately across 4/4 triplets, 6/8, and rhythm conventions', () => {
+    const ts44 = { beats: 4, beatType: 4 };
+    const ts68 = { beats: 6, beatType: 8 };
+    const m44 = makeMeasure(['C'], ts44, {
+      ossia: {
+        clef: 'treble',
+        keySignatureMode: 'none',
+        events: [
+          { id: 't1', duration: 'eighth', tuplet: 3, pitches: [{ step: 'C', alter: 0, octave: 4 }] },
+          { id: 't2', duration: 'eighth', tuplet: 3, pitches: [{ step: 'D', alter: 0, octave: 4 }] },
+          { id: 't3', duration: 'eighth', tuplet: 3, pitches: [{ step: 'E', alter: 0, octave: 4 }] },
+          { id: 'q2', duration: 'quarter', pitches: [{ step: 'G', alter: 0, octave: 4 }] },
+        ],
+      },
+      rhythmAnnotations: [
+        {
+          id: 'r1',
+          position: 'below',
+          startBeatOffset: 1,
+          events: [
+            { id: 're1', duration: 'eighth' },
+            { id: 're2', duration: 'eighth' },
+          ],
+        },
+      ],
+    });
+    const map44 = {
+      mode: 'per-beat' as const,
+      anchorUnrolledIndex: 0,
+      anchorBeat: 1,
+      latencyOffsetMs: 0,
+      timestampsMs: [0, 1000, 2000, 3000],
+    };
+
+    // Beat 1 triplets: [0..333ms), [333..667ms), [667..1000ms); rhythm starts at beat 2 (1000ms)
+    const p0 = getActiveSyncPosition([m44], ts44, map44, 100)!;
+    const p1 = getActiveSyncPosition([m44], ts44, map44, 400)!;
+    const p2 = getActiveSyncPosition([m44], ts44, map44, 750)!;
+    const p3 = getActiveSyncPosition([m44], ts44, map44, 1100)!;
+    const p4 = getActiveSyncPosition([m44], ts44, map44, 1600)!;
+
+    expect(p0.beatOffsetQ).toBeCloseTo(0.1, 3);
+    expect(getActiveSubBeatSignature([m44], ts44, p0)).toBe('o:0|r0:-1');
+    expect(getActiveSubBeatSignature([m44], ts44, p1)).toBe('o:1|r0:-1');
+    expect(getActiveSubBeatSignature([m44], ts44, p2)).toBe('o:2|r0:-1');
+    expect(getActiveSubBeatSignature([m44], ts44, p3)).toBe('o:3|r0:0');
+    expect(getActiveSubBeatSignature([m44], ts44, p4)).toBe('o:3|r0:1');
+
+    // 6/8 meter: each beat is 0.5 quarter-note beats -> beat 2 progress 0.5 = 0.75Q
+    const m68 = makeMeasure(['Am'], ts68);
+    const map68 = {
+      mode: 'per-beat' as const,
+      anchorUnrolledIndex: 0,
+      anchorBeat: 1,
+      latencyOffsetMs: 0,
+      timestampsMs: [0, 500, 1000, 1500, 2000, 2500],
+    };
+    const p68 = getActiveSyncPosition([m68], ts68, map68, 750)!;
+    expect(p68.beatNumber).toBe(2);
+    expect(p68.beatOffsetQ).toBeCloseTo(0.75, 3);
+    expect(findActiveTimedEventIndex([{ startQ: 0, durQ: 0.5 }, { startQ: 0.5, durQ: 0.5 }], p68.beatOffsetQ)).toBe(1);
   });
 });

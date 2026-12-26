@@ -6,6 +6,7 @@ import {
   MoreHorizontal,
   RefreshCw,
   Search,
+  SeparatorHorizontal,
   ShieldCheck,
   Sparkles,
   Type,
@@ -102,7 +103,10 @@ export const PatternCompactorModal: React.FC = () => {
   const open = useCifraStore((s) => s.patternModalOpen);
   const setOpen = useCifraStore((s) => s.setPatternModalOpen);
   const liveSuggestions = useCifraStore((s) => s.liveSuggestions);
+  const dismissedSuggestionIds = useCifraStore((s) => s.dismissedSuggestionIds);
   const applySuggestion = useCifraStore((s) => s.applySuggestion);
+  const dismissSuggestion = useCifraStore((s) => s.dismissSuggestion);
+  const restoreDismissedSuggestions = useCifraStore((s) => s.restoreDismissedSuggestions);
   const runAutoCompact = useCifraStore((s) => s.runAutoCompact);
 
   const [opts, setOpts] = useState({
@@ -159,17 +163,47 @@ export const PatternCompactorModal: React.FC = () => {
                   <div className="font-semibold text-amber-300">{s.title}</div>
                   <div className="text-[11px] text-neutral-400">{s.description}</div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => applySuggestion(s)}
-                  className="shrink-0 rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-neutral-950 hover:bg-amber-300"
-                >
-                  Aplicar
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => applySuggestion(s)}
+                    className="rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-neutral-950 hover:bg-amber-300"
+                  >
+                    Aplicar
+                  </button>
+                  <button
+                    type="button"
+                    title="Ignorar sugestão"
+                    aria-label={`Ignorar sugestão no modal: ${s.title}`}
+                    onClick={() => dismissSuggestion(s.id)}
+                    className="rounded-lg p-1 text-neutral-400 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             ))
           )}
         </div>
+
+        {dismissedSuggestionIds.length > 0 && (
+          <div className="mb-3 flex items-center justify-between gap-2 rounded-xl bg-[#272727]/80 px-3 py-2 text-[11px] text-neutral-400">
+            <span>
+              {dismissedSuggestionIds.length}{' '}
+              {dismissedSuggestionIds.length === 1
+                ? 'sugestão ignorada'
+                : 'sugestões ignoradas'}{' '}
+              nesta cifra
+            </span>
+            <button
+              type="button"
+              onClick={restoreDismissedSuggestions}
+              className="rounded-md bg-white/10 px-2 py-0.5 font-medium text-amber-300 hover:bg-white/20 transition cursor-pointer"
+            >
+              Restaurar
+            </button>
+          </div>
+        )}
 
         {/* One-click Auto-compact toggles */}
         <div className="mb-4 grid grid-cols-2 gap-2 rounded-xl bg-[#272727] p-3 text-xs">
@@ -451,6 +485,7 @@ export const MobileChordBar: React.FC = () => {
   const triggerSectionMarker = useCifraStore((s) => s.triggerSectionMarker);
   const setRowSpaceAbove = useCifraStore((s) => s.setRowSpaceAbove);
   const toggleLineBreakAfter = useCifraStore((s) => s.toggleLineBreakAfter);
+  const togglePageBreakAfter = useCifraStore((s) => s.togglePageBreakAfter);
   const startInlineTextEdit = useCifraStore((s) => s.startInlineTextEdit);
 
   const [openPopover, setOpenPopover] = useState<'ext' | 'other' | null>(null);
@@ -716,6 +751,18 @@ export const MobileChordBar: React.FC = () => {
                 className={popBtnCls}
               >
                 <CornerDownLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="Quebra de página"
+                title="Quebra de página"
+                onClick={() => {
+                  togglePageBreakAfter(mIdx);
+                  setOpenPopover(null);
+                }}
+                className={popBtnCls}
+              >
+                <SeparatorHorizontal className="h-4 w-4" />
               </button>
               {([1, 2] as const).map((lvl) => (
                 <button

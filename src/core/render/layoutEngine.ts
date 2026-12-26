@@ -54,6 +54,11 @@ import { isSamePitch, pitchToStaffOffset, resolveOssiaKeySignature } from '../st
 const BLACK = '#111111';
 const MUTED = '#3a3a3a';
 
+/** Repeat-count ("3x", "4x", etc.) snug anchoring next to the repeat-end (:}) wings */
+const REPEAT_COUNT_RIGHT_INSET = 8.5;
+const REPEAT_COUNT_ABOVE_Y_OFFSET = 1.5;
+const REPEAT_COUNT_BELOW_TOP_GAP = 0.6;
+
 interface SystemRow {
   measureIndices: number[];
   widths: number[];
@@ -674,7 +679,7 @@ function groupIntoSystems(song: SongDocument, gridWidth: number): {
     currentWidths.push(desiredW);
     currentTotalW += desiredW;
 
-    if (m.lineBreakAfter === true) {
+    if (m.lineBreakAfter === true || m.pageBreakAfter === true) {
       flushRow();
     }
   }
@@ -823,6 +828,8 @@ function wrapTextToWidth(
 export interface LayoutSceneOptions {
   /** Measures with index >= this value are emitted into `page.ghostPrimitives` (50% opacity) */
   ghostFromMeasureIndex?: number;
+  /** Renders the entire song as a single continuous horizontal strip (for Stage "Em linha" teleprompter mode) */
+  singleLineStrip?: boolean;
 }
 
 /**
@@ -852,6 +859,7 @@ export function layoutSongScene(
 ): RenderScene {
   const { meta, measures } = song;
   const ghostFromIdx = options?.ghostFromMeasureIndex;
+  const isSingleLineStrip = options?.singleLineStrip === true;
 
   const marginLeft = 24;
   const marginRight = 22;
@@ -859,9 +867,38 @@ export function layoutSongScene(
   const marginBottom = 24;
   const contentWidth = PAGE_WIDTH - marginLeft - marginRight;
   const gridLeft = marginLeft + 16;
-  const gridWidth = contentWidth - 16;
+  const standardGridWidth = contentWidth - 16;
 
-  const { rows, nominalBarWidth } = groupIntoSystems(song, gridWidth);
+  let rows: SystemRow[];
+  let nominalBarWidth: number;
+  let effectivePageWidth = PAGE_WIDTH;
+  let gridWidth = standardGridWidth;
+
+  if (isSingleLineStrip) {
+    const maxCols = Math.max(2, Math.min(8, meta.barsPerSystem || 4));
+    const globalScale = Math.max(0.55, Math.min(1.8, meta.measureWidthScale ?? 1.0));
+    nominalBarWidth = (standardGridWidth / Math.min(4, maxCols)) * globalScale;
+    const measureIndices: number[] = [];
+    const widths: number[] = [];
+    let totalW = 0;
+    for (let i = 0; i < measures.length; i++) {
+      const m = measures[i];
+      const desiredW = Math.max(
+        68,
+        nominalBarWidth * Math.max(0.5, Math.min(4.5, m.widthScale ?? 1.0)),
+      );
+      measureIndices.push(i);
+      widths.push(desiredW);
+      totalW += desiredW;
+    }
+    rows = measureIndices.length > 0 ? [{ measureIndices, widths }] : [];
+    gridWidth = Math.max(standardGridWidth, totalW);
+    effectivePageWidth = Math.ceil(gridLeft + gridWidth + marginRight);
+  } else {
+    const grouped = groupIntoSystems(song, standardGridWidth);
+    rows = grouped.rows;
+    nominalBarWidth = grouped.nominalBarWidth;
+  }
 
   // Precompute Page 0 header layout so title always has priority and long composer/arranger
   // names wrap cleanly without ever colliding with the title or the first musical system!
@@ -977,8 +1014,8 @@ export function layoutSongScene(
   // Taller iReal Pro measures with clean mobile-legible inter-row breathing room!
   // Users can add intentional vertical breathing space above any row via ↓ / ↓↓ / ↓↓↓.
   const totalRows = Math.max(1, rows.length);
-  const barHeight = totalRows <= 8 ? 50 : totalRows <= 11 ? 45 : 40;
-  const baseTopPad = totalRows <= 10 ? 27 : 23; // clean room for larger mobile-legible symbols & text
+  const barHeight = isSingleLineStrip ? 50 : totalRows <= 8 ? 50 : totalRows <= 11 ? 45 : 40;
+  const baseTopPad = isSingleLineStrip ? 27 : totalRows <= 10 ? 27 : 23; // clean room for larger mobile-legible symbols & text
   const baseRowHeight = barHeight + baseTopPad;
 
   const extraSpacePt = (level: number): number => {
@@ -1073,29 +1110,41 @@ export function layoutSongScene(
   const songKeyLabel = getSongWrittenKey(song).label;
 
   const pagedRows: Array<Array<{ row: SystemRow; extraAbove: number }>> = [];
-  let currPageRows: Array<{ row: SystemRow; extraAbove: number }> = [];
-  let accH = 0;
+  if (isSingleLineStrip) {
+    pagedRows.push(rows.map((row) => ({ row, extraAbove: rowExtraAbove(row, undefined) })));
+  } else {
+    let currPageRows: Array<{ row: SystemRow; extraAbove: number }> = [];
+    let accH = 0;
 
-  for (let rowIdx = 0; rowIdx < rows.length; rowIdx += 1) {
-    const row = rows[rowIdx];
-    const limit = pagedRows.length === 0 ? usableFirstPageH : usableNextPageH;
-    const prevRowOnPage = currPageRows.length > 0 ? currPageRows[currPageRows.length - 1].row : undefined;
-    const extraAbove = rowExtraAbove(row, prevRowOnPage);
-    const neededH = baseRowHeight + extraAbove;
-    if (currPageRows.length > 0 && accH + neededH > limit) {
-      pagedRows.push(currPageRows);
-      currPageRows = [];
-      accH = 0;
-      const firstOnNewPageExtra = rowExtraAbove(row, undefined);
-      currPageRows.push({ row, extraAbove: firstOnNewPageExtra });
-      accH += baseRowHeight + firstOnNewPageExtra;
-      continue;
+    for (let rowIdx = 0; rowIdx < rows.length; rowIdx += 1) {
+      const row = rows[rowIdx];
+      const limit = pagedRows.length === 0 ? usableFirstPageH : usableNextPageH;
+      const prevRowOnPage =
+        currPageRows.length > 0 ? currPageRows[currPageRows.length - 1].row : undefined;
+      const extraAbove = rowExtraAbove(row, prevRowOnPage);
+      const neededH = baseRowHeight + extraAbove;
+      if (currPageRows.length > 0 && accH + neededH > limit) {
+        pagedRows.push(currPageRows);
+        currPageRows = [];
+        accH = 0;
+        const firstOnNewPageExtra = rowExtraAbove(row, undefined);
+        currPageRows.push({ row, extraAbove: firstOnNewPageExtra });
+        accH += baseRowHeight + firstOnNewPageExtra;
+        continue;
+      }
+      currPageRows.push({ row, extraAbove });
+      accH += neededH;
+
+      const lastMeasureInRow = measures[row.measureIndices[row.measureIndices.length - 1]];
+      if (lastMeasureInRow?.pageBreakAfter === true && rowIdx < rows.length - 1) {
+        pagedRows.push(currPageRows);
+        currPageRows = [];
+        accH = 0;
+      }
     }
-    currPageRows.push({ row, extraAbove });
-    accH += neededH;
-  }
-  if (currPageRows.length > 0 || pagedRows.length === 0) {
-    pagedRows.push(currPageRows);
+    if (currPageRows.length > 0 || pagedRows.length === 0) {
+      pagedRows.push(currPageRows);
+    }
   }
 
   const pages: RenderPage[] = [];
@@ -1129,7 +1178,7 @@ export function layoutSongScene(
       type: 'rect',
       x: 0,
       y: 0,
-      width: PAGE_WIDTH,
+      width: effectivePageWidth,
       height: PAGE_HEIGHT,
       fill: '#ffffff',
     });
@@ -1257,6 +1306,7 @@ export function layoutSongScene(
         ann: NonNullable<Measure['annotations']>[number];
         m: Measure;
         mIdx: number;
+        barRightX: number;
         innerX: number;
         innerW: number;
         slotCount: number;
@@ -1420,19 +1470,21 @@ export function layoutSongScene(
           const repLabel = `${m.repeatCount}x`;
           const repFs = 16.5;
           const repW = estimateTextWidth(repLabel, repFs, 'uiSemiBold');
+          const repRightX = barRightX - REPEAT_COUNT_RIGHT_INSET;
+          const repY = m.ossia ? aboveTopY - 2.0 : barTopY + REPEAT_COUNT_ABOVE_Y_OFFSET;
           const repBox = {
-            x1: barRightX - 2 - repW,
-            x2: barRightX - 1,
-            y1: aboveTopY - 18.5,
-            y2: aboveTopY - 2,
+            x1: repRightX - repW,
+            x2: repRightX,
+            y1: repY - repFs * 0.72,
+            y2: repY + 1.5,
           };
           rowVoltaObstacles.push(repBox);
           rowAboveFixedObstacles.push(repBox);
           addFormHighlight(
             repBox.x1,
-            repBox.y1 + 2.5,
-            repBox.x2 - repBox.x1,
-            repBox.y2 - repBox.y1 - 2.5,
+            repY - repFs * 0.85,
+            repW,
+            repFs * 0.98,
             'text',
             'voltasAndCounts',
             mIdx * 17 + 3,
@@ -1440,8 +1492,8 @@ export function layoutSongScene(
           primitives.push(
             {
               type: 'text',
-              x: barRightX - 2,
-              y: aboveTopY - 3,
+              x: repRightX,
+              y: repY,
               text: repLabel,
               font: 'uiSemiBold',
               fontSize: repFs,
@@ -1881,35 +1933,49 @@ export function layoutSongScene(
         // on the row are laid out so wide text cleanly dodges neighboring bars' symbols & secondary chords!
         const annBoxes: AnnotationHitBox[] = [];
         let aboveAnnCount = 0;
+        let aboveRepeatAnnCount = 0;
         let belowAnnCount = 0;
         if (m.annotations && m.annotations.length > 0) {
           const baseAnnFontSize = 16.5;
+          const belowRegularAnns: NonNullable<Measure['annotations']> = [];
+          const belowRepeatAnns: NonNullable<Measure['annotations']> = [];
+
           m.annotations.forEach((ann) => {
             const isBelow = ann.position === 'below';
+            const isRepeatCountAnn =
+              m.rightBarline === 'repeat-end' &&
+              parseNavJumpText(ann.text) === null &&
+              parseRepeatCountText(ann.text) !== null;
             if (!isBelow) {
               deferredAboveAnns.push({
                 ann,
                 m,
                 mIdx,
+                barRightX,
                 innerX,
                 innerW,
                 slotCount,
                 aboveSymbolClearX,
                 hasSecChords,
-                stackIdx: aboveAnnCount++,
+                stackIdx: isRepeatCountAnn ? aboveRepeatAnnCount++ : aboveAnnCount++,
                 annBoxes,
               });
               return;
             }
+            if (isRepeatCountAnn) {
+              belowRepeatAnns.push(ann);
+            } else {
+              belowRegularAnns.push(ann);
+            }
+          });
+
+          const placedBelowBoxes: Array<{ x1: number; x2: number; y1: number; y2: number }> = [];
+          const orderedBelowAnns = [...belowRegularAnns, ...belowRepeatAnns];
+
+          orderedBelowAnns.forEach((ann) => {
             const annFontSize = ann.fontScale
               ? Math.max(10.5, Math.min(18, baseAnnFontSize * ann.fontScale))
               : baseAnnFontSize;
-            const stackIdx = belowAnnCount++;
-            const annY = barBottomY + 17.5 + stackIdx * 17.5;
-            const rawAnnX =
-              ann.beat && slotCount > 1
-                ? innerX + ((Math.min(slotCount, Math.max(1, ann.beat)) - 1) / slotCount) * innerW
-                : innerX;
             const navParsed = parseNavJumpText(ann.text);
             const repParsed =
               !navParsed && m.rightBarline === 'repeat-end'
@@ -1924,14 +1990,54 @@ export function layoutSongScene(
                 estimateTextWidth(trailPart, annFontSize, 'uiMedium')
               : estimateTextWidth(ann.text, annFontSize, 'uiMedium');
 
-            const clampedToRight = rawAnnX + textW > gridRight;
-            const leftEdgeX = clampedToRight
-              ? Math.max(gridLeft, gridRight - textW)
-              : rawAnnX;
-            const fitsWithinRow = textW <= gridRight - gridLeft;
-            const textDrawX = clampedToRight && fitsWithinRow ? gridRight : leftEdgeX;
-            const textAlign: 'left' | 'right' =
-              clampedToRight && fitsWithinRow ? 'right' : 'left';
+            let annY: number;
+            let leftEdgeX: number;
+            let textDrawX: number;
+            let textAlign: 'left' | 'right';
+
+            if (repParsed) {
+              const repeatAnchorRightX = barRightX - REPEAT_COUNT_RIGHT_INSET;
+              const fitsRightAligned = repeatAnchorRightX - textW >= gridLeft;
+              leftEdgeX = Math.max(gridLeft, repeatAnchorRightX - textW);
+              textDrawX = fitsRightAligned ? repeatAnchorRightX : leftEdgeX;
+              textAlign = fitsRightAligned ? 'right' : 'left';
+              annY = barBottomY + annFontSize * 0.72 + REPEAT_COUNT_BELOW_TOP_GAP;
+              let bumps = 0;
+              while (
+                bumps < 4 &&
+                placedBelowBoxes.some(
+                  (b) =>
+                    b.x1 < leftEdgeX + textW + 2 &&
+                    b.x2 > leftEdgeX - 2 &&
+                    b.y1 < annY + 1.5 &&
+                    b.y2 > annY - annFontSize * 0.85,
+                )
+              ) {
+                annY += 17.5;
+                bumps += 1;
+              }
+            } else {
+              const stackIdx = belowAnnCount++;
+              annY = barBottomY + 17.5 + stackIdx * 17.5;
+              const rawAnnX =
+                ann.beat && slotCount > 1
+                  ? innerX + ((Math.min(slotCount, Math.max(1, ann.beat)) - 1) / slotCount) * innerW
+                  : innerX;
+              const clampedToRight = rawAnnX + textW > gridRight;
+              leftEdgeX = clampedToRight
+                ? Math.max(gridLeft, gridRight - textW)
+                : rawAnnX;
+              const fitsWithinRow = textW <= gridRight - gridLeft;
+              textDrawX = clampedToRight && fitsWithinRow ? gridRight : leftEdgeX;
+              textAlign = clampedToRight && fitsWithinRow ? 'right' : 'left';
+            }
+
+            placedBelowBoxes.push({
+              x1: leftEdgeX,
+              x2: leftEdgeX + textW,
+              y1: annY - annFontSize * 0.85,
+              y2: annY + 1.5,
+            });
             const w = Math.max(28, textW + 5);
 
             if (directive && trailPart.trim().length > 0) {
@@ -2004,9 +2110,9 @@ export function layoutSongScene(
               annotationId: ann.id,
               measureIndex: mIdx,
               x: leftEdgeX - 2,
-              y: annY - 16,
+              y: repParsed ? Math.max(barBottomY - 1, annY - 14.5) : annY - 16,
               width: w,
-              height: 19,
+              height: repParsed ? 17.5 : 19,
               position: ann.position,
               text: ann.text,
             });
@@ -2118,6 +2224,7 @@ export function layoutSongScene(
               width: box.width + 3,
               height: box.height + 3,
               position: rhy.position,
+              events: box.events,
             });
           });
         }
@@ -2293,17 +2400,22 @@ export function layoutSongScene(
           );
 
         for (const item of deferredAboveAnns) {
-          const { ann, m, mIdx, innerX, innerW, slotCount, aboveSymbolClearX, hasSecChords, stackIdx, annBoxes } =
-            item;
+          const {
+            ann,
+            m,
+            mIdx,
+            barRightX,
+            innerX,
+            innerW,
+            slotCount,
+            aboveSymbolClearX,
+            hasSecChords,
+            stackIdx,
+            annBoxes,
+          } = item;
           const annFontSize = ann.fontScale
             ? Math.max(10.5, Math.min(18, baseAnnFontSize * ann.fontScale))
             : baseAnnFontSize;
-          let annY = (m.ossia ? barTopY - OSSIA_BAND_HEIGHT + 2 : barTopY) - (hasSecChords ? 23.0 : 3.0) - stackIdx * 17.5;
-          const rawAnnX =
-            ann.beat && slotCount > 1
-              ? innerX + ((Math.min(slotCount, Math.max(1, ann.beat)) - 1) / slotCount) * innerW
-              : innerX;
-          const initialAnnX = Math.max(rawAnnX, aboveSymbolClearX);
           const navParsed = parseNavJumpText(ann.text);
           const repParsed =
             !navParsed && m.rightBarline === 'repeat-end'
@@ -2318,27 +2430,43 @@ export function layoutSongScene(
               estimateTextWidth(trailPart, annFontSize, 'uiMedium')
             : estimateTextWidth(ann.text, annFontSize, 'uiMedium');
 
-          let clampedToRight = initialAnnX + textW > gridRight;
-          let leftEdgeX = clampedToRight
-            ? Math.max(gridLeft, gridRight - textW)
-            : initialAnnX;
+          let annY = repParsed
+            ? (m.ossia
+                ? barTopY - OSSIA_BAND_HEIGHT + 2 - 2.0
+                : barTopY + REPEAT_COUNT_ABOVE_Y_OFFSET) - stackIdx * 17.5
+            : (m.ossia ? barTopY - OSSIA_BAND_HEIGHT + 2 : barTopY) -
+              (hasSecChords ? 23.0 : 3.0) -
+              stackIdx * 17.5;
+
+          const repeatAnchorRightX = barRightX - REPEAT_COUNT_RIGHT_INSET;
+          let clampedToRight = false;
+          let rightAlignedX: number | null = null;
+          let leftEdgeX: number;
+
+          if (repParsed) {
+            leftEdgeX = Math.max(gridLeft, repeatAnchorRightX - textW);
+            if (repeatAnchorRightX - textW >= gridLeft) {
+              rightAlignedX = repeatAnchorRightX;
+            }
+          } else {
+            const rawAnnX =
+              ann.beat && slotCount > 1
+                ? innerX + ((Math.min(slotCount, Math.max(1, ann.beat)) - 1) / slotCount) * innerW
+                : innerX;
+            const initialAnnX = Math.max(rawAnnX, aboveSymbolClearX);
+            clampedToRight = initialAnnX + textW > gridRight;
+            leftEdgeX = clampedToRight
+              ? Math.max(gridLeft, gridRight - textW)
+              : initialAnnX;
+          }
 
           // Check collision against fixed above-staff obstacles on this row
           const hBandTop = annY - annFontSize * 0.9;
           const hBandBot = annY + 1.5;
           const blockers = overlapsAny(leftEdgeX, leftEdgeX + textW, hBandTop, hBandBot);
           if (blockers.length > 0) {
-            // Try sliding left to clear the leftmost blocking obstacle on the right
-            const minBlockerX1 = Math.min(...blockers.map((b) => b.x1));
-            const shiftedX = minBlockerX1 - 10 - textW;
-            if (
-              shiftedX >= gridLeft &&
-              overlapsAny(shiftedX, shiftedX + textW, hBandTop, hBandBot).length === 0
-            ) {
-              leftEdgeX = shiftedX;
-              clampedToRight = false;
-            } else {
-              // Otherwise bump cleanly onto the upper vertical tier
+            if (repParsed) {
+              // Keep repeat count right-aligned to the ritornello and bump cleanly above colliding symbols
               let bumps = 0;
               while (
                 bumps < 4 &&
@@ -2347,19 +2475,45 @@ export function layoutSongScene(
                 annY -= 16.0;
                 bumps += 1;
               }
+            } else {
+              // Try sliding left to clear the leftmost blocking obstacle on the right
+              const minBlockerX1 = Math.min(...blockers.map((b) => b.x1));
+              const shiftedX = minBlockerX1 - 10 - textW;
+              if (
+                shiftedX >= gridLeft &&
+                overlapsAny(shiftedX, shiftedX + textW, hBandTop, hBandBot).length === 0
+              ) {
+                leftEdgeX = shiftedX;
+                clampedToRight = false;
+              } else {
+                // Otherwise bump cleanly onto the upper vertical tier
+                let bumps = 0;
+                while (
+                  bumps < 4 &&
+                  overlapsAny(leftEdgeX, leftEdgeX + textW, annY - annFontSize * 0.9, annY + 1.5).length > 0
+                ) {
+                  annY -= 16.0;
+                  bumps += 1;
+                }
+              }
             }
           }
 
           const fitsWithinRow = textW <= gridRight - gridLeft;
-          const textDrawX = clampedToRight && fitsWithinRow ? gridRight : leftEdgeX;
+          const textDrawX =
+            rightAlignedX !== null
+              ? rightAlignedX
+              : clampedToRight && fitsWithinRow
+                ? gridRight
+                : leftEdgeX;
           const textAlign: 'left' | 'right' =
-            clampedToRight && fitsWithinRow ? 'right' : 'left';
+            rightAlignedX !== null || (clampedToRight && fitsWithinRow) ? 'right' : 'left';
           const w = Math.max(28, textW + 5);
 
           const placedBox = {
             x1: leftEdgeX,
             x2: Math.min(gridRight, leftEdgeX + textW),
-            y1: annY - annFontSize * 0.9,
+            y1: annY - annFontSize * (repParsed ? 0.72 : 0.9),
             y2: annY + 1.5,
           };
           rowVoltaObstacles.push(placedBox);
@@ -2548,10 +2702,49 @@ export function layoutSongScene(
       cursorY += baseRowHeight;
     });
 
+    let pageHeight = PAGE_HEIGHT;
+    if (isSingleLineStrip) {
+      let maxBottomY = cursorY;
+      for (const mb of measureBoxes) {
+        maxBottomY = Math.max(maxBottomY, mb.y + mb.height);
+        for (const ab of mb.annotations) {
+          maxBottomY = Math.max(maxBottomY, ab.y + ab.height);
+        }
+        for (const rb of mb.rhythmBoxes ?? []) {
+          maxBottomY = Math.max(maxBottomY, rb.y + rb.height);
+        }
+        if (mb.navJumpBox) {
+          maxBottomY = Math.max(maxBottomY, mb.navJumpBox.y + mb.navJumpBox.height);
+        }
+      }
+      pageHeight = Math.max(185, Math.ceil(maxBottomY + 26));
+      if (primitives[0] && primitives[0].type === 'rect') {
+        primitives[0] = {
+          ...primitives[0],
+          width: effectivePageWidth,
+          height: pageHeight,
+        };
+      }
+    }
+
+    if (!isSingleLineStrip && pagedRows.length > 1) {
+      primitives.push({
+        type: 'text',
+        x: PAGE_WIDTH - marginRight,
+        y: PAGE_HEIGHT - 10,
+        text: `${pageIndex + 1}/${pagedRows.length}`,
+        font: 'uiRegular',
+        fontSize: 12.5,
+        color: MUTED,
+        align: 'right',
+        isPageFooter: true,
+      });
+    }
+
     pages.push({
       pageIndex,
-      width: PAGE_WIDTH,
-      height: PAGE_HEIGHT,
+      width: effectivePageWidth,
+      height: pageHeight,
       primitives,
       ...(ghostPrimitives.length > 0 ? { ghostPrimitives } : {}),
       measureBoxes,
@@ -2560,8 +2753,8 @@ export function layoutSongScene(
   });
 
   return {
-    width: PAGE_WIDTH,
-    height: PAGE_HEIGHT,
+    width: effectivePageWidth,
+    height: isSingleLineStrip ? (pages[0]?.height ?? PAGE_HEIGHT) : PAGE_HEIGHT,
     pages,
   };
 }

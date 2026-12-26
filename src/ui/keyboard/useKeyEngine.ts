@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import type { PitchStep, RhythmDuration } from '../../core/model/types';
 import { useCifraStore } from '../../store/useCifraStore';
+import { useSettingsStore } from '../../store/useSettingsStore';
 import { parseChord } from '../../core/chord/chordEngine';
 import type { CifraAudioController } from '../../audio/audioController';
 
@@ -71,21 +72,56 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
       const store = useCifraStore.getState();
       const mod = e.metaKey || e.ctrlKey;
 
-      // Read-Only Visualization / Stage Mode: block all edits, allow Esc, Space (Play/Pause) & Prev/Next song!
+      // Read-Only Visualization / Stage Mode: block all edits, allow Esc, Space (Play/Pause or Auto-Scroll), Ctrl/Cmd+0 (reset zoom) & Prev/Next page/song!
       if (store.focusMode) {
+        if (mod && !e.altKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')) {
+          e.preventDefault();
+          const settings = useSettingsStore.getState();
+          if (settings.stagePageLayout === 'line') {
+            settings.resetStageLineZoom();
+          } else {
+            store.resetStageZoom();
+          }
+          return;
+        }
         if (isInputFocused(e.target)) return;
         if (e.key === 'Escape') {
           e.preventDefault();
           store.toggleFocusMode();
         } else if (e.code === 'Space') {
           e.preventDefault();
-          audioController?.togglePlayPause();
+          const isLineLayout = useSettingsStore.getState().stagePageLayout === 'line';
+          if (isLineLayout) {
+            const activeSong = store.getActiveSong();
+            const hasAudio = Boolean(
+              activeSong.audio &&
+                (activeSong.audio.localFileName ||
+                  activeSong.audio.localAudioId ||
+                  activeSong.audio.driveAudioFileId ||
+                  activeSong.audio.videoId ||
+                  activeSong.audio.resolvedYoutubeId ||
+                  activeSong.audio.url),
+            );
+            if (store.stageAutoScrollActive) {
+              store.setStageAutoScrollActive(false);
+            } else if (!hasAudio) {
+              store.setStageAutoScrollActive(true);
+            } else {
+              audioController?.togglePlayPause();
+            }
+          } else {
+            audioController?.togglePlayPause();
+          }
         } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
           e.preventDefault();
-          store.stepActiveSongInSetlist(1);
+          if (!store.stepStagePage(1)) {
+            store.stepActiveSongInSetlist(1);
+          }
         } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
           e.preventDefault();
-          store.stepActiveSongInSetlist(-1);
+          if (!store.stepStagePage(-1)) {
+            store.stepActiveSongInSetlist(-1);
+          }
         } else if (e.key === 'ArrowDown') {
           e.preventDefault();
           if (!activeSidebarSongStepper?.(1)) {

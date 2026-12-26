@@ -44,6 +44,48 @@ export interface PatternSuggestion {
 }
 
 /**
+ * Builds a measure-ID-anchored key for a pattern suggestion so dismissing it survives:
+ * - switching songs and restarting the app (persisted on SongDocument)
+ * - inserting, deleting, or compacting unrelated measures elsewhere in the chart
+ *   (which shifts numeric indices while keeping untouched measure IDs stable).
+ */
+export function getSuggestionDismissKey(
+  measures: Measure[],
+  suggestion: PatternSuggestion,
+): string {
+  const startId = measures[suggestion.startIndex]?.id;
+  const endId = measures[suggestion.endIndex]?.id;
+  if (!startId || !endId) return suggestion.id;
+  const p = suggestion.payload;
+  switch (p.kind) {
+    case 'one-bar-repeat':
+      return `one-bar-repeat:${startId}`;
+    case 'two-bar-repeat':
+      return `two-bar-repeat:${startId}:${endId}`;
+    case 'simple-repeat':
+      return `simple-repeat:${startId}:${endId}:${p.blockLen}:${p.repeatCount}`;
+    case 'volta-repeat':
+      return `volta-repeat:${startId}:${endId}:${p.prefixLen}:${p.endings.length}`;
+    case 'segno-coda': {
+      const dsId = measures[p.dsIndex]?.id ?? String(p.dsIndex);
+      return `segno-coda:${startId}:${endId}:${dsId}:${p.navRepeatCount ?? 1}:${p.isPlainJump ? 'plain' : 'jump'}`;
+    }
+  }
+}
+
+export function filterDismissedSuggestions(
+  measures: Measure[],
+  suggestions: PatternSuggestion[],
+  dismissedIds?: readonly string[],
+): PatternSuggestion[] {
+  if (!dismissedIds || dismissedIds.length === 0) return suggestions;
+  const dismissedSet = new Set(dismissedIds);
+  return suggestions.filter(
+    (s) => !dismissedSet.has(s.id) && !dismissedSet.has(getSuggestionDismissKey(measures, s)),
+  );
+}
+
+/**
  * Computes canonical harmonic fingerprint for each measure, resolving % and //.
  */
 export function computeMeasureFingerprints(measures: Measure[]): string[] {

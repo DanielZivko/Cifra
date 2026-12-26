@@ -854,4 +854,144 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     expect(wide.fontSize).toBeGreaterThan(cramped.fontSize + 8);
     expect(wide.fontSize).toBeGreaterThanOrEqual(wide.barHeight * 0.90);
   });
+
+  it('right-aligns repeat counts (3x, 4x) snugly next to repeat-end barline and keeps regular annotations unchanged', async () => {
+    const { songs } = createDemoLibrary();
+    const ts44 = { beats: 4, beatType: 4 };
+    const testSong = {
+      ...songs[0],
+      meta: { ...songs[0].meta, title: 'Teste Retornello 3x/4x', timeSignature: ts44, barsPerSystem: 4, breakOnSection: false },
+      measures: [
+        // Row 1: Below repeat count, Above repeat count, Fallback repeatCount (no annotation), Regular below + above annotations
+        makeMeasure(['B7(9)'], ts44, {
+          leftBarline: 'repeat-start',
+          rightBarline: 'repeat-end',
+          repeatCount: 3,
+          annotations: [{ id: 'rep_below', beat: 4, text: '3x', position: 'below' }],
+        }),
+        makeMeasure(['B7(9)'], ts44, {
+          rightBarline: 'repeat-end',
+          repeatCount: 4,
+          annotations: [{ id: 'rep_above', beat: 4, text: '4x', position: 'above' }],
+        }),
+        makeMeasure(['Am7', '', 'D7', ''], ts44, {
+          rightBarline: 'repeat-end',
+          repeatCount: 5,
+        }),
+        makeMeasure(['Cmaj7'], ts44, {
+          annotations: [
+            { id: 'reg_above', beat: 1, text: 'Texto cima', position: 'above' },
+            { id: 'reg_below', beat: 1, text: 'Texto baixo', position: 'below' },
+          ],
+        }),
+        // Row 2: Combined regular text + repeat count, Volta + repeat count, 4-chord bar + repeat count, Trailing text
+        makeMeasure(['Em7'], ts44, {
+          rightBarline: 'repeat-end',
+          repeatCount: 3,
+          annotations: [
+            { id: 'combo_reg_b', beat: 1, text: 'breque', position: 'below' },
+            { id: 'combo_rep_b', beat: 4, text: '3x', position: 'below' },
+            { id: 'combo_reg_a', beat: 1, text: 'Solo', position: 'above' },
+            { id: 'combo_rep_a', beat: 4, text: '3x', position: 'above' },
+          ],
+        }),
+        makeMeasure(['Dm7', 'G7/B'], ts44, {
+          volta: 1,
+          rightBarline: 'repeat-end',
+          repeatCount: 3,
+          annotations: [{ id: 'volta_rep', beat: 2, text: '3x', position: 'above' }],
+        }),
+        makeMeasure(['C', 'Am', 'F', 'G7'], ts44, {
+          rightBarline: 'repeat-end',
+          repeatCount: 4,
+          annotations: [{ id: 'dense_rep_a', beat: 4, text: '4x', position: 'above' }],
+        }),
+        makeMeasure(['C', 'Am', 'F', 'G7/B'], ts44, {
+          rightBarline: 'repeat-end',
+          repeatCount: 4,
+          annotations: [{ id: 'dense_rep_b', beat: 4, text: '4x', position: 'below' }],
+        }),
+      ],
+    };
+
+    const scene = layoutSongScene(testSong);
+    const prims = scene.pages[0].primitives;
+    const [m0, m1, m2, m3] = scene.pages[0].measureBoxes;
+
+    const findTextInBar = (mb: typeof m0, txt: string) =>
+      prims.find(
+        (p): p is Extract<typeof p, { type: 'text' }> =>
+          p.type === 'text' && p.text === txt && p.x >= mb.x && p.x <= mb.x + mb.width + 2,
+      );
+
+    const repBelow = findTextInBar(m0, '3x');
+    const repAbove = findTextInBar(m1, '4x');
+    const repFallback = findTextInBar(m2, '5x');
+    const regAbove = findTextInBar(m3, 'Texto cima');
+    const regBelow = findTextInBar(m3, 'Texto baixo');
+
+    expect(repBelow).toBeTruthy();
+    expect(repAbove).toBeTruthy();
+    expect(repFallback).toBeTruthy();
+    expect(regAbove).toBeTruthy();
+    expect(regBelow).toBeTruthy();
+
+    // 1. All repeat counts are right-aligned snugly to the repeat-end barline (within ~10pt of barRightX, clear of wing tip at barRightX - 6.65)
+    for (const [node, mb] of [
+      [repBelow!, m0],
+      [repAbove!, m1],
+      [repFallback!, m2],
+    ] as const) {
+      expect(node.align).toBe('right');
+      const distFromBarRight = mb.x + mb.width - node.x;
+      expect(distFromBarRight).toBeGreaterThanOrEqual(7);
+      expect(distFromBarRight).toBeLessThanOrEqual(10);
+    }
+
+    // 2. Below repeat count sits higher (closer to barBottomY) than regular below annotation
+    const m0Bottom = m0.y + m0.height;
+    const m3Bottom = m3.y + m3.height;
+    expect(repBelow!.y - m0Bottom).toBeLessThan(regBelow!.y - m3Bottom - 3);
+    expect(repBelow!.y - m0Bottom).toBeGreaterThanOrEqual(11);
+
+    // 3. Above repeat count (both editable annotation & fallback repeatCount) sits lower (closer to barTopY) than regular above annotation
+    expect(repAbove!.y - m1.y).toBeGreaterThan(regAbove!.y - m3.y + 3);
+    expect(repFallback!.y - m2.y).toBeCloseTo(repAbove!.y - m1.y, 2);
+
+    // 4. Regular annotations keep their exact original vertical offsets
+    expect(regAbove!.y).toBeCloseTo(m3.y - 3.0, 2);
+    expect(regBelow!.y).toBeCloseTo(m3Bottom + 17.5, 2);
+
+    if (process.env.CIFRA_WRITE_PREVIEW_DIR) {
+      const fonts = loadLocalFontBytes();
+      const pdfBytes = await exportSongsToPdfBytes([testSong], fonts);
+      fs.mkdirSync(process.env.CIFRA_WRITE_PREVIEW_DIR, { recursive: true });
+      fs.writeFileSync(path.join(process.env.CIFRA_WRITE_PREVIEW_DIR, 'repeat_preview.pdf'), pdfBytes);
+    }
+  });
+
+  it('splits into a new page in both RenderScene and exported PDF when pageBreakAfter is set, without creating a blank trailing page', async () => {
+    const { songs } = createDemoLibrary();
+    const ts44 = { beats: 4, beatType: 4 };
+    const song = {
+      ...songs[0],
+      meta: { ...songs[0].meta, title: 'Teste Quebra de Página', timeSignature: ts44, barsPerSystem: 4, breakOnSection: false },
+      measures: [
+        makeMeasure(['C'], ts44),
+        makeMeasure(['Am'], ts44, { pageBreakAfter: true }),
+        makeMeasure(['F'], ts44),
+        makeMeasure(['G7'], ts44, { pageBreakAfter: true }), // on last bar -> must NOT create blank 3rd page!
+      ],
+    };
+
+    const scene = layoutSongScene(song);
+    expect(scene.pages.length).toBe(2);
+    expect(scene.pages[0].measureBoxes.map((mb) => mb.measureIndex)).toEqual([0, 1]);
+    expect(scene.pages[1].measureBoxes.map((mb) => mb.measureIndex)).toEqual([2, 3]);
+
+    const fonts = loadLocalFontBytes();
+    const pdfBytes = await exportSongsToPdfBytes([song], fonts);
+    const parsedPdf = await PDFDocument.load(pdfBytes);
+    expect(parsedPdf.getPageCount()).toBe(2);
+  });
 });

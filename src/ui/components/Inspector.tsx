@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CornerDownLeft } from 'lucide-react';
+import { CornerDownLeft, SeparatorHorizontal } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
 import {
   GENRE_TEMPLATES,
@@ -79,6 +79,7 @@ export const Inspector: React.FC = () => {
   const startSecondaryChordEdit = useCifraStore((s) => s.startSecondaryChordEdit);
   const triggerSectionMarker = useCifraStore((s) => s.triggerSectionMarker);
   const toggleLineBreakAfter = useCifraStore((s) => s.toggleLineBreakAfter);
+  const togglePageBreakAfter = useCifraStore((s) => s.togglePageBreakAfter);
   const appendCharToCurrentSlot = useCifraStore((s) => s.appendCharToCurrentSlot);
 
   const song = useMemo(
@@ -792,44 +793,73 @@ export const Inspector: React.FC = () => {
             />
           </div>
 
-          <button
-            type="button"
-            aria-label="Quebra de linha"
-            aria-pressed={lineBreakState.active}
-            title={
-              lineBreakState.sectionLabel
-                ? lineBreakState.active
-                  ? `Quebra de linha automática ${
-                      lineBreakState.isBeforeCurrent ? 'antes' : 'para'
-                    } a seção [${lineBreakState.sectionLabel}] — clique para desativar`
-                  : `Quebra automática da seção [${lineBreakState.sectionLabel}] desativada — clique para reativar`
-                : 'Forçar quebra de linha após este compasso'
-            }
-            onClick={() => toggleLineBreakAfter(mIdx)}
-            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold transition cursor-pointer select-none ${
-              lineBreakState.active
-                ? 'bg-amber-400 text-neutral-950 ring-1 ring-amber-300/80 hover:bg-amber-300'
-                : 'bg-[#262626] text-neutral-200 ring-1 ring-white/10 hover:bg-[#303030] hover:text-white'
-            }`}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <CornerDownLeft className="h-3.5 w-3.5 shrink-0" />
-              <span>Quebra de linha</span>
-            </span>
-            <span
-              className={`rounded px-1.5 py-[1px] text-[9.5px] font-bold ${
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              aria-label="Quebra de linha"
+              aria-pressed={lineBreakState.active}
+              title={
+                lineBreakState.sectionLabel
+                  ? lineBreakState.active
+                    ? `Quebra de linha automática ${
+                        lineBreakState.isBeforeCurrent ? 'antes' : 'para'
+                      } a seção [${lineBreakState.sectionLabel}] — clique para desativar`
+                    : `Quebra automática da seção [${lineBreakState.sectionLabel}] desativada — clique para reativar`
+                  : 'Forçar quebra de linha após este compasso'
+              }
+              onClick={() => toggleLineBreakAfter(mIdx)}
+              className={`flex flex-col gap-1 rounded-lg px-2 py-1.5 text-left transition cursor-pointer select-none ${
                 lineBreakState.active
-                  ? 'bg-neutral-950/20 text-neutral-950'
-                  : 'bg-white/8 text-neutral-400'
+                  ? 'bg-amber-400 text-neutral-950 ring-1 ring-amber-300/80 hover:bg-amber-300'
+                  : 'bg-[#262626] text-neutral-200 ring-1 ring-white/10 hover:bg-[#303030] hover:text-white'
               }`}
             >
-              {lineBreakState.active
-                ? lineBreakState.isAutoSectionBreak
-                  ? 'Auto'
-                  : 'Ativa'
-                : 'Off'}
-            </span>
-          </button>
+              <div className="flex w-full items-center justify-between gap-1">
+                <CornerDownLeft className="h-3.5 w-3.5 shrink-0" />
+                <span
+                  className={`rounded px-1.5 py-[1px] text-[9px] font-bold ${
+                    lineBreakState.active
+                      ? 'bg-neutral-950/20 text-neutral-950'
+                      : 'bg-white/8 text-neutral-400'
+                  }`}
+                >
+                  {lineBreakState.active
+                    ? lineBreakState.isAutoSectionBreak
+                      ? 'Auto'
+                      : 'Ativa'
+                    : 'Off'}
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold leading-tight">Quebra de linha</span>
+            </button>
+
+            <button
+              type="button"
+              aria-label="Quebra de página"
+              aria-pressed={Boolean(currentMeasure?.pageBreakAfter)}
+              title="Forçar quebra de página após este compasso"
+              onClick={() => togglePageBreakAfter(mIdx)}
+              className={`flex flex-col gap-1 rounded-lg px-2 py-1.5 text-left transition cursor-pointer select-none ${
+                currentMeasure?.pageBreakAfter
+                  ? 'bg-amber-400 text-neutral-950 ring-1 ring-amber-300/80 hover:bg-amber-300'
+                  : 'bg-[#262626] text-neutral-200 ring-1 ring-white/10 hover:bg-[#303030] hover:text-white'
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-1">
+                <SeparatorHorizontal className="h-3.5 w-3.5 shrink-0" />
+                <span
+                  className={`rounded px-1.5 py-[1px] text-[9px] font-bold ${
+                    currentMeasure?.pageBreakAfter
+                      ? 'bg-neutral-950/20 text-neutral-950'
+                      : 'bg-white/8 text-neutral-400'
+                  }`}
+                >
+                  {currentMeasure?.pageBreakAfter ? 'Ativa' : 'Off'}
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold leading-tight">Quebra de página</span>
+            </button>
+          </div>
         </div>
 
         {/* 6-Column Musical Symbol Grid with authentic SVG engraving assets */}

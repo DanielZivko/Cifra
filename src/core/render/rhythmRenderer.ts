@@ -5,7 +5,7 @@ import type {
   RhythmEvent,
   TimeSignature,
 } from '../model/types';
-import type { RenderPrimitive } from './sceneTypes';
+import type { RenderPrimitive, RhythmEventHitBox } from './sceneTypes';
 
 const RHYTHM_INK = '#222222';
 
@@ -247,6 +247,7 @@ export interface RenderedRhythmBox {
   firstEventTieY: number;
   firstEventIsRest: boolean;
   trailingTie?: TrailingRhythmTie;
+  events: RhythmEventHitBox[];
 }
 
 /**
@@ -563,6 +564,24 @@ export function renderRhythmAnnotationPrimitives(
     }
   }
 
+  const eventHitBoxes: RhythmEventHitBox[] = events.map((ev, i) => {
+    const cx = xs[i];
+    const maxLeft = i > 0 ? Math.max(3.0, (cx - xs[i - 1]) * 0.46) : 5.0;
+    const maxRight = i < events.length - 1 ? Math.max(3.0, (xs[i + 1] - cx) * 0.46) : 5.5;
+    const leftPad = Math.min(5.0, maxLeft);
+    const rightPad = Math.min(ev.dotted ? 6.2 : 5.5, maxRight);
+    return {
+      eventId: ev.id,
+      eventIndex: i,
+      x: cx - leftPad,
+      y: yTop - 1.5,
+      width: leftPad + rightPad,
+      height: height + 3,
+      startQ: startBeats[i],
+      durQ: eventDurs[i],
+    };
+  });
+
   return {
     x: boxX,
     y: yTop,
@@ -572,5 +591,6 @@ export function renderRhythmAnnotationPrimitives(
     firstEventTieY: tieBaseY,
     firstEventIsRest: Boolean(events[0]?.isRest),
     trailingTie,
+    events: eventHitBoxes,
   };
 }
