@@ -1749,7 +1749,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                     <div
                       data-testid={`all-song-card-${song.id}`}
                       {...dragProps}
-                      className={`group flex items-center justify-between rounded-lg px-2 py-1.5 text-[12.5px] cursor-pointer transition ${
+                      className={`group flex items-center justify-between rounded-lg px-2 py-1.5 [@media(hover:none)]:py-2 text-[12.5px] cursor-pointer transition ${
                         isSelected
                           ? 'bg-amber-400/18 text-amber-100 ring-1 ring-amber-400/50'
                           : active
@@ -2594,7 +2594,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
               const rect = e.currentTarget.getBoundingClientRect();
               openSetlistMenuAt(rect.left - 140, rect.bottom + 4);
             }}
-            className="ml-1 flex h-6 w-6 [@media(hover:none)]:h-8 [@media(hover:none)]:w-8 shrink-0 items-center justify-center rounded-lg text-neutral-400 opacity-75 hover:bg-white/10 hover:text-white hover:opacity-100 [@media(hover:none)]:opacity-100 transition touch-manipulation"
+            className="ml-1 flex h-6 w-6 [@media(hover:none)]:h-9 [@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg text-neutral-400 opacity-75 hover:bg-white/10 hover:text-white hover:opacity-100 [@media(hover:none)]:opacity-100 transition touch-manipulation"
           >
             <MoreVertical className="h-3.5 w-3.5" />
           </button>
@@ -2788,7 +2788,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                       setDragState(null);
                       setDropTarget(null);
                     }}
-                    className={`relative group flex items-center justify-between rounded-lg pl-0.5 pr-1.5 py-1.5 text-[12.5px] cursor-pointer transition ${
+                    className={`relative group flex items-center justify-between rounded-lg pl-0.5 pr-1.5 py-1.5 [@media(hover:none)]:py-2 text-[12.5px] cursor-pointer transition ${
                       isSelectedInThisSl
                         ? 'bg-amber-400/18 text-amber-100 ring-1 ring-amber-400/50'
                         : isDragging
@@ -3034,7 +3034,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                               const rect = e.currentTarget.getBoundingClientRect();
                               openSongActionMenuAt(rect.left - 160, rect.bottom + 4);
                             }}
-                            className="hidden [@media(hover:none)]:flex h-7 w-7 items-center justify-center rounded-lg text-neutral-400 active:bg-white/10 active:text-white transition touch-manipulation"
+                            className="hidden [@media(hover:none)]:flex h-9 w-9 items-center justify-center rounded-lg text-neutral-400 active:bg-white/10 active:text-white transition touch-manipulation"
                           >
                             <MoreVertical className="h-3.5 w-3.5" />
                           </button>

@@ -16,7 +16,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
-import { useSettingsStore } from '../../store/useSettingsStore';
+import { type StagePaperTheme, useSettingsStore } from '../../store/useSettingsStore';
 import {
   FORM_HIGHLIGHT_GROUP_ITEMS,
   FORM_HIGHLIGHT_SWATCHES,
@@ -78,6 +78,8 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   const setStageLineCountIn = useSettingsStore((s) => s.setStageLineCountIn);
   const stageLineShowGuide = useSettingsStore((s) => s.stageLineShowGuide);
   const setStageLineShowGuide = useSettingsStore((s) => s.setStageLineShowGuide);
+  const stagePaperTheme = useSettingsStore((s) => s.stagePaperTheme);
+  const setStagePaperTheme = useSettingsStore((s) => s.setStagePaperTheme);
 
   const isLineMode = stagePageLayout === 'line';
   const activeSwatch = getFormHighlightSwatch(formHighlightColor);
@@ -233,7 +235,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
               type="button"
               title="Meio tom abaixo"
               onClick={() => handleStepSemitone(-1)}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
+              className="flex h-7 w-7 [@media(hover:none)]:h-9 [@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
             >
               <Minus className="h-3.5 w-3.5" />
             </button>
@@ -255,36 +257,36 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                   })),
                 },
               ]}
-              triggerClassName="inline-flex h-7 w-[54px] shrink-0 items-center justify-between gap-1 rounded-lg bg-[#232323] px-2 text-xs font-bold text-amber-300 outline-none ring-1 ring-white/10 hover:bg-[#2f2f2f] hover:ring-amber-400/50 cursor-pointer transition"
+              triggerClassName="inline-flex h-7 [@media(hover:none)]:h-9 w-[54px] shrink-0 items-center justify-between gap-1 rounded-lg bg-[#232323] px-2 text-xs font-bold text-amber-300 outline-none ring-1 ring-white/10 hover:bg-[#2f2f2f] hover:ring-amber-400/50 cursor-pointer transition"
             />
 
             <button
               type="button"
               title="Meio tom acima"
               onClick={() => handleStepSemitone(1)}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
+              className="flex h-7 w-7 [@media(hover:none)]:h-9 [@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
             >
               <Plus className="h-3.5 w-3.5" />
             </button>
 
-            {/* Fixed-slot transpose reset icon (never shifts neighboring buttons when transposing) */}
+            {/* Fixed-slot transpose reset icon (hidden on narrow phones when 0 to save row width) */}
             <button
               type="button"
               title="Voltar ao tom original"
               aria-label="Voltar ao tom original"
               disabled={stageTransposeSemitones === 0}
               onClick={() => setStageTranspose(0, false)}
-              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
+              className={`${
                 stageTransposeSemitones !== 0
-                  ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40 hover:bg-amber-500/30 cursor-pointer'
-                  : 'bg-[#232323]/60 text-neutral-500 opacity-35 cursor-default'
-              }`}
+                  ? 'flex bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40 hover:bg-amber-500/30 cursor-pointer'
+                  : 'hidden sm:flex bg-[#232323]/60 text-neutral-500 opacity-35 cursor-default'
+              } h-7 w-7 [@media(hover:none)]:h-9 [@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg transition`}
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
           </div>
 
-          {/* Subtle Blinking BPM Indicator (fixed width so 2 vs 3 digits never jitter) */}
+          {/* Subtle Blinking BPM Indicator (compact on phones, fixed width on tablets/desktop) */}
           <button
             type="button"
             disabled={!bpm || bpm <= 0}
@@ -297,7 +299,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                 : 'Nenhum BPM definido nesta música'
             }
             aria-label="Indicador de BPM no modo visualização"
-            className="flex h-7 w-[84px] shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#232323] px-2 ring-1 ring-white/5 hover:ring-amber-400/40 disabled:opacity-45 transition"
+            className="flex h-7 [@media(hover:none)]:h-9 w-[66px] sm:w-[84px] shrink-0 items-center justify-center gap-1 sm:gap-1.5 rounded-full bg-[#232323] px-1.5 sm:px-2 ring-1 ring-white/5 hover:ring-amber-400/40 disabled:opacity-45 transition"
           >
             <span
               className={`h-2.5 w-2.5 shrink-0 rounded-full transition-all duration-75 ${
@@ -309,7 +311,17 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
               }`}
             />
             <span className="font-mono text-[11px] font-semibold text-neutral-300 tabular-nums whitespace-nowrap">
-              {bpm && bpm > 0 ? `${bpm} BPM` : '--- BPM'}
+              {bpm && bpm > 0 ? (
+                <>
+                  {bpm}
+                  <span className="hidden sm:inline"> BPM</span>
+                </>
+              ) : (
+                <>
+                  ---
+                  <span className="hidden sm:inline"> BPM</span>
+                </>
+              )}
             </span>
           </button>
         </div>
@@ -669,6 +681,45 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                     </div>
                   </div>
                 )}
+
+                {/* Stage paper theme (visual-only on stage, never affects PDF export) */}
+                <div className="border-t border-white/10 pt-2 space-y-1.5">
+                  <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
+                    Papel no palco
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'white', label: 'Branco', dotClass: 'bg-white ring-black/25' },
+                        { id: 'warm', label: 'Quente', dotClass: 'bg-[#f2ebd9] ring-amber-900/30' },
+                        { id: 'dark', label: 'Noturno', dotClass: 'bg-[#171717] ring-white/40' },
+                      ] as const satisfies ReadonlyArray<{
+                        id: StagePaperTheme;
+                        label: string;
+                        dotClass: string;
+                      }>
+                    ).map((opt) => {
+                      const active = stagePaperTheme === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`stage-paper-theme-${opt.id}`}
+                          aria-pressed={active}
+                          onClick={() => setStagePaperTheme(opt.id)}
+                          className={`flex [@media(hover:none)]:min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition cursor-pointer ${
+                            active
+                              ? 'bg-white/15 font-semibold text-white ring-1 ring-amber-400/60'
+                              : 'bg-[#2f2f2f] text-neutral-300 hover:bg-white/10'
+                          }`}
+                        >
+                          <span className={`h-3 w-3 rounded-full ring-1 shrink-0 ${opt.dotClass}`} />
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             )}
           </div>

@@ -3,6 +3,7 @@ package com.danielzivko.cifra;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.View;
+import android.view.WindowManager;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -16,6 +17,9 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // Keep the screen awake on Android tablets & phones for uninterrupted live stage reading.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         // Configure dark system bars with light icons and apply safe-area insets cleanly
         // so Android 15+ edge-to-edge status/navigation bars never overlap the WebView UI.

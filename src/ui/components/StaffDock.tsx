@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -160,6 +160,18 @@ export const StaffDock: React.FC = () => {
   const setStaffStartOffset = useCifraStore((s) => s.setStaffStartOffset);
   const deleteOssiaMeasure = useCifraStore((s) => s.deleteOssiaMeasure);
 
+  const [isNarrowPhone, setIsNarrowPhone] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth < 640,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      setIsNarrowPhone(window.innerWidth > 0 && window.innerWidth < 640);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   if (!staffEdit) return null;
 
   const song = songs.find((s) => s.id === activeSongId) ?? songs[0];
@@ -223,7 +235,11 @@ export const StaffDock: React.FC = () => {
       })
     : Boolean(selectedEv && !selectedEv.isRest && selectedEv.pitches.length > 0);
 
-  const octaves = [staffEdit.pianoBaseOctave, staffEdit.pianoBaseOctave + 1];
+  // Render 1 roomy touch-playable octave (7 white keys) on narrow smartphones (< 640px),
+  // and 2 full octaves (14 white keys) on tablets and desktop viewports!
+  const octaves = isNarrowPhone
+    ? [staffEdit.pianoBaseOctave]
+    : [staffEdit.pianoBaseOctave, staffEdit.pianoBaseOctave + 1];
   const totalWhiteKeys = octaves.length * 7;
 
   const pillCls =
@@ -740,7 +756,8 @@ export const StaffDock: React.FC = () => {
 
           <div
             data-testid="staff-virtual-piano"
-            className="relative flex h-[62px] flex-1 select-none overflow-hidden rounded-lg bg-[#171717] p-[2px] ring-1 ring-white/15"
+            data-octaves={octaves.length}
+            className={`relative flex ${isNarrowPhone ? 'h-[84px]' : 'h-[62px]'} flex-1 select-none overflow-hidden rounded-lg bg-[#171717] p-[2px] ring-1 ring-white/15`}
           >
             {/* 14 White Keys */}
             {octaves.flatMap((oct) =>
@@ -800,7 +817,7 @@ export const StaffDock: React.FC = () => {
                         : 'bg-[#1c1c1c] text-neutral-400 hover:bg-[#333333] hover:text-amber-200'
                     }`}
                   >
-                    <span className="hidden sm:inline">{label}</span>
+                    <span className={isNarrowPhone ? 'inline' : 'hidden sm:inline'}>{label}</span>
                   </button>
                 );
               }),
@@ -811,12 +828,12 @@ export const StaffDock: React.FC = () => {
             type="button"
             data-testid="staff-piano-oct-up"
             title="Subir oitava do piano virtual"
-            disabled={staffEdit.pianoBaseOctave >= 5}
+            disabled={staffEdit.pianoBaseOctave >= (isNarrowPhone ? 6 : 5)}
             onClick={() => shiftStaffPianoOctave(1)}
             className="flex w-9 shrink-0 flex-col items-center justify-center rounded-lg bg-[#303030] text-[10px] font-semibold text-neutral-300 hover:bg-white/15 disabled:opacity-35"
           >
             <ChevronRight className="h-3.5 w-3.5" />
-            <span>B{staffEdit.pianoBaseOctave + 1}</span>
+            <span>B{octaves[octaves.length - 1]}</span>
           </button>
         </div>
       )}

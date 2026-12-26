@@ -10,6 +10,7 @@ import { createDemoLibrary } from '../src/core/model/defaults';
 import { layoutSongScene } from '../src/core/render/layoutEngine';
 import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
 import { Capacitor } from '@capacitor/core';
+import { triggerDownload } from '../src/core/pdf/pdfExporter';
 import { CifraAudioController } from '../src/audio/audioController';
 import {
   ensureYouTubeMp3Cached,
@@ -47,6 +48,13 @@ describe('Cifra App UI & KeyEngine integration', () => {
       inlineTextEdit: null,
       patternModalOpen: false,
       commandPaletteOpen: false,
+      audioRuntime: {
+        ...useCifraStore.getState().audioRuntime,
+        isPlaying: false,
+        currentTimeMs: 0,
+        durationMs: 0,
+        error: null,
+      },
     });
   });
 
@@ -3662,5 +3670,291 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(getDefaultStagePageLayout(430)).toBe('single');
     expect(getDefaultStagePageLayout(768)).toBe('all');
     expect(getDefaultStagePageLayout(1280)).toBe('all');
+  });
+
+  it('Wave 1: supports fullscreen Auto-Scroll pill, Bluetooth pedal stepping in "Em linha", and never auto-closes Stage sidebar on song selection', () => {
+    render(<App />);
+
+    act(() => {
+      useSettingsStore.getState().setStagePageLayout('line');
+      const st = useCifraStore.getState();
+      if (!st.focusMode) st.toggleFocusMode();
+    });
+
+    // Stage sidebar stays open even when selecting another song (user explicitly requested NO auto-close!)
+    expect(screen.getByTestId('stage-sidebar-panel')).toBeTruthy();
+    const secondSong = useCifraStore.getState().songs[1];
+    act(() => {
+      useCifraStore.getState().selectSong(secondSong.id);
+    });
+    expect(screen.getByTestId('stage-sidebar-panel')).toBeTruthy();
+
+    // Bluetooth pedal (PageDown / ArrowRight) steps 2 measures forward in "Em linha" without switching songs!
+    const activeId = useCifraStore.getState().activeSongId;
+    fireEvent.keyDown(window, { key: 'PageDown' });
+    expect(useCifraStore.getState().activeSongId).toBe(activeId);
+    expect(useCifraStore.getState().stageAutoScrollBeat).toBeGreaterThan(0);
+
+    fireEvent.keyDown(window, { key: 'PageUp' });
+    expect(useCifraStore.getState().activeSongId).toBe(activeId);
+    expect(useCifraStore.getState().stageAutoScrollBeat).toBe(0);
+
+    // Enter fullscreen by tapping the sheet -> discreet bottom-left Auto-Scroll pill appears!
+    fireEvent.click(screen.getByTestId('stage-sheet-area'));
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('true');
+    const fsBtn = screen.getByTestId('stage-fullscreen-line-ctrl');
+    expect(fsBtn).toBeTruthy();
+
+    // Tapping the pill toggles Auto-Scroll WITHOUT leaving fullscreen
+    fireEvent.click(fsBtn);
+    expect(useCifraStore.getState().stageAutoScrollActive).toBe(true);
+    expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('true');
+    fireEvent.click(fsBtn);
+    expect(useCifraStore.getState().stageAutoScrollActive).toBe(false);
+  });
+
+  it('Wave 2: mobile Undo/Redo, MobileChordBar collision guard & collapse, inline touch controls, 1-octave phone piano, touch scroll vs tap, and native Share export', () => {
+    render(<App />);
+
+    // 1. Mobile top header has 1-tap Undo & Redo buttons
+    const mobileUndo = screen.getByTestId('mobile-undo-btn') as HTMLButtonElement;
+    const mobileRedo = screen.getByTestId('mobile-redo-btn') as HTMLButtonElement;
+    expect(mobileUndo.disabled).toBe(true);
+
+    act(() => {
+      useCifraStore.getState().appendCharToCurrentSlot('G');
+    });
+    expect(mobileUndo.disabled).toBe(false);
+    fireEvent.click(mobileUndo);
+    expect(mobileRedo.disabled).toBe(false);
+    fireEvent.click(mobileRedo);
+
+    // 2. MobileChordBar can collapse & re-expand cleanly
+    expect(screen.getByTestId('mobile-chord-bar')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('mobile-chord-bar-collapse'));
+    expect(screen.queryByTestId('mobile-chord-bar')).toBeNull();
+    fireEvent.click(screen.getByTestId('mobile-chord-bar-expand'));
+    expect(screen.getByTestId('mobile-chord-bar')).toBeTruthy();
+
+    // 3. Inline text editor hides MobileChordBar, uses >=16px mobile font, and provides touch position toggle + commit
+    act(() => {
+      useCifraStore.getState().startInlineTextEdit();
+    });
+    expect(screen.queryByTestId('mobile-chord-bar')).toBeNull();
+    const inlineInput = screen.getByPlaceholderText('Texto na pauta...');
+    expect(inlineInput.className).toContain('text-[16px]');
+    fireEvent.change(inlineInput, { target: { value: 'Bossa suave' } });
+
+    const posToggle = screen.getByTestId('inline-text-pos-toggle');
+    expect(useCifraStore.getState().inlineTextEdit?.position).toBe('above');
+    fireEvent.click(posToggle);
+    expect(useCifraStore.getState().inlineTextEdit?.position).toBe('below');
+    fireEvent.click(screen.getByTestId('inline-text-commit-btn'));
+    expect(useCifraStore.getState().inlineTextEdit).toBeNull();
+    const savedAnn = useCifraStore.getState().getActiveSong().measures[0].annotations.find(
+      (a) => a.text === 'Bossa suave',
+    );
+    expect(savedAnn?.position).toBe('below');
+    expect(screen.getByTestId('mobile-chord-bar')).toBeTruthy();
+
+    // 4. Touch drag on SVG slot (> 10px) does NOT move cursor (preserves native vertical scroll), while clean tap DOES
+    act(() => {
+      useCifraStore.getState().setCursor({ measureIndex: 0, slotIndex: 0 });
+    });
+    const measure2Rect = document.querySelector('[data-slot-measure="2"]') as Element;
+    expect(measure2Rect).toBeTruthy();
+
+    // Simulated vertical scroll gesture starting on measure 2
+    fireEvent.pointerDown(measure2Rect, {
+      button: 0,
+      pointerId: 77,
+      pointerType: 'touch',
+      clientX: 120,
+      clientY: 200,
+    });
+    fireEvent.pointerMove(window, {
+      pointerId: 77,
+      pointerType: 'touch',
+      clientX: 120,
+      clientY: 160,
+    });
+    fireEvent.pointerUp(window, {
+      pointerId: 77,
+      pointerType: 'touch',
+      clientX: 120,
+      clientY: 160,
+    });
+    expect(useCifraStore.getState().cursor.measureIndex).toBe(0);
+
+    // Clean stationary touch tap on measure 2 moves cursor to measure 2
+    fireEvent.pointerDown(measure2Rect, {
+      button: 0,
+      pointerId: 78,
+      pointerType: 'touch',
+      clientX: 120,
+      clientY: 200,
+    });
+    fireEvent.pointerUp(window, {
+      pointerId: 78,
+      pointerType: 'touch',
+      clientX: 121,
+      clientY: 201,
+    });
+    expect(useCifraStore.getState().cursor.measureIndex).toBe(2);
+
+    // 5. StaffDock hides MobileChordBar and switches Virtual Piano to 1 octave on narrow phone (< 640px)
+    const origInnerWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', { value: 375, configurable: true });
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+        useCifraStore.getState().startStaffEdit();
+        useCifraStore.getState().toggleStaffVirtualPiano();
+      });
+      expect(screen.queryByTestId('mobile-chord-bar')).toBeNull();
+      const piano = screen.getByTestId('staff-virtual-piano');
+      expect(piano.getAttribute('data-octaves')).toBe('1');
+
+      Object.defineProperty(window, 'innerWidth', { value: 1024, configurable: true });
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      expect(screen.getByTestId('staff-virtual-piano').getAttribute('data-octaves')).toBe('2');
+
+      act(() => {
+        useCifraStore.getState().closeStaffEdit();
+      });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true });
+    }
+
+    // 6. Native mobile export uses Web Share API with File when available
+    const nativeSpy = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const shareMock = vi.fn().mockResolvedValue(undefined);
+    const canShareMock = vi.fn().mockReturnValue(true);
+    const origShare = navigator.share;
+    const origCanShare = navigator.canShare;
+    Object.defineProperty(navigator, 'share', { value: shareMock, configurable: true });
+    Object.defineProperty(navigator, 'canShare', { value: canShareMock, configurable: true });
+    try {
+      triggerDownload('{"ok":true}', 'Musica.cifra', 'application/json');
+      expect(canShareMock).toHaveBeenCalledTimes(1);
+      expect(shareMock).toHaveBeenCalledTimes(1);
+      const shareArg = shareMock.mock.calls[0][0] as { files?: File[]; title?: string };
+      expect(shareArg.title).toBe('Musica.cifra');
+      expect(shareArg.files?.[0]?.name).toBe('Musica.cifra');
+    } finally {
+      nativeSpy.mockRestore();
+      Object.defineProperty(navigator, 'share', { value: origShare, configurable: true });
+      Object.defineProperty(navigator, 'canShare', { value: origCanShare, configurable: true });
+    }
+  });
+
+  it('Wave 3: Stage paper themes (white/warm/dark), MediaSession metadata & handlers, single-page haptic turn, and one-time touch zones hint', () => {
+    localStorage.removeItem('cifra_single_page_hint_seen_v1');
+
+    // Mock MediaSession + vibrate + touch coarse pointer
+    const setActionHandlerMock = vi.fn();
+    const mediaSessionMock: {
+      metadata: unknown;
+      playbackState: string;
+      setActionHandler: typeof setActionHandlerMock;
+    } = {
+      metadata: null,
+      playbackState: 'none',
+      setActionHandler: setActionHandlerMock,
+    };
+    const vibrateMock = vi.fn();
+    const origMediaSession = Object.getOwnPropertyDescriptor(navigator, 'mediaSession');
+    const origVibrate = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(navigator, 'mediaSession', {
+      value: mediaSessionMock,
+      configurable: true,
+    });
+    Object.defineProperty(navigator, 'vibrate', {
+      value: vibrateMock,
+      configurable: true,
+    });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('hover: none') && query.includes('pointer: coarse'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      render(<App />);
+
+      // MediaSession registered transport handlers
+      expect(setActionHandlerMock).toHaveBeenCalledWith('play', expect.any(Function));
+      expect(setActionHandlerMock).toHaveBeenCalledWith('pause', expect.any(Function));
+      expect(setActionHandlerMock).toHaveBeenCalledWith('nexttrack', expect.any(Function));
+
+      // Add a page break so the song has 2 pages, then enter Visualization Mode
+      act(() => {
+        const st = useCifraStore.getState();
+        st.togglePageBreakAfter(3);
+        if (!st.focusMode) st.toggleFocusMode();
+      });
+
+      // Open Stage layout popover & switch paper theme to Quente, then Noturno
+      fireEvent.click(screen.getByTestId('stage-page-layout-btn'));
+      fireEvent.click(screen.getByTestId('stage-paper-theme-warm'));
+      expect(useSettingsStore.getState().stagePaperTheme).toBe('warm');
+      expect(screen.getAllByTestId('sheet-page')[0].getAttribute('data-paper-theme')).toBe('warm');
+
+      fireEvent.click(screen.getByTestId('stage-paper-theme-dark'));
+      expect(useSettingsStore.getState().stagePaperTheme).toBe('dark');
+      expect(screen.getAllByTestId('sheet-page')[0].getAttribute('data-paper-theme')).toBe('dark');
+
+      // Switch to "Em linha" -> dark paper theme applies there too!
+      fireEvent.click(screen.getByTestId('stage-layout-opt-line'));
+      expect(screen.getByTestId('sheet-page').getAttribute('data-paper-theme')).toBe('dark');
+
+      // Switch to "1 página por vez" -> one-time touch hint appears on 2+ page song!
+      fireEvent.click(screen.getByTestId('stage-layout-opt-single'));
+      expect(screen.getByTestId('single-page-touch-hint')).toBeTruthy();
+
+      // Clicking right side of stage-sheet-area turns page & triggers subtle haptic pulse
+      const stageArea = screen.getByTestId('stage-sheet-area');
+      vi.spyOn(stageArea, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 700,
+        width: 400,
+        height: 700,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      fireEvent.click(stageArea, { clientX: 350, clientY: 300 });
+      expect(useCifraStore.getState().stageCurrentPage).toBe(1);
+      expect(vibrateMock).toHaveBeenCalledWith(12);
+
+      // Returning to Editor Mode keeps paper crisp white (theme is stage-only, never affects Editor or PDF)
+      act(() => {
+        useCifraStore.getState().toggleFocusMode();
+      });
+      expect(screen.getAllByTestId('sheet-page')[0].getAttribute('data-paper-theme')).toBe('white');
+    } finally {
+      window.matchMedia = origMatchMedia;
+      if (origMediaSession) {
+        Object.defineProperty(navigator, 'mediaSession', origMediaSession);
+      } else {
+        delete (navigator as unknown as { mediaSession?: unknown }).mediaSession;
+      }
+      if (origVibrate) {
+        Object.defineProperty(navigator, 'vibrate', origVibrate);
+      } else {
+        delete (navigator as unknown as { vibrate?: unknown }).vibrate;
+      }
+      localStorage.removeItem('cifra_single_page_hint_seen_v1');
+    }
   });
 });

@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   CopyPlus,
   CornerDownLeft,
   MoreHorizontal,
@@ -487,8 +489,13 @@ export const MobileChordBar: React.FC = () => {
   const toggleLineBreakAfter = useCifraStore((s) => s.toggleLineBreakAfter);
   const togglePageBreakAfter = useCifraStore((s) => s.togglePageBreakAfter);
   const startInlineTextEdit = useCifraStore((s) => s.startInlineTextEdit);
+  const staffEdit = useCifraStore((s) => s.staffEdit);
+  const rhythmEdit = useCifraStore((s) => s.rhythmEdit);
+  const inlineTextEdit = useCifraStore((s) => s.inlineTextEdit);
+  const secondaryChordEdit = useCifraStore((s) => s.secondaryChordEdit);
 
   const [openPopover, setOpenPopover] = useState<'ext' | 'other' | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
   const barRef = useRef<HTMLDivElement | null>(null);
 
   const song = useMemo(
@@ -525,12 +532,56 @@ export const MobileChordBar: React.FC = () => {
   const PRIMARY_EXTENSIONS = ['2', '4', '6', '9', '11', '13'] as const;
   const EXTRA_EXTENSIONS = ['b5', '#5', 'b9', '#9', '#11', 'b13', 'add9', '6/9', '°', '°7', '+', 'alt', 'W/'] as const;
 
+  // Hide the chord touch keyboard automatically when a specialized editor (Staff, Rhythm, Inline Text or Secondary Chord) is active
+  if (staffEdit !== null || rhythmEdit !== null || inlineTextEdit !== null || secondaryChordEdit !== null) {
+    return null;
+  }
+
+  if (collapsed) {
+    return (
+      <div
+        data-testid="mobile-chord-bar-collapsed"
+        className="lg:hidden shrink-0 flex justify-center"
+      >
+        <button
+          type="button"
+          data-testid="mobile-chord-bar-expand"
+          aria-label="Mostrar teclado de acordes"
+          onClick={() => setCollapsed(false)}
+          className="flex h-8 items-center gap-1.5 rounded-xl bg-[#383838] px-3.5 text-xs font-semibold text-neutral-200 ring-1 ring-white/10 active:bg-[#444444] transition cursor-pointer"
+        >
+          <ChevronUp className="h-3.5 w-3.5 text-amber-300" />
+          <span>Teclado de acordes</span>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div
       ref={barRef}
       data-testid="mobile-chord-bar"
-      className="relative lg:hidden shrink-0 rounded-2xl bg-[#383838] p-2 space-y-1.5"
+      className="relative lg:hidden shrink-0 rounded-2xl bg-[#383838] p-2 pt-1 space-y-1.5"
     >
+      {/* Slim collapse strip so mobile/tablet users can tuck the keyboard away while reading or scrolling */}
+      <div className="flex items-center justify-between px-0.5">
+        <span className="text-[10px] font-medium text-neutral-400">
+          Compasso {mIdx + 1}
+        </span>
+        <button
+          type="button"
+          data-testid="mobile-chord-bar-collapse"
+          aria-label="Recolher teclado de acordes"
+          onClick={() => {
+            setOpenPopover(null);
+            setCollapsed(true);
+          }}
+          className="flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-neutral-400 hover:bg-white/10 hover:text-neutral-200 transition cursor-pointer"
+        >
+          <span>Ocultar</span>
+          <ChevronDown className="h-3 w-3" />
+        </button>
+      </div>
       {/* Chord Extensions Popover */}
       {openPopover === 'ext' && (
         <div

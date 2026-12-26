@@ -4,6 +4,7 @@ import type { FormHighlightGroup } from '../core/render/sceneTypes';
 export type FormHighlightColor = 'yellow' | 'orange' | 'green' | 'blue';
 export type StagePageLayout = 'all' | 'single' | 'line';
 export type StageLineScrollMode = 'bpm' | 'adaptive';
+export type StagePaperTheme = 'white' | 'warm' | 'dark';
 export type { FormHighlightGroup };
 
 export interface FormHighlightGroupFlags {
@@ -56,6 +57,8 @@ export interface UserSettingsData {
   stageLineCountIn: boolean;
   /** In "Em linha" mode: show discreet upward guide arrow below chart at ~25% */
   stageLineShowGuide: boolean;
+  /** Visual-only paper theme in Visualization / Stage Mode ('white' | 'warm' | 'dark') — never affects PDF export */
+  stagePaperTheme: StagePaperTheme;
   /** Resizable desktop left sidebar width in px (persisted across Editor & Visualization modes) */
   sidebarWidth: number;
   /** "Todas as músicas" filter by artist/composer ('' = all, '__none__' = sem artista) */
@@ -90,6 +93,7 @@ export const DEFAULT_USER_SETTINGS: UserSettingsData = {
   stageLineZoom: 1.0,
   stageLineCountIn: false,
   stageLineShowGuide: true,
+  stagePaperTheme: 'white',
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
   allSongsFilterArtist: '',
   allSongsFilterGenre: '',
@@ -132,6 +136,7 @@ function loadPersistedSettings(): UserSettingsData {
     const validAudioFilters: AllSongsAudioFilter[] = ['', 'has-audio', 'synced', 'no-audio'];
     const parsedGroups = parsed.formHighlightGroups;
     const validLayouts: StagePageLayout[] = ['all', 'single', 'line'];
+    const validPaperThemes: StagePaperTheme[] = ['white', 'warm', 'dark'];
     return {
       syncAudioWithDrive: Boolean(parsed.syncAudioWithDrive),
       autoDownloadDriveAudio: Boolean(parsed.autoDownloadDriveAudio),
@@ -160,6 +165,10 @@ function loadPersistedSettings(): UserSettingsData {
       stageLineCountIn: Boolean(parsed.stageLineCountIn),
       stageLineShowGuide:
         typeof parsed.stageLineShowGuide === 'boolean' ? parsed.stageLineShowGuide : true,
+      stagePaperTheme:
+        parsed.stagePaperTheme && validPaperThemes.includes(parsed.stagePaperTheme)
+          ? parsed.stagePaperTheme
+          : 'white',
       sidebarWidth:
         typeof parsed.sidebarWidth === 'number'
           ? clampSidebarWidth(parsed.sidebarWidth)
@@ -243,6 +252,7 @@ interface SettingsStoreState extends UserSettingsData {
   resetStageLineZoom: () => void;
   setStageLineCountIn: (enabled: boolean) => void;
   setStageLineShowGuide: (show: boolean) => void;
+  setStagePaperTheme: (theme: StagePaperTheme) => void;
   setSidebarWidth: (width: number) => void;
   setAllSongsFilterArtist: (artist: string) => void;
   setAllSongsFilterGenre: (genre: string) => void;
@@ -272,6 +282,7 @@ function extractData(s: SettingsStoreState): UserSettingsData {
     stageLineZoom: s.stageLineZoom,
     stageLineCountIn: s.stageLineCountIn,
     stageLineShowGuide: s.stageLineShowGuide,
+    stagePaperTheme: s.stagePaperTheme,
     sidebarWidth: s.sidebarWidth,
     allSongsFilterArtist: s.allSongsFilterArtist,
     allSongsFilterGenre: s.allSongsFilterGenre,
@@ -371,6 +382,12 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   setStageLineShowGuide: (show) => {
     if (show === get().stageLineShowGuide) return;
     set({ stageLineShowGuide: show });
+    persistSettings(extractData(get()));
+  },
+
+  setStagePaperTheme: (theme) => {
+    if (theme === get().stagePaperTheme) return;
+    set({ stagePaperTheme: theme });
     persistSettings(extractData(get()));
   },
 

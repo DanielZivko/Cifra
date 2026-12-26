@@ -91,7 +91,7 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
 }) => {
   const isOpen = openMenu === menuId;
   return (
-    <div className="relative flex items-center rounded-xl bg-[#2a2a2a] ring-1 ring-white/5">
+    <div className="sm:relative flex items-center rounded-xl bg-[#2a2a2a] ring-1 ring-white/5">
       <button
         type="button"
         title={title}
@@ -111,7 +111,7 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
         aria-label={moreAriaLabel}
         aria-expanded={isOpen}
         onClick={() => setOpenMenu(isOpen ? null : menuId)}
-        className={`flex h-8 w-4 items-center justify-center rounded-r-xl transition ${
+        className={`flex h-8 w-4 [@media(hover:none)]:w-6 items-center justify-center rounded-r-xl transition ${
           isOpen
             ? 'bg-amber-400 text-neutral-950'
             : 'text-neutral-400 hover:bg-[#444444] hover:text-white'
@@ -123,7 +123,7 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
       {isOpen && (
         <div
           role="menu"
-          className="absolute left-0 top-10 z-50 w-56 rounded-xl bg-[#262626] p-1.5 shadow-2xl ring-1 ring-white/15 text-xs"
+          className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[300px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-56 rounded-xl bg-[#262626] p-1.5 shadow-2xl ring-1 ring-white/15 text-xs"
         >
           {items.map((item) => (
             <button
@@ -134,7 +134,7 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
                 setOpenMenu(null);
                 item.onClick();
               }}
-              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
+              className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 [@media(hover:none)]:py-2.5 text-left transition ${
                 item.danger
                   ? 'text-rose-300 hover:bg-rose-500/20'
                   : 'text-neutral-100 hover:bg-white/10'
@@ -363,19 +363,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       ref={toolbarRef}
       className="relative flex min-h-[48px] sm:min-h-[54px] shrink-0 flex-wrap items-center justify-between gap-1.5 sm:gap-2 rounded-2xl bg-[#383838] px-2 sm:px-3 py-1.5 shadow-inner"
     >
-      {/* Mobile-only compact header controls (drawers for Músicas, Ferramentas, Inspetor) */}
-      <div className="flex w-full items-center justify-between gap-1.5 md:hidden">
-        <div className="flex items-center gap-1.5">
+      {/* Mobile-only compact header controls (drawers for Músicas, Ferramentas, Símbolos + 1-tap Undo/Redo) */}
+      <div className="flex w-full items-center justify-between gap-1 md:hidden">
+        <div className="flex items-center gap-1">
           {onOpenMobileSidebar && (
             <button
               type="button"
               data-testid="mobile-sidebar-btn"
               aria-label="Abrir lista de músicas e setlists"
               onClick={onOpenMobileSidebar}
-              className="flex h-8 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2.5 text-xs font-medium text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444]"
+              className="flex h-8 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2 text-xs font-medium text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444]"
             >
-              <ListMusic className="h-3.5 w-3.5" />
-              <span>Setlists</span>
+              <ListMusic className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden min-[380px]:inline">Setlists</span>
             </button>
           )}
           <button
@@ -384,13 +384,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             aria-label="Expandir ou recolher barra de ferramentas"
             aria-expanded={mobileToolsOpen}
             onClick={() => setMobileToolsOpen((v) => !v)}
-            className={`flex h-8 items-center gap-1 rounded-xl px-2.5 text-xs font-medium ring-1 ring-white/5 transition ${
+            className={`flex h-8 items-center gap-1 rounded-xl px-2 text-xs font-medium ring-1 ring-white/5 transition ${
               mobileToolsOpen
                 ? 'bg-amber-400 text-neutral-950'
                 : 'bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444]'
             }`}
           >
-            <Wrench className="h-3.5 w-3.5" />
+            <Wrench className="h-3.5 w-3.5 shrink-0" />
             <span>Ferramentas</span>
           </button>
           {onOpenMobileInspector && (
@@ -399,14 +399,36 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               data-testid="mobile-inspector-btn"
               aria-label="Abrir painel de símbolos e metadados"
               onClick={onOpenMobileInspector}
-              className="flex h-8 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2.5 text-xs font-medium text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444]"
+              className="flex h-8 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2 text-xs font-medium text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444]"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
               <span>Símbolos</span>
             </button>
           )}
         </div>
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            data-testid="mobile-undo-btn"
+            title="Desfazer (Ctrl/Cmd + Z)"
+            aria-label="Desfazer"
+            disabled={undoCount === 0}
+            onClick={undo}
+            className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] disabled:opacity-30 transition"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-redo-btn"
+            title="Refazer (Ctrl/Cmd + Shift + Z)"
+            aria-label="Refazer"
+            disabled={redoCount === 0}
+            onClick={redo}
+            className="hidden min-[420px]:flex h-8 w-8 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] disabled:opacity-30 transition"
+          >
+            <Redo2 className="h-3.5 w-3.5" />
+          </button>
           <button
             type="button"
             title="Modo de Visualização"
@@ -483,7 +505,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             'flex flex-col items-center justify-center gap-0.5 rounded-lg px-1.5 py-1.5 text-[10px] font-medium transition ring-1 ring-white/5';
 
           return (
-            <div className="relative">
+            <div className="sm:relative">
               <button
                 type="button"
                 data-testid="rhythm-toolbar-btn"
@@ -514,7 +536,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               {rhythmOpen && rhythmEdit && (
                 <div
                   data-testid="rhythm-popover"
-                  className="absolute left-0 top-10 z-50 w-[276px] rounded-xl bg-[#2b2b2b] p-2.5 shadow-2xl ring-1 ring-white/15"
+                  className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[310px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-[276px] rounded-xl bg-[#2b2b2b] p-2.5 shadow-2xl ring-1 ring-white/15"
                   onPointerDown={(e) => e.stopPropagation()}
                 >
                   <div className="mb-2 flex items-center justify-between gap-1.5">
@@ -812,7 +834,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           );
         })()}
 
-        <div className="relative">
+        <div className="sm:relative">
           <button
             type="button"
             title="Transpor tom / Enarmonia (# ↔ ♭)"
@@ -823,7 +845,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </button>
 
           {openMenu === 'transpose' && (
-            <div className="absolute left-0 top-10 z-50 w-52 rounded-xl bg-[#2b2b2b] p-2.5 shadow-2xl ring-1 ring-white/15">
+            <div className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[260px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-52 rounded-xl bg-[#2b2b2b] p-2.5 shadow-2xl ring-1 ring-white/15">
               <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-neutral-400">
                 Transposição Rápida
               </div>
@@ -976,7 +998,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           )}
         </button>
 
-        <div className="relative">
+        <div className="sm:relative">
           <button
             type="button"
             title="Exportar / Importar (.cifra, PDF, MusicXML)"
@@ -988,7 +1010,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </button>
 
           {openMenu === 'export' && (
-            <div className="absolute left-0 top-10 z-50 w-56 rounded-xl bg-[#2b2b2b] p-1.5 shadow-2xl ring-1 ring-white/15 text-xs">
+            <div className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[300px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-56 rounded-xl bg-[#2b2b2b] p-1.5 shadow-2xl ring-1 ring-white/15 text-xs">
               <button
                 type="button"
                 onClick={() => void handleExportPdf()}

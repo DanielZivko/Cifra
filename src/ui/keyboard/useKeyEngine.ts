@@ -114,12 +114,20 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
           }
         } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
           e.preventDefault();
-          if (!store.stepStagePage(1)) {
+          if (useSettingsStore.getState().stagePageLayout === 'line') {
+            const activeSong = store.getActiveSong();
+            const stepBeats = Math.max(2, (activeSong.meta.timeSignature.beats || 4) * 2);
+            store.seekStageAutoScrollBeat(store.stageAutoScrollBeat + stepBeats);
+          } else if (!store.stepStagePage(1)) {
             store.stepActiveSongInSetlist(1);
           }
         } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
           e.preventDefault();
-          if (!store.stepStagePage(-1)) {
+          if (useSettingsStore.getState().stagePageLayout === 'line') {
+            const activeSong = store.getActiveSong();
+            const stepBeats = Math.max(2, (activeSong.meta.timeSignature.beats || 4) * 2);
+            store.seekStageAutoScrollBeat(store.stageAutoScrollBeat - stepBeats);
+          } else if (!store.stepStagePage(-1)) {
             store.stepActiveSongInSetlist(-1);
           }
         } else if (e.key === 'ArrowDown') {

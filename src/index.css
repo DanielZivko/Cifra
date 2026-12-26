@@ -199,3 +199,25 @@ body,
   border-radius: 999px;
   background: transparent;
 }
+
+/* Touch-friendly sliders on tablets & smartphones: larger 22px thumb + 34px hit target */
+@media (hover: none) {
+  .cifra-slider {
+    height: 34px;
+    padding: 13px 0;
+    background-clip: content-box;
+    box-shadow: none;
+  }
+
+  .cifra-slider::-webkit-slider-thumb {
+    width: 22px;
+    height: 22px;
+    border-width: 2.5px;
+  }
+
+  .cifra-slider::-moz-range-thumb {
+    width: 22px;
+    height: 22px;
+    border-width: 2.5px;
+  }
+}

@@ -199,8 +199,10 @@ export const AppSelect: React.FC<AppSelectProps> = ({
         <div
           role="listbox"
           aria-label={ariaLabel}
-          className={`absolute z-50 ${menuWidthClass} ${
-            searchable ? 'flex flex-col max-h-[280px] overflow-hidden' : 'max-h-[268px] overflow-y-auto'
+          className={`absolute z-50 ${menuWidthClass} max-w-[calc(100vw-24px)] ${
+            searchable
+              ? 'flex flex-col max-h-[min(280px,55dvh)] overflow-hidden'
+              : 'max-h-[min(268px,55dvh)] overflow-y-auto'
           } rounded-xl bg-[#222222]/98 p-2 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md ${
             placement === 'top' ? 'bottom-[calc(100%+6px)]' : 'top-[calc(100%+6px)]'
           } ${align === 'left' ? 'left-0' : 'right-0'}`}
@@ -273,7 +275,7 @@ export const AppSelect: React.FC<AppSelectProps> = ({
                               onChange(opt.value);
                               setOpen(false);
                             }}
-                            className={`rounded-lg text-xs transition cursor-pointer ${
+                            className={`rounded-lg [@media(hover:none)]:min-h-[40px] text-xs transition cursor-pointer ${
                               isGrid
                                 ? 'px-1.5 py-1.5 text-center font-semibold'
                                 : 'flex w-full items-center justify-between px-2.5 py-1.5 text-left font-medium'

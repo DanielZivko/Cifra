@@ -33,6 +33,7 @@ import {
   isYouTubeMp3DownloadSupported,
   useYtCacheStatus,
 } from '../../audio/ytCacheManager';
+import { triggerHaptic } from '../../platform/haptics';
 
 interface PlayerDockProps {
   audioController: CifraAudioController | null;
@@ -149,13 +150,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
       setTapPulse(false);
       tapPulseTimerRef.current = null;
     }, 120);
-    try {
-      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-        navigator.vibrate(18);
-      }
-    } catch {
-      // Ignore vibration permission errors
-    }
+    triggerHaptic(18);
   };
 
   const activeYtId = song.audio?.videoId || song.audio?.resolvedYoutubeId;
@@ -514,7 +509,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
                   data-pulsing={tapPulse ? 'true' : 'false'}
                   aria-label="Marcar tempo (Tap)"
                   onPointerDown={triggerSyncTap}
-                  className={`rounded-md px-2.5 py-0.5 text-[10.5px] font-black tracking-wider text-white transition select-none cursor-pointer ${
+                  className={`rounded-md px-2.5 py-0.5 [@media(hover:none)]:min-h-[44px] [@media(hover:none)]:px-5 [@media(hover:none)]:text-sm text-[10.5px] font-black tracking-wider text-white transition select-none cursor-pointer ${
                     tapPulse
                       ? 'bg-rose-400 scale-95'
                       : 'bg-rose-500 hover:bg-rose-400 active:scale-95'
@@ -528,7 +523,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
                   title="Desfazer último ponto (Backspace)"
                   disabled={tapCount === 0}
                   onClick={undoSyncTap}
-                  className="rounded-md bg-[#323232] px-2 py-0.5 text-[10.5px] font-medium text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition cursor-pointer"
+                  className="rounded-md bg-[#323232] px-2 py-0.5 [@media(hover:none)]:min-h-[40px] [@media(hover:none)]:px-3 text-[10.5px] font-medium text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition cursor-pointer"
                 >
                   Desfazer
                 </button>
@@ -536,7 +531,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
                   type="button"
                   data-testid="touch-tap-stop-btn"
                   onClick={handleToggleSyncRecord}
-                  className="rounded-md bg-amber-400 px-2 py-0.5 text-[10.5px] font-bold text-neutral-950 hover:bg-amber-300 transition cursor-pointer"
+                  className="rounded-md bg-amber-400 px-2 py-0.5 [@media(hover:none)]:min-h-[40px] [@media(hover:none)]:px-3 text-[10.5px] font-bold text-neutral-950 hover:bg-amber-300 transition cursor-pointer"
                 >
                   Parar
                 </button>
@@ -595,7 +590,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
                     <div
                       role="tooltip"
                       data-testid="sync-autocomplete-tooltip"
-                      className="pointer-events-none absolute bottom-[calc(100%+8px)] right-0 z-50 w-64 rounded-xl bg-[#1d1d1d]/98 px-2.5 py-2 text-[10.5px] leading-snug text-amber-200 shadow-2xl ring-1 ring-amber-400/40 backdrop-blur-xs"
+                      className="pointer-events-none absolute bottom-[calc(100%+8px)] right-0 z-50 w-64 max-w-[calc(100vw-24px)] rounded-xl bg-[#1d1d1d]/98 px-2.5 py-2 text-[10.5px] leading-snug text-amber-200 shadow-2xl ring-1 ring-amber-400/40 backdrop-blur-xs"
                     >
                       {AUTO_COMPLETE_WARNING}
                     </div>
@@ -801,7 +796,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
               <div
                 role="dialog"
                 aria-label="Controle de velocidade"
-                className="absolute bottom-[calc(100%+10px)] right-0 z-50 w-[232px] rounded-xl bg-[#252525] p-3 text-neutral-100 shadow-2xl ring-1 ring-white/15"
+                className="absolute bottom-[calc(100%+10px)] right-0 z-50 w-[232px] max-w-[calc(100vw-24px)] rounded-xl bg-[#252525] p-3 text-neutral-100 shadow-2xl ring-1 ring-white/15"
               >
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-[11px] font-medium text-neutral-400">Velocidade</span>
@@ -935,7 +930,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
           onPointerMove={handleTimelinePointerMove}
           onPointerUp={handleTimelinePointerUp}
           onPointerCancel={handleTimelinePointerUp}
-          className="relative flex h-6 flex-1 cursor-pointer items-center select-none touch-none"
+          className="relative flex h-6 [@media(hover:none)]:h-9 flex-1 cursor-pointer items-center select-none touch-none"
         >
           {/* Base track */}
           <div className="h-2 w-full rounded-full bg-[#242424] overflow-hidden relative">

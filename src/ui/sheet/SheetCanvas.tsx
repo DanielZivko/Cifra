@@ -351,6 +351,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
   const formHighlightColor = useSettingsStore((s) => s.formHighlightColor);
   const formHighlightGroups = useSettingsStore((s) => s.formHighlightGroups);
   const stagePageLayout = useSettingsStore((s) => s.stagePageLayout);
+  const stagePaperTheme = useSettingsStore((s) => s.stagePaperTheme);
   const formHighlightSwatch = useMemo(
     () => (readOnly ? getFormHighlightSwatch(formHighlightColor) : null),
     [readOnly, formHighlightColor],
@@ -563,6 +564,22 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     startY: number;
     activated: boolean;
   } | null>(null);
+  // Touch tap vs scroll vs long-press measure selection state (preserves native vertical scrolling on touch!)
+  const touchSlotTapRef = useRef<{
+    pointerId: number;
+    measureIndex: number;
+    sourceMeasureIndex: number;
+    slotIndex: number;
+    beat: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+    longPressed: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const activateSlotRef = useRef<
+    (measureIndex: number, slotIndex: number, beat: number, shiftKey: boolean) => void
+  >(() => {});
   // Click + Drag barline resize state
   const barlineDragRef = useRef<BarlineDragState | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -904,9 +921,36 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
     }
   }, [secondaryChordEdit?.measureIndex, secondaryChordEdit?.slotIndex]);
 
-  // Global window pointer listeners for smooth Click+Drag selection AND Barline resizing!
+  // Global window pointer listeners for smooth Click+Drag selection, Touch tap/long-press & Barline resizing!
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
+      const touchTap = touchSlotTapRef.current;
+      if (touchTap && e.pointerId === touchTap.pointerId) {
+        if (!touchTap.longPressed) {
+          const dist = Math.hypot(e.clientX - touchTap.startX, e.clientY - touchTap.startY);
+          if (dist >= 10) {
+            touchTap.moved = true;
+            if (touchTap.timer !== null) {
+              clearTimeout(touchTap.timer);
+              touchTap.timer = null;
+            }
+          }
+        } else if (typeof document !== 'undefined' && typeof document.elementFromPoint === 'function') {
+          const el = document.elementFromPoint(e.clientX, e.clientY);
+          const slotEl = el?.closest?.('[data-slot-measure]');
+          const idxAttr = slotEl?.getAttribute('data-slot-measure');
+          if (idxAttr !== null && idxAttr !== undefined) {
+            const targetIdx = Number(idxAttr);
+            if (Number.isInteger(targetIdx)) {
+              setSelectionRange({
+                startMeasure: Math.min(touchTap.sourceMeasureIndex, targetIdx),
+                endMeasure: Math.max(touchTap.sourceMeasureIndex, targetIdx),
+              });
+            }
+          }
+        }
+      }
+
       const drag = dragSelectRef.current;
       if (drag && !drag.activated) {
         const dist = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
@@ -938,30 +982,55 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       }
     };
 
-    const onPointerUp = () => {
+    const onPointerUp = (e: PointerEvent) => {
+      const touchTap = touchSlotTapRef.current;
+      if (touchTap && e.pointerId === touchTap.pointerId) {
+        if (touchTap.timer !== null) {
+          clearTimeout(touchTap.timer);
+          touchTap.timer = null;
+        }
+        const shouldTap = !touchTap.moved && !touchTap.longPressed;
+        touchSlotTapRef.current = null;
+        if (shouldTap) {
+          activateSlotRef.current(touchTap.measureIndex, touchTap.slotIndex, touchTap.beat, false);
+        }
+      }
+      dragSelectRef.current = null;
+      barlineDragRef.current = null;
+    };
+
+    const onPointerCancel = (e: PointerEvent) => {
+      const touchTap = touchSlotTapRef.current;
+      if (touchTap && e.pointerId === touchTap.pointerId) {
+        if (touchTap.timer !== null) {
+          clearTimeout(touchTap.timer);
+          touchTap.timer = null;
+        }
+        touchSlotTapRef.current = null;
+      }
       dragSelectRef.current = null;
       barlineDragRef.current = null;
     };
 
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
     return () => {
+      if (touchSlotTapRef.current?.timer !== null && touchSlotTapRef.current?.timer !== undefined) {
+        clearTimeout(touchSlotTapRef.current.timer);
+      }
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
     };
   }, [setMeasureWidthScales, setSelectionRange]);
 
-  const handleSlotPointerDown = (
-    e: React.PointerEvent,
+  const activateSlot = (
     measureIndex: number,
     slotIndex: number,
     beat: number,
+    shiftKey: boolean,
   ) => {
-    if (e.button !== 0) return;
-    e.stopPropagation();
-    // Prevent browser focus/scroll jump when clicking an SVG slot while a text input is focused
-    e.preventDefault();
-
     preserveSheetScroll(() => {
       // Cleanly blur any active text input (inline sheet text, Inspector, Sidebar) BEFORE unmounting it
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -1003,19 +1072,10 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       const sourceMeasureIndex =
         linearView && linearSteps ? (linearSteps[measureIndex]?.measureIndex ?? measureIndex) : measureIndex;
 
-      // Begin click+drag measure selection (Normal View only)
-      if (!linearView) {
-        dragSelectRef.current = {
-          measureIndex,
-          startX: e.clientX,
-          startY: e.clientY,
-          activated: false,
-        };
-      }
       if (rhythmEdit) {
         retargetRhythmEdit(sourceMeasureIndex, slotIndex);
       } else {
-        setCursor({ measureIndex: sourceMeasureIndex, slotIndex }, !linearView && e.shiftKey);
+        setCursor({ measureIndex: sourceMeasureIndex, slotIndex }, !linearView && shiftKey);
       }
 
       if (syncMode === 'active' && audioController && song.audio?.syncMap) {
@@ -1040,6 +1100,75 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
         }
       }
     });
+  };
+  activateSlotRef.current = activateSlot;
+
+  const handleSlotPointerDown = (
+    e: React.PointerEvent,
+    measureIndex: number,
+    slotIndex: number,
+    beat: number,
+  ) => {
+    if (e.button !== 0) return;
+
+    // On touch devices (tablets/smartphones), do NOT call preventDefault() or start drag-select
+    // on pointerdown so native vertical scrolling stays silky smooth! Clean taps select the slot
+    // on pointerup, while holding stationary for 380ms starts measure-range selection.
+    if (e.pointerType === 'touch') {
+      if (touchSlotTapRef.current?.timer !== null && touchSlotTapRef.current?.timer !== undefined) {
+        clearTimeout(touchSlotTapRef.current.timer);
+      }
+      const sourceMeasureIndex =
+        linearView && linearSteps ? (linearSteps[measureIndex]?.measureIndex ?? measureIndex) : measureIndex;
+      const tapState = {
+        pointerId: e.pointerId,
+        measureIndex,
+        sourceMeasureIndex,
+        slotIndex,
+        beat,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false,
+        longPressed: false,
+        timer: null as ReturnType<typeof setTimeout> | null,
+      };
+      if (!linearView && !pickingAnchor) {
+        tapState.timer = setTimeout(() => {
+          if (touchSlotTapRef.current !== tapState || tapState.moved) return;
+          tapState.longPressed = true;
+          tapState.timer = null;
+          setSelectionRange({
+            startMeasure: sourceMeasureIndex,
+            endMeasure: sourceMeasureIndex,
+          });
+          try {
+            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+              navigator.vibrate(15);
+            }
+          } catch {
+            // ignore
+          }
+        }, 380);
+      }
+      touchSlotTapRef.current = tapState;
+      return;
+    }
+
+    e.stopPropagation();
+    // Prevent browser focus/scroll jump when clicking an SVG slot while a text input is focused
+    e.preventDefault();
+
+    // Begin click+drag measure selection (Normal View only, mouse/pen)
+    if (!linearView && !pickingAnchor) {
+      dragSelectRef.current = {
+        measureIndex,
+        startX: e.clientX,
+        startY: e.clientY,
+        activated: false,
+      };
+    }
+
+    activateSlot(measureIndex, slotIndex, beat, e.shiftKey);
   };
 
   const handleMeasurePointerEnter = (measureIndex: number) => {
@@ -1219,11 +1348,20 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       };
     }
 
+    const paperThemeFilterClass = !readOnly
+      ? ''
+      : stagePaperTheme === 'dark'
+        ? '[filter:invert(0.91)_hue-rotate(180deg)_contrast(1.06)]'
+        : stagePaperTheme === 'warm'
+          ? '[filter:sepia(0.22)_brightness(0.96)_contrast(1.02)]'
+          : '';
+
     return (
       <div
         key={page.pageIndex}
         data-testid="sheet-page"
-        className="relative mx-auto shrink-0 rounded-[4px] bg-white shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden"
+        data-paper-theme={readOnly ? stagePaperTheme : 'white'}
+        className={`relative mx-auto shrink-0 rounded-[4px] bg-white shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden transition-[filter] duration-200 ${paperThemeFilterClass}`}
         style={pageStyle}
       >
         <svg
@@ -1569,6 +1707,7 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
                         }
                       >
                         <rect
+                          data-slot-measure={sbox.measureIndex}
                           x={hitX}
                           y={hitY}
                           width={hitWidth}
@@ -2246,12 +2385,12 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
             );
           })}
 
-        {/* Direct On-Sheet Inline Secondary Chord Editor (Ctrl+K · Tab next beat · Enter commit) */}
+        {/* Direct On-Sheet Inline Secondary Chord Editor (Ctrl+K · Tab next beat · Enter commit · Touch buttons) */}
         {!readOnly && activeSecBox && secondaryChordEdit && (
           <div
             className="absolute z-30 flex items-center gap-1"
             style={{
-              left: `${secLeftPct}%`,
+              left: `${Math.min(72, secLeftPct)}%`,
               top: `${secTopPct}%`,
               transform: 'translateY(-100%)',
             }}
@@ -2277,21 +2416,52 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               onBlur={() => preserveSheetScroll(() => commitSecondaryChordEdit(false))}
               placeholder="Acorde sec."
               aria-label="Acorde secundário"
-              className="min-w-[64px] rounded bg-amber-50/95 px-1.5 py-0.5 text-[12px] font-bold text-neutral-900 placeholder-neutral-400 outline-none ring-1 ring-amber-500 shadow-sm"
-              style={{ width: `${Math.max(68, secondaryChordEdit.text.length * 8 + 20)}px` }}
+              className="min-w-[68px] rounded bg-amber-50/95 px-1.5 py-0.5 text-[16px] sm:text-[12px] font-bold text-neutral-900 placeholder-neutral-400 outline-none ring-1 ring-amber-500 shadow-sm"
+              style={{ width: `${Math.max(72, secondaryChordEdit.text.length * 8.5 + 22)}px` }}
             />
-            <span className="pointer-events-none whitespace-nowrap rounded bg-neutral-900/85 px-1.5 py-0.5 text-[9px] font-medium text-amber-200 shadow">
-              Tab próx · ↵
-            </span>
+            <div className="flex items-center gap-0.5 rounded-md bg-neutral-900/92 p-0.5 text-[10px] font-semibold text-amber-200 shadow-lg ring-1 ring-white/15">
+              <button
+                type="button"
+                data-testid="sec-chord-next-btn"
+                title="Avançar para o próximo tempo (Tab)"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => preserveSheetScroll(() => commitSecondaryChordEdit(true))}
+                className="rounded px-1.5 py-0.5 [@media(hover:none)]:px-2 [@media(hover:none)]:py-1 hover:bg-amber-400 hover:text-neutral-950 transition cursor-pointer"
+              >
+                Próx ⇥
+              </button>
+              <button
+                type="button"
+                data-testid="sec-chord-commit-btn"
+                title="Confirmar (Enter)"
+                aria-label="Confirmar acorde secundário"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => preserveSheetScroll(() => commitSecondaryChordEdit(false))}
+                className="rounded bg-amber-400/20 px-1.5 py-0.5 [@media(hover:none)]:px-2 [@media(hover:none)]:py-1 text-amber-300 hover:bg-amber-400 hover:text-neutral-950 transition cursor-pointer"
+              >
+                ✓
+              </button>
+              <button
+                type="button"
+                data-testid="sec-chord-cancel-btn"
+                title="Cancelar (Esc)"
+                aria-label="Cancelar acorde secundário"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => preserveSheetScroll(() => cancelSecondaryChordEdit())}
+                className="rounded px-1 py-0.5 [@media(hover:none)]:px-1.5 [@media(hover:none)]:py-1 text-neutral-400 hover:bg-rose-500/30 hover:text-rose-200 transition cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
           </div>
         )}
 
-        {/* Direct On-Sheet Inline Text Editor (NO Popup! ↑ moves above, ↓ moves below!) */}
+        {/* Direct On-Sheet Inline Text Editor (NO Popup! ↑/↓ or touch toggle moves above/below!) */}
         {!readOnly && activeInlineBox && inlineTextEdit && (
           <div
             className="absolute z-30 flex items-center gap-1"
             style={{
-              left: `${inlineLeftPct}%`,
+              left: `${Math.min(68, inlineLeftPct)}%`,
               top: `${inlineTopPct}%`,
             }}
             onPointerDown={(e) => e.stopPropagation()}
@@ -2318,12 +2488,50 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
               }}
               onBlur={() => preserveSheetScroll(() => commitInlineTextEdit())}
               placeholder="Texto na pauta..."
-              className="min-w-[115px] rounded bg-amber-50/95 px-1.5 py-0.5 text-[13.5px] font-medium text-neutral-900 placeholder-neutral-400 outline-none ring-1 ring-amber-500 shadow-sm"
-              style={{ width: `${Math.max(120, inlineTextEdit.text.length * 8.2 + 26)}px` }}
+              className="min-w-[115px] rounded bg-amber-50/95 px-1.5 py-0.5 text-[16px] sm:text-[13.5px] font-medium text-neutral-900 placeholder-neutral-400 outline-none ring-1 ring-amber-500 shadow-sm"
+              style={{ width: `${Math.max(122, inlineTextEdit.text.length * 8.5 + 28)}px` }}
             />
-            <span className="pointer-events-none whitespace-nowrap rounded bg-neutral-900/85 px-1.5 py-0.5 text-[9.5px] font-medium text-amber-200 shadow">
-              {inlineTextEdit.position === 'above' ? '↑ acima' : '↓ abaixo'} · ↑↓ mover · ↵
-            </span>
+            <div className="flex items-center gap-0.5 rounded-md bg-neutral-900/92 p-0.5 text-[10px] font-semibold text-amber-200 shadow-lg ring-1 ring-white/15">
+              <button
+                type="button"
+                data-testid="inline-text-pos-toggle"
+                title="Alternar texto acima ou abaixo do compasso (↑/↓)"
+                aria-label="Alternar posição do texto acima ou abaixo"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  preserveSheetScroll(() =>
+                    updateInlineTextEdit({
+                      position: inlineTextEdit.position === 'above' ? 'below' : 'above',
+                    }),
+                  )
+                }
+                className="whitespace-nowrap rounded px-1.5 py-0.5 [@media(hover:none)]:px-2 [@media(hover:none)]:py-1 hover:bg-amber-400 hover:text-neutral-950 transition cursor-pointer"
+              >
+                {inlineTextEdit.position === 'above' ? '↑ acima' : '↓ abaixo'}
+              </button>
+              <button
+                type="button"
+                data-testid="inline-text-commit-btn"
+                title="Confirmar texto (Enter)"
+                aria-label="Confirmar texto"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => preserveSheetScroll(() => commitInlineTextEdit())}
+                className="rounded bg-amber-400/20 px-1.5 py-0.5 [@media(hover:none)]:px-2 [@media(hover:none)]:py-1 text-amber-300 hover:bg-amber-400 hover:text-neutral-950 transition cursor-pointer"
+              >
+                ✓
+              </button>
+              <button
+                type="button"
+                data-testid="inline-text-cancel-btn"
+                title="Cancelar texto (Esc)"
+                aria-label="Cancelar texto"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => preserveSheetScroll(() => cancelInlineTextEdit())}
+                className="rounded px-1 py-0.5 [@media(hover:none)]:px-1.5 [@media(hover:none)]:py-1 text-neutral-400 hover:bg-rose-500/30 hover:text-rose-200 transition cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
           </div>
         )}
 

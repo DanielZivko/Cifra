@@ -1,10 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Headphones, Music, RotateCcw, X } from 'lucide-react';
+import { ChevronsRight, Headphones, Music, Pause, RotateCcw, X } from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
 import { useCifraStore } from './store/useCifraStore';
 import { useSettingsStore } from './store/useSettingsStore';
 import { cifraDb, flushPendingDbWrites } from './store/db';
 import type { IrealPlaylistInput } from './core/library/libraryUtils';
 import { isNativeMacApp } from './platform/tauriBridge';
+import { useScreenWakeLock } from './platform/screenWakeLock';
+import { triggerHaptic } from './platform/haptics';
 import { CifraAudioController } from './audio/audioController';
 import { useSongAudioLoader } from './audio/useSongAudioLoader';
 import {
@@ -35,7 +39,13 @@ import {
 
 function isDesktopViewport(): boolean {
   if (typeof window === 'undefined') return true;
-  return window.innerWidth >= 768;
+  if (window.innerWidth < 768) return false;
+  // On touch tablets in portrait (< 1024px), default the Setlists sidebar collapsed so the sheet gets full width
+  const isTouchDevice =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+  if (isTouchDevice && window.innerWidth < 1024) return false;
+  return true;
 }
 
 export const App: React.FC = () => {
@@ -48,6 +58,14 @@ export const App: React.FC = () => {
   const stagePageLayout = useSettingsStore((s) => s.stagePageLayout);
   const stageLineZoom = useSettingsStore((s) => s.stageLineZoom);
   const resetStageLineZoom = useSettingsStore((s) => s.resetStageLineZoom);
+  const stageAutoScrollActive = useCifraStore((s) => s.stageAutoScrollActive);
+  const setStageAutoScrollActive = useCifraStore((s) => s.setStageAutoScrollActive);
+  const stageTotalPages = useCifraStore((s) => s.stageTotalPages);
+  const activeSongId = useCifraStore((s) => s.activeSongId);
+  const activeSetlistId = useCifraStore((s) => s.activeSetlistId);
+  const songs = useCifraStore((s) => s.songs);
+  const setlists = useCifraStore((s) => s.setlists);
+  const audioIsPlaying = useCifraStore((s) => s.audioRuntime.isPlaying);
   const activeStageZoom = stagePageLayout === 'line' ? stageLineZoom : stageZoom;
   const sidebarOpen = useCifraStore((s) => s.sidebarOpen);
   const sidebarExpanded = useCifraStore((s) => s.sidebarExpanded);
@@ -62,8 +80,180 @@ export const App: React.FC = () => {
   // Default open on desktop in Visualization Mode; collapsed slide-over drawer on mobile phones
   const [stageSidebarOpen, setStageSidebarOpen] = useState<boolean>(() => isDesktopViewport());
   const [stageFullscreen, setStageFullscreen] = useState<boolean>(false);
+  const [singlePageHintVisible, setSinglePageHintVisible] = useState<boolean>(false);
   const [mobileDrawer, setMobileDrawer] = useState<'sidebar' | 'inspector' | null>(null);
   const [mobilePlayerOpen, setMobilePlayerOpen] = useState(false);
+
+  // Keep screen awake automatically whenever Visualization / Stage Mode is active
+  useScreenWakeLock(focusMode);
+
+  // One-time 2.5s touch zones hint the first time a touch user enters 1-page mode on a multi-page song
+  useEffect(() => {
+    if (!focusMode || stagePageLayout !== 'single' || stageTotalPages <= 1) {
+      setSinglePageHintVisible(false);
+      return;
+    }
+    const isTouch =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+    if (!isTouch) return;
+    const HINT_KEY = 'cifra_single_page_hint_seen_v1';
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem(HINT_KEY) === '1') {
+        return;
+      }
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(HINT_KEY, '1');
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    setSinglePageHintVisible(true);
+    const timer = setTimeout(() => setSinglePageHintVisible(false), 2500);
+    return () => clearTimeout(timer);
+  }, [focusMode, stagePageLayout, stageTotalPages]);
+
+  // Sync active song metadata & hardware transport controls to OS MediaSession (lockscreen / Bluetooth)
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !navigator.mediaSession) {
+      return;
+    }
+    const ms = navigator.mediaSession;
+    const activeSong = songs.find((s) => s.id === activeSongId) ?? songs[0];
+    const activeSetlist = activeSetlistId
+      ? setlists.find((sl) => sl.id === activeSetlistId)
+      : undefined;
+    try {
+      if (activeSong && typeof MediaMetadata !== 'undefined') {
+        ms.metadata = new MediaMetadata({
+          title: activeSong.meta.title || 'Sem Título',
+          artist: activeSong.meta.composer || 'Cifra',
+          album: activeSetlist?.name || activeSong.meta.genre || 'Cifra',
+        });
+      }
+      ms.playbackState = audioIsPlaying ? 'playing' : 'paused';
+    } catch {
+      // Ignore browser MediaSession metadata restrictions
+    }
+  }, [songs, setlists, activeSongId, activeSetlistId, audioIsPlaying]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !navigator.mediaSession) {
+      return;
+    }
+    const ms = navigator.mediaSession;
+    const safeSetHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Unsupported action on this browser
+      }
+    };
+    safeSetHandler('play', () => audioRef.current?.play());
+    safeSetHandler('pause', () => audioRef.current?.pause());
+    safeSetHandler('seekbackward', (details) => {
+      const offsetMs = (details?.seekOffset ?? 5) * 1000;
+      audioRef.current?.rewindMs(offsetMs);
+    });
+    safeSetHandler('seekforward', (details) => {
+      const ctrl = audioRef.current;
+      if (!ctrl) return;
+      const offsetMs = (details?.seekOffset ?? 5) * 1000;
+      ctrl.seekToMs(ctrl.getCurrentTimeMs() + offsetMs);
+    });
+    safeSetHandler('previoustrack', () => useCifraStore.getState().stepActiveSongInSetlist(-1));
+    safeSetHandler('nexttrack', () => useCifraStore.getState().stepActiveSongInSetlist(1));
+    return () => {
+      safeSetHandler('play', null);
+      safeSetHandler('pause', null);
+      safeSetHandler('seekbackward', null);
+      safeSetHandler('seekforward', null);
+      safeSetHandler('previoustrack', null);
+      safeSetHandler('nexttrack', null);
+    };
+  }, []);
+
+  // Android native hardware/gesture Back button handler: closes overlays/fullscreen cleanly instead of exiting the app
+  const backStateRef = useRef({
+    stageFullscreen,
+    stageSidebarOpen,
+    mobileDrawer,
+    mobilePlayerOpen,
+  });
+  backStateRef.current = { stageFullscreen, stageSidebarOpen, mobileDrawer, mobilePlayerOpen };
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let handle: { remove: () => Promise<void> } | null = null;
+    void CapApp.addListener('backButton', () => {
+      const settings = useSettingsStore.getState();
+      if (settings.settingsModalOpen) {
+        settings.setSettingsModalOpen(false);
+        return;
+      }
+      const st = useCifraStore.getState();
+      if (st.commandPaletteOpen) {
+        st.setCommandPaletteOpen(false);
+        return;
+      }
+      if (st.patternModalOpen) {
+        st.setPatternModalOpen(false);
+        return;
+      }
+      if (st.duplicateModalOpen) {
+        st.setDuplicateModalOpen(false);
+        return;
+      }
+      if (st.pendingImportConflicts) {
+        st.cancelImportConflict();
+        return;
+      }
+      const ui = backStateRef.current;
+      if (ui.mobileDrawer) {
+        setMobileDrawer(null);
+        return;
+      }
+      if (st.focusMode && ui.stageFullscreen) {
+        setStageFullscreen(false);
+        return;
+      }
+      if (st.focusMode && ui.stageSidebarOpen && typeof window !== 'undefined' && window.innerWidth < 768) {
+        setStageSidebarOpen(false);
+        return;
+      }
+      if (st.inlineTextEdit) {
+        st.cancelInlineTextEdit();
+        return;
+      }
+      if (st.secondaryChordEdit) {
+        st.cancelSecondaryChordEdit();
+        return;
+      }
+      if (st.staffEdit) {
+        st.closeStaffEdit();
+        return;
+      }
+      if (st.rhythmEdit) {
+        st.closeRhythmEdit();
+        return;
+      }
+      if (ui.mobilePlayerOpen) {
+        setMobilePlayerOpen(false);
+        return;
+      }
+      if (!st.focusMode) {
+        st.toggleFocusMode();
+        return;
+      }
+      void CapApp.minimizeApp().catch(() => {});
+    }).then((h) => {
+      handle = h;
+    });
+    return () => {
+      void handle?.remove();
+    };
+  }, []);
 
   useEffect(() => {
     if (focusMode) {
@@ -341,8 +531,11 @@ export const App: React.FC = () => {
       suppressStageClickUntilRef.current = performance.now() + 400;
       const delta: -1 | 1 = dx < 0 ? 1 : -1;
       const st = useCifraStore.getState();
-      if (!st.stepStagePage(delta)) {
+      if (st.stepStagePage(delta)) {
+        triggerHaptic(12);
+      } else {
         st.stepActiveSongInSetlist(delta);
+        triggerHaptic(14);
       }
     }
   };
@@ -358,11 +551,11 @@ export const App: React.FC = () => {
       if (rect.width > 0) {
         const relX = (e.clientX - rect.left) / rect.width;
         if (relX >= 0.65) {
-          st.stepStagePage(1);
+          if (st.stepStagePage(1)) triggerHaptic(12);
           return;
         }
         if (relX <= 0.35) {
-          st.stepStagePage(-1);
+          if (st.stepStagePage(-1)) triggerHaptic(12);
           return;
         }
       }
@@ -507,6 +700,70 @@ export const App: React.FC = () => {
                   suppressStageClickUntilRef.current = performance.now() + 350;
                 }}
               />
+            )}
+
+            {/* Discreet bottom-left floating Auto-Scroll / Audio toggle while in Fullscreen "Em linha" mode */}
+            {stageFullscreen && stagePageLayout === 'line' && (
+              <button
+                type="button"
+                data-testid="stage-fullscreen-line-ctrl"
+                aria-label={
+                  audioIsPlaying
+                    ? 'Pausar áudio'
+                    : stageAutoScrollActive
+                      ? 'Pausar auto-scroll'
+                      : 'Iniciar auto-scroll'
+                }
+                title={
+                  audioIsPlaying
+                    ? 'Pausar áudio'
+                    : stageAutoScrollActive
+                      ? 'Pausar auto-scroll'
+                      : 'Iniciar auto-scroll (sem áudio)'
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (audioIsPlaying) {
+                    audioRef.current?.pause();
+                  } else {
+                    setStageAutoScrollActive(!stageAutoScrollActive);
+                  }
+                }}
+                className={`absolute bottom-3 left-3 z-30 flex min-h-[40px] [@media(hover:none)]:min-h-[44px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold shadow-2xl backdrop-blur transition active:scale-95 cursor-pointer ${
+                  audioIsPlaying
+                    ? 'bg-amber-400/90 text-neutral-950 ring-1 ring-amber-300'
+                    : stageAutoScrollActive
+                      ? 'bg-emerald-400/90 text-neutral-950 ring-1 ring-emerald-300'
+                      : 'bg-[#1f1f1f]/75 text-emerald-300 ring-1 ring-emerald-400/40 hover:bg-[#1f1f1f]/95'
+                }`}
+              >
+                {audioIsPlaying ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5 fill-current shrink-0" />
+                    <span>Áudio</span>
+                  </>
+                ) : stageAutoScrollActive ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5 fill-current shrink-0" />
+                    <span>Auto-scroll</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronsRight className="h-4 w-4 shrink-0" />
+                    <span>Auto-scroll</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {/* One-time subtle 2.5s touch zones guide in 1-page multi-page mode */}
+            {singlePageHintVisible && stagePageLayout === 'single' && stageTotalPages > 1 && (
+              <div
+                data-testid="single-page-touch-hint"
+                className="pointer-events-none absolute bottom-4 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-full bg-[#1a1a1a]/90 px-4 py-1.5 text-[11px] font-medium text-amber-200 shadow-2xl ring-1 ring-amber-400/40 backdrop-blur"
+              >
+                ‹ Anterior · Centro: tela cheia · Próxima ›
+              </div>
             )}
 
             {/* Floating bottom-right button to reset zoom back to 100% whenever zoomed */}

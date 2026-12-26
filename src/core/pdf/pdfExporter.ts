@@ -13,6 +13,7 @@ import fontkit from '@pdf-lib/fontkit';
 import type { SongDocument } from '../model/types';
 import { layoutSongScene } from '../render/layoutEngine';
 import type { FontKey, RenderPage, RenderPrimitive } from '../render/sceneTypes';
+import { Capacitor } from '@capacitor/core';
 import { invokeSaveExportFile, isNativeMacApp, isTauriDesktop } from '../../platform/tauriBridge';
 
 export interface FontBytesMap {
@@ -250,6 +251,27 @@ export function sanitizeExportFilename(raw: string, fallback = 'cifra'): string 
   return ascii || fallback;
 }
 
+function isTouchMobileEnvironment(): boolean {
+  if (Capacitor.isNativePlatform()) return true;
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  try {
+    return window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+  } catch {
+    return false;
+  }
+}
+
+function fallbackBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function triggerDownload(bytes: Uint8Array | string, filename: string, mimeType: string): void {
   if (isTauriDesktop()) {
     const rawBytes =
@@ -273,12 +295,32 @@ export function triggerDownload(bytes: Uint8Array | string, filename: string, mi
   }
   const blobPart = typeof bytes === 'string' ? bytes : new Uint8Array(bytes);
   const blob = new Blob([blobPart], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+  // On Android/iOS Capacitor apps and mobile touch browsers, `<a download="blob:...">`
+  // often fails silently inside WebViews. Use the native OS Share Sheet when available!
+  if (
+    isTouchMobileEnvironment() &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof File !== 'undefined'
+  ) {
+    try {
+      const file = new File([blob], filename, { type: mimeType || 'application/octet-stream' });
+      const canShareFiles =
+        typeof navigator.canShare === 'function'
+          ? navigator.canShare({ files: [file] })
+          : Capacitor.isNativePlatform();
+      if (canShareFiles) {
+        void navigator.share({ files: [file], title: filename }).catch((err: unknown) => {
+          if ((err as { name?: string } | null)?.name === 'AbortError') return;
+          fallbackBlobDownload(blob, filename);
+        });
+        return;
+      }
+    } catch {
+      // Fall back to standard blob download below
+    }
+  }
+
+  fallbackBlobDownload(blob, filename);
 }
