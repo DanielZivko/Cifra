@@ -14,9 +14,16 @@ import {
   buildDriveAudioFileName,
   computeAudioBytesHash,
   downloadDriveAudioForSong,
+  isCachedAudioValidForSong,
+  isIncompleteAudioBuffer,
+  isSuspiciousRemoteAudioSize,
   syncLocalAndYouTubeAudiosToDrive,
   trashAllDriveAudioFiles,
 } from '../src/sync/audioDriveSync';
+import {
+  ensureYouTubeMp3Cached,
+  resetYtCacheManagerForTests,
+} from '../src/audio/ytCacheManager';
 import {
   computeCanonicalHash,
   computeMusicalContentHashIgnoringVersion,
@@ -1127,5 +1134,190 @@ describe('large library sync resilience', () => {
 
     expect(computeCanonicalHash(song)).toBe(refHash(song));
     expect(computeCanonicalHash(tricky)).toBe(refHash(tricky));
+  });
+
+  it('detects unfinalized/truncated MP3 buffers, blocks premature uploads, self-heals truncated Drive MP3s in place, and invalidates stale mobile caches', async () => {
+    /** Builds an MP3 buffer matching real ffmpeg Lavf/LAME header layout (`ID3v2.4` + MPEG frame + `Xing`/`Info`) */
+    const buildMp3WithHeader = (
+      totalBytes: number,
+      tag: 'Xing' | 'Info',
+      frames: number,
+      declaredBytes: number,
+    ): ArrayBuffer => {
+      const buf = new Uint8Array(totalBytes);
+      // ID3v2.4 header (10 bytes) + 35-byte body -> MPEG frame starts at offset 45
+      buf.set([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23], 0);
+      // MPEG1 Layer3 192kbps 48kHz frame sync at offset 45
+      buf.set([0xff, 0xfb, 0xb4, 0x00], 45);
+      // Xing/Info header at offset 81 (45 + 36)
+      const tagBytes = Array.from(tag).map((c) => c.charCodeAt(0));
+      buf.set(tagBytes, 81);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(85, 0x0000000f, false); // flags: frames + bytes + toc + quality
+      dv.setUint32(89, frames, false);
+      dv.setUint32(93, declaredBytes, false);
+      return buf.buffer;
+    };
+
+    const truncatedMidEncode = buildMp3WithHeader(262_144, 'Xing', 0, 0);
+    const truncatedMidTransfer = buildMp3WithHeader(262_144, 'Info', 8905, 5_129_856);
+    const completeMp3 = buildMp3WithHeader(600_000, 'Info', 1040, 599_955);
+
+    // 1. Integrity detector catches both unfinalized ffmpeg Xing(0/0) and truncated transfers
+    expect(isIncompleteAudioBuffer(truncatedMidEncode, 'audio/mpeg', 'yt__DeiYR0eST7U.mp3')).toBe(true);
+    expect(isIncompleteAudioBuffer(truncatedMidTransfer, 'audio/mpeg', 'yt__DeiYR0eST7U.mp3')).toBe(true);
+    expect(isIncompleteAudioBuffer(completeMp3, 'audio/mpeg', 'yt__DeiYR0eST7U.mp3')).toBe(false);
+
+    // 2. Suspicious remote size flags both O Vento (262,144 B) and Eva (2,359,296 B = 9 * 256 KB)
+    expect(isSuspiciousRemoteAudioSize(262_144, 'yt__DeiYR0eST7U.mp3')).toBe(true);
+    expect(isSuspiciousRemoteAudioSize(2_359_296, 'yt__l86drhSgUEU.mp3')).toBe(true);
+    expect(isSuspiciousRemoteAudioSize(5_129_901, 'yt__DeiYR0eST7U.mp3')).toBe(false);
+
+    const complete96kMp3 = buildMp3WithHeader(300_000, 'Info', 1040, 299_955);
+
+    // 3. Mobile cache validator rejects unfinalized/truncated MP3s and smaller unknown buffers,
+    // while accepting a verified-complete re-compressed 96 kbps MP3 even if .cifra still has older larger size
+    const songWithRepairedRef = makeSong('song_ovento', 'O Vento', 'C', 1000);
+    songWithRepairedRef.audio = {
+      sourceType: 'youtube',
+      url: 'https://www.youtube.com/watch?v=DeiYR0eST7U',
+      videoId: 'DeiYR0eST7U',
+      driveAudioFileId: 'drv_ovento',
+      driveAudioFileName: 'yt__DeiYR0eST7U.mp3',
+      driveAudioMimeType: 'audio/mpeg',
+      driveAudioSizeBytes: 600_000,
+    };
+    expect(isCachedAudioValidForSong(truncatedMidEncode, songWithRepairedRef, 'audio/mpeg', 'yt__DeiYR0eST7U.mp3')).toBe(false);
+    expect(isCachedAudioValidForSong(truncatedMidTransfer, songWithRepairedRef, 'audio/mpeg', 'yt__DeiYR0eST7U.mp3')).toBe(false);
+    expect(isCachedAudioValidForSong(new ArrayBuffer(262_144), songWithRepairedRef, 'audio/mp4', 'local.m4a')).toBe(false);
+    expect(isCachedAudioValidForSong(complete96kMp3, songWithRepairedRef, 'audio/mpeg', 'yt__DeiYR0eST7U.mp3')).toBe(true);
+    expect(isCachedAudioValidForSong(completeMp3, songWithRepairedRef, 'audio/mpeg', 'yt__DeiYR0eST7U.mp3')).toBe(true);
+
+    // 4. Uploader refuses unfinalized MP3 and refuses while download is in progress, then self-heals truncated Drive file IN PLACE
+    const binFiles = new Map<string, { info: DriveBinaryFileInfo; bytes: ArrayBuffer }>();
+    const upsertCalls: Array<{ existingFileId?: string; size: number }> = [];
+    const mockDrive: DriveSyncStorage = new MockGoogleDriveStorage();
+    mockDrive.ensureAudioFolder = async () => 'folder_audio';
+    mockDrive.listFilesInFolder = async () => Array.from(binFiles.values()).map((b) => b.info);
+    mockDrive.upsertBinaryFile = async (_parentId, existingFileId, fileName, mimeType, bytes) => {
+      const id = existingFileId ?? `drv_bin_${binFiles.size + 1}`;
+      upsertCalls.push({ existingFileId, size: bytes.byteLength });
+      const info: DriveBinaryFileInfo = { id, name: fileName, mimeType, sizeBytes: bytes.byteLength };
+      binFiles.set(id, { info, bytes });
+      return info;
+    };
+    mockDrive.downloadBinaryFile = async (fileId) => {
+      const entry = binFiles.get(fileId);
+      if (!entry) throw new Error('404');
+      return entry.bytes;
+    };
+
+    // Pre-seed Drive with the broken 262,144-byte file (exact O Vento scenario!)
+    binFiles.set('drv_ovento', {
+      info: {
+        id: 'drv_ovento',
+        name: 'yt__DeiYR0eST7U.mp3',
+        mimeType: 'audio/mpeg',
+        sizeBytes: 262_144,
+      },
+      bytes: truncatedMidEncode,
+    });
+
+    const songBeforeRepair = makeSong('song_ovento', 'O Vento', 'C', 1000);
+    songBeforeRepair.audio = {
+      sourceType: 'youtube',
+      url: 'https://www.youtube.com/watch?v=DeiYR0eST7U',
+      videoId: 'DeiYR0eST7U',
+      driveAudioFileId: 'drv_ovento',
+      driveAudioFileName: 'yt__DeiYR0eST7U.mp3',
+      driveAudioMimeType: 'audio/mpeg',
+      driveAudioSizeBytes: 262_144,
+    };
+
+    const origFetch = globalThis.fetch;
+    resetYtCacheManagerForTests();
+    try {
+      // 4a. If local server returns unfinalized Xing(0/0) bytes, uploader MUST NOT upload them
+      globalThis.fetch = vi.fn(async () => new Response(truncatedMidEncode, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } })) as typeof fetch;
+      const freshSong = makeSong('song_fresh', 'Nova', 'C', 1000);
+      freshSong.audio = { sourceType: 'youtube', url: 'https://youtu.be/Fresh123456', videoId: 'Fresh123456' };
+      const blockedRes = await syncLocalAndYouTubeAudiosToDrive({
+        storage: mockDrive,
+        rootFolderId: 'folder_root',
+        songs: [freshSong],
+      });
+      expect(blockedRes.uploadedCount).toBe(0);
+      expect(upsertCalls).toHaveLength(0);
+
+      // 4b. If ytCacheManager is actively downloading videoId, uploader MUST NOT fetch partial file
+      let releaseDownload!: () => void;
+      globalThis.fetch = vi.fn(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/yt-cache/download')) {
+          await new Promise<void>((resolve) => {
+            releaseDownload = resolve;
+          });
+          return new Response(JSON.stringify({ ok: true, audioUrl: '/api/yt-cache/file/InFlight123.mp3' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(completeMp3, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+      }) as typeof fetch;
+      const dlPromise = ensureYouTubeMp3Cached('InFlight123');
+      const inFlightSong = makeSong('song_inflight', 'Baixando', 'G', 1000);
+      inFlightSong.audio = { sourceType: 'youtube', url: 'https://youtu.be/InFlight123', videoId: 'InFlight123' };
+      const skippedWhileDownloading = await syncLocalAndYouTubeAudiosToDrive({
+        storage: mockDrive,
+        rootFolderId: 'folder_root',
+        songs: [inFlightSong],
+      });
+      expect(skippedWhileDownloading.uploadedCount).toBe(0);
+      releaseDownload();
+      await dlPromise;
+
+      // 4c. When local Mac has the complete 600 KB MP3, sync repairs drv_ovento IN PLACE (PATCH existingFileId!)
+      globalThis.fetch = vi.fn(async () => new Response(completeMp3, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } })) as typeof fetch;
+      const repairRes = await syncLocalAndYouTubeAudiosToDrive({
+        storage: mockDrive,
+        rootFolderId: 'folder_root',
+        songs: [songBeforeRepair],
+      });
+      expect(repairRes.uploadedCount).toBe(1);
+      expect(upsertCalls).toEqual([{ existingFileId: 'drv_ovento', size: 600_000 }]);
+      expect(repairRes.updates).toHaveLength(1);
+      expect(repairRes.updates[0].driveAudioFileId).toBe('drv_ovento');
+      expect(repairRes.updates[0].driveAudioSizeBytes).toBe(600_000);
+
+      // 5. downloadDriveAudioForSong rejects a truncated download, while accepting a verified-complete 96k re-encoded MP3
+      mockDrive.downloadBinaryFile = async () => truncatedMidTransfer;
+      await expect(downloadDriveAudioForSong(mockDrive, songWithRepairedRef)).rejects.toThrow(/incompleto/i);
+      mockDrive.downloadBinaryFile = async () => complete96kMp3;
+      const dl96k = await downloadDriveAudioForSong(mockDrive, songWithRepairedRef);
+      expect(dl96k?.size).toBe(300_000);
+
+      // 6. GoogleDriveClient.downloadBinaryFile detects Content-Length truncation and retries cleanly
+      let dlAttempts = 0;
+      const mockClientFetch = vi.fn(async () => {
+        dlAttempts += 1;
+        if (dlAttempts === 1) {
+          return new Response(new Uint8Array(100), {
+            status: 200,
+            headers: { 'Content-Length': '600000', 'Content-Type': 'audio/mpeg' },
+          });
+        }
+        return new Response(completeMp3, {
+          status: 200,
+          headers: { 'Content-Length': String(completeMp3.byteLength), 'Content-Type': 'audio/mpeg' },
+        });
+      }) as typeof fetch;
+      const client = new GoogleDriveClient(async () => 'tok', mockClientFetch);
+      const downloaded = await client.downloadBinaryFile('drv_ovento');
+      expect(dlAttempts).toBe(2);
+      expect(downloaded.byteLength).toBe(600_000);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetYtCacheManagerForTests();
+    }
   });
 });

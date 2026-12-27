@@ -1,7 +1,8 @@
 import type { SongDocument } from '../core/model/types';
 import { genId } from '../core/model/defaults';
 import { isNativeMacApp } from '../platform/tauriBridge';
-import { loadAudioFileFromDb, saveAudioFileToDb } from '../store/db';
+import { deleteAudioFileFromDb, loadAudioFileFromDb, saveAudioFileToDb } from '../store/db';
+import { isCachedAudioValidForSong } from '../sync/audioDriveSync';
 import { useCifraStore } from '../store/useCifraStore';
 import type { CifraAudioController } from './audioController';
 
@@ -14,7 +15,8 @@ export function isSupportedAudioFile(file: Pick<File, 'name' | 'type'>): boolean
 
 export function buildLocalAudioSourceKey(song: SongDocument): string | null {
   if (song.audio?.sourceType !== 'local') return null;
-  return `local:${song.id}:${song.audio.localAudioId ?? song.audio.driveAudioFileId ?? song.audio.localFileName ?? ''}`;
+  const sizePart = song.audio.driveAudioSizeBytes ? `:${song.audio.driveAudioSizeBytes}` : '';
+  return `local:${song.id}:${song.audio.localAudioId ?? song.audio.driveAudioFileId ?? song.audio.localFileName ?? ''}${sizePart}`;
 }
 
 /**
@@ -53,12 +55,39 @@ export async function attachLocalAudioFileToActiveSong(
   }
 
   try {
-    const bytes = await file.arrayBuffer();
-    const mimeType = file.type || 'audio/mpeg';
-    await saveAudioFileToDb(song.id, localAudioId, file.name, mimeType, bytes);
+    let bytes = await file.arrayBuffer();
+    let mimeType = file.type || 'audio/mpeg';
+    let storedName = file.name;
+
+    // On native macOS, compress large local audio files to lightweight 96 kbps MP3
+    // before persisting so Google Drive & mobile storage stay tiny.
+    if (isNativeMacApp() && bytes.byteLength > 256 * 1024) {
+      try {
+        const compRes = await fetch(
+          `/api/audio/compress?filename=${encodeURIComponent(file.name)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': mimeType },
+            body: bytes,
+          },
+        );
+        if (compRes.status === 200) {
+          const compressed = await compRes.arrayBuffer();
+          if (compressed.byteLength > 1024 && compressed.byteLength < bytes.byteLength) {
+            bytes = compressed;
+            mimeType = 'audio/mpeg';
+            storedName = file.name.replace(/\.[^.]+$/, '') + '.mp3';
+          }
+        }
+      } catch {
+        // Keep original bytes if compression fails
+      }
+    }
+
+    await saveAudioFileToDb(song.id, localAudioId, storedName, mimeType, bytes);
 
     if (isNativeMacApp()) {
-      const url = `/api/local-audio/save?songId=${encodeURIComponent(song.id)}&filename=${encodeURIComponent(file.name)}`;
+      const url = `/api/local-audio/save?songId=${encodeURIComponent(song.id)}&filename=${encodeURIComponent(storedName)}`;
       void fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': mimeType },
@@ -80,9 +109,15 @@ export async function restoreLocalAudioFileForSong(song: SongDocument): Promise<
 
   const stored = await loadAudioFileFromDb(song.id);
   if (stored && stored.bytes && stored.bytes.byteLength > 0) {
-    return new File([stored.bytes], stored.fileName || song.audio.localFileName || 'audio.mp3', {
-      type: stored.mimeType || 'audio/mpeg',
-    });
+    if (isCachedAudioValidForSong(stored.bytes, song, stored.mimeType, stored.fileName)) {
+      return new File([stored.bytes], stored.fileName || song.audio.localFileName || 'audio.mp3', {
+        type: stored.mimeType || 'audio/mpeg',
+      });
+    }
+    // Cached copy is truncated or older/smaller than the repaired Drive file: evict so Drive re-downloads
+    if (song.audio.driveAudioFileId) {
+      await deleteAudioFileFromDb(song.id);
+    }
   }
 
   if (isNativeMacApp()) {

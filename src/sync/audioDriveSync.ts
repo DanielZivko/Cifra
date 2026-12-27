@@ -1,7 +1,7 @@
 import type { SongDocument } from '../core/model/types';
 import { genId } from '../core/model/defaults';
 import { isNativeMacApp } from '../platform/tauriBridge';
-import { loadAudioFileFromDb, saveAudioFileToDb } from '../store/db';
+import { deleteAudioFileFromDb, loadAudioFileFromDb, saveAudioFileToDb } from '../store/db';
 import { getYtCacheEntry, isYouTubeMp3DownloadSupported } from '../audio/ytCacheManager';
 import type { DriveBinaryFileInfo, DriveSyncStorage } from './googleDriveClient';
 
@@ -94,6 +94,138 @@ export function buildDriveAudioFileName(
   return `local__${computeAudioBytesHash(bytes)}.${ext}`;
 }
 
+export type Mp3IntegrityState = 'incomplete' | 'verified-complete' | 'unknown';
+
+/**
+ * Inspects an MP3 buffer's Xing/Info header to distinguish:
+ *  - `'incomplete'`: empty buffer, unfinalized ffmpeg `Xing` placeholder (`frames === 0 && bytes === 0`),
+ *    or finalized header whose declared byte size exceeds the actual buffer (truncated transfer).
+ *  - `'verified-complete'`: finalized `Xing`/`Info` header whose declared byte size matches the buffer.
+ *  - `'unknown'`: non-MP3 audio or MP3 without a `Xing`/`Info` VBR/LAME header.
+ */
+export function inspectMp3Header(
+  bytes: ArrayBuffer,
+  mimeType?: string,
+  fileName?: string,
+): Mp3IntegrityState {
+  const view = new Uint8Array(bytes);
+  const len = view.length;
+  if (len === 0) return 'incomplete';
+
+  const lowerMime = (mimeType ?? '').toLowerCase();
+  const lowerName = (fileName ?? '').toLowerCase();
+  const hasId3 = len >= 10 && view[0] === 0x49 && view[1] === 0x44 && view[2] === 0x33; // "ID3"
+  const hasMpegSync = len >= 2 && view[0] === 0xff && (view[1] & 0xe0) === 0xe0;
+  const isMp3 =
+    lowerMime.includes('mpeg') ||
+    lowerMime.includes('mp3') ||
+    lowerName.endsWith('.mp3') ||
+    hasId3 ||
+    hasMpegSync;
+  if (!isMp3) return 'unknown';
+
+  let offset = 0;
+  if (hasId3) {
+    const id3Flags = view[5];
+    const tagSize =
+      ((view[6] & 0x7f) << 21) |
+      ((view[7] & 0x7f) << 14) |
+      ((view[8] & 0x7f) << 7) |
+      (view[9] & 0x7f);
+    offset = 10 + tagSize + (id3Flags & 0x10 ? 10 : 0);
+    while (offset < len && view[offset] === 0) {
+      offset += 1;
+    }
+  }
+
+  const readUint32BE = (pos: number): number =>
+    ((view[pos] << 24) | (view[pos + 1] << 16) | (view[pos + 2] << 8) | view[pos + 3]) >>> 0;
+
+  const scanEnd = Math.min(len - 12, offset + 2048);
+  for (let i = offset; i <= scanEnd; i += 1) {
+    const isXing =
+      view[i] === 0x58 && view[i + 1] === 0x69 && view[i + 2] === 0x6e && view[i + 3] === 0x67;
+    const isInfo =
+      view[i] === 0x49 && view[i + 1] === 0x6e && view[i + 2] === 0x66 && view[i + 3] === 0x6f;
+    if (!isXing && !isInfo) continue;
+
+    const flags = readUint32BE(i + 4);
+    const hasFrames = (flags & 0x01) !== 0;
+    const hasBytes = (flags & 0x02) !== 0;
+    let cursor = i + 8;
+    let frames = 0;
+    let declaredBytes = 0;
+    if (hasFrames) {
+      if (cursor + 4 > len) return 'incomplete';
+      frames = readUint32BE(cursor);
+      cursor += 4;
+    }
+    if (hasBytes) {
+      if (cursor + 4 > len) return 'incomplete';
+      declaredBytes = readUint32BE(cursor);
+      cursor += 4;
+    }
+
+    if ((hasFrames || hasBytes) && frames === 0 && declaredBytes === 0) {
+      return 'incomplete';
+    }
+    if (hasBytes && declaredBytes > 0) {
+      return len < declaredBytes * 0.92 ? 'incomplete' : 'verified-complete';
+    }
+    return 'unknown';
+  }
+
+  return 'unknown';
+}
+
+/**
+ * Detects truncated or unfinalized MP3 buffers before uploading to Drive or trusting a local cache.
+ */
+export function isIncompleteAudioBuffer(
+  bytes: ArrayBuffer,
+  mimeType?: string,
+  fileName?: string,
+): boolean {
+  return inspectMp3Header(bytes, mimeType, fileName) === 'incomplete';
+}
+
+/**
+ * Flags remote Drive audio files whose byte size is suspiciously truncated — either tiny
+ * (< 128 KB ≈ 10s at 96 kbps) or an exact 64 KB / 256 KB flush boundary typical of an interrupted ffmpeg write.
+ */
+export function isSuspiciousRemoteAudioSize(sizeBytes?: number, fileName?: string): boolean {
+  if (!sizeBytes || !Number.isFinite(sizeBytes) || sizeBytes <= 0) return true;
+  if (sizeBytes < 128 * 1024) return true;
+  if (/\.mp3$/i.test(fileName ?? '') && sizeBytes % (64 * 1024) === 0) return true;
+  return false;
+}
+
+/**
+ * Verifies whether locally cached IndexedDB audio bytes are complete and up to date with
+ * the song's current Google Drive reference.
+ */
+export function isCachedAudioValidForSong(
+  cachedBytes: ArrayBuffer | null | undefined,
+  song: SongDocument,
+  mimeType?: string,
+  fileName?: string,
+): boolean {
+  if (!cachedBytes || cachedBytes.byteLength === 0) return false;
+  const mp3State = inspectMp3Header(cachedBytes, mimeType, fileName);
+  if (mp3State === 'incomplete') return false;
+  const expectedDriveSize = song.audio?.driveAudioSizeBytes;
+  if (
+    song.audio?.driveAudioFileId &&
+    typeof expectedDriveSize === 'number' &&
+    expectedDriveSize > 0 &&
+    cachedBytes.byteLength < Math.floor(expectedDriveSize * 0.98) &&
+    mp3State !== 'verified-complete'
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function readLocalBytesForSong(
   song: SongDocument,
 ): Promise<{ bytes: ArrayBuffer; fileName: string; mimeType: string } | null> {
@@ -102,7 +234,16 @@ async function readLocalBytesForSong(
   // 1. Local audio file stored in IndexedDB or native macOS disk backup
   if (song.audio.sourceType === 'local') {
     const stored = await loadAudioFileFromDb(song.id);
-    if (stored && stored.bytes && stored.bytes.byteLength > 0) {
+    if (
+      stored &&
+      stored.bytes &&
+      stored.bytes.byteLength > 0 &&
+      !isIncompleteAudioBuffer(
+        stored.bytes,
+        stored.mimeType || 'audio/mpeg',
+        stored.fileName || song.audio.localFileName || 'audio.mp3',
+      )
+    ) {
       return {
         bytes: stored.bytes,
         fileName: stored.fileName || song.audio.localFileName || 'audio.mp3',
@@ -114,11 +255,13 @@ async function readLocalBytesForSong(
         const res = await fetch(`/api/local-audio/file/${encodeURIComponent(song.id)}`);
         if (res.ok) {
           const bytes = await res.arrayBuffer();
-          if (bytes.byteLength > 0) {
+          const fileName = song.audio.localFileName || 'audio.mp3';
+          const mimeType = res.headers.get('Content-Type') || 'audio/mpeg';
+          if (bytes.byteLength > 0 && !isIncompleteAudioBuffer(bytes, mimeType, fileName)) {
             return {
               bytes,
-              fileName: song.audio.localFileName || 'audio.mp3',
-              mimeType: res.headers.get('Content-Type') || 'audio/mpeg',
+              fileName,
+              mimeType,
             };
           }
         }
@@ -134,7 +277,16 @@ async function readLocalBytesForSong(
   if (!ytId) return null;
 
   const storedYt = await loadAudioFileFromDb(song.id);
-  if (storedYt && storedYt.bytes && storedYt.bytes.byteLength > 0) {
+  if (
+    storedYt &&
+    storedYt.bytes &&
+    storedYt.bytes.byteLength > 0 &&
+    !isIncompleteAudioBuffer(
+      storedYt.bytes,
+      storedYt.mimeType || 'audio/mpeg',
+      storedYt.fileName || `yt__${ytId}.mp3`,
+    )
+  ) {
     return {
       bytes: storedYt.bytes,
       fileName: storedYt.fileName || `yt__${ytId}.mp3`,
@@ -145,6 +297,9 @@ async function readLocalBytesForSong(
   if (!isYouTubeMp3DownloadSupported()) return null;
 
   const cacheEntry = getYtCacheEntry(ytId);
+  // Never fetch from yt-cache while yt-dlp/ffmpeg is still downloading/encoding this video!
+  if (cacheEntry.status === 'downloading') return null;
+
   const candidateUrl =
     cacheEntry.status === 'cached' && cacheEntry.audioUrl
       ? cacheEntry.audioUrl
@@ -158,10 +313,13 @@ async function readLocalBytesForSong(
     if (contentType.includes('text/html')) return null;
     const bytes = await res.arrayBuffer();
     if (bytes.byteLength < 1024) return null;
+    const fileName = `yt__${ytId}.mp3`;
+    const mimeType = contentType.startsWith('audio/') ? contentType : 'audio/mpeg';
+    if (isIncompleteAudioBuffer(bytes, mimeType, fileName)) return null;
     return {
       bytes,
-      fileName: `yt__${ytId}.mp3`,
-      mimeType: contentType.startsWith('audio/') ? contentType : 'audio/mpeg',
+      fileName,
+      mimeType,
     };
   } catch {
     return null;
@@ -222,28 +380,95 @@ export async function syncLocalAndYouTubeAudiosToDrive(input: {
   let processed = 0;
   const total = Math.max(1, candidates.length);
 
-  for (const song of candidates) {
-    // If song already points to an existing Drive audio file still present in Cifra/Audio, skip!
-    if (song.audio?.driveAudioFileId && byId.has(song.audio.driveAudioFileId)) {
+  const maybeRepairExistingRemote = async (
+    song: SongDocument,
+    existing: DriveBinaryFileInfo,
+    alreadyLinkedToSong: boolean,
+  ): Promise<boolean> => {
+    // If the remote file size looks truncated (e.g. partial 256 KB ffmpeg flush),
+    // check whether we have a complete, larger local copy and PATCH the Drive file in place!
+    if (isSuspiciousRemoteAudioSize(existing.sizeBytes, existing.name)) {
+      const localData = await readLocalBytesForSong(song);
+      if (localData && localData.bytes.byteLength > existing.sizeBytes + 4096) {
+        onProgress?.({
+          mode: 'upload',
+          done: processed,
+          total,
+          currentFileName: song.meta.title || localData.fileName,
+        });
+        const repaired = await storage.upsertBinaryFile!(
+          audioFolderId,
+          existing.id,
+          existing.name,
+          localData.mimeType,
+          localData.bytes,
+        );
+        byName.set(repaired.name, repaired);
+        byId.set(repaired.id, repaired);
+        updates.push({
+          songId: song.id,
+          driveAudioFileId: repaired.id,
+          driveAudioFileName: repaired.name,
+          driveAudioMimeType: repaired.mimeType || localData.mimeType,
+          driveAudioSizeBytes: repaired.sizeBytes || localData.bytes.byteLength,
+        });
+        uploadedCount += 1;
+        processed += 1;
+        onProgress?.({
+          mode: 'upload',
+          done: processed,
+          total,
+          currentFileName: song.meta.title || localData.fileName,
+        });
+        return true;
+      }
+    }
+
+    // Even when already linked, keep driveAudioSizeBytes synced if Drive file was repaired elsewhere
+    if (alreadyLinkedToSong) {
+      if (existing.sizeBytes > 0 && song.audio?.driveAudioSizeBytes !== existing.sizeBytes) {
+        updates.push({
+          songId: song.id,
+          driveAudioFileId: existing.id,
+          driveAudioFileName: existing.name,
+          driveAudioMimeType: existing.mimeType || song.audio?.driveAudioMimeType || 'audio/mpeg',
+          driveAudioSizeBytes: existing.sizeBytes,
+        });
+      }
       processed += 1;
+      return true;
+    }
+
+    updates.push({
+      songId: song.id,
+      driveAudioFileId: existing.id,
+      driveAudioFileName: existing.name,
+      driveAudioMimeType: existing.mimeType || 'audio/mpeg',
+      driveAudioSizeBytes: existing.sizeBytes,
+    });
+    reusedCount += 1;
+    processed += 1;
+    return true;
+  };
+
+  for (const song of candidates) {
+    // If song already points to an existing Drive audio file still present in Cifra/Audio,
+    // verify whether it needs self-healing repair or size metadata refresh before skipping!
+    const linkedRemote = song.audio?.driveAudioFileId
+      ? byId.get(song.audio.driveAudioFileId)
+      : undefined;
+    if (linkedRemote) {
+      await maybeRepairExistingRemote(song, linkedRemote, true);
       continue;
     }
 
-    // Quick path for YouTube songs: if `yt__<id>.mp3` already exists on Drive, link immediately
+    // Quick path for YouTube songs: if `yt__<id>.mp3` already exists on Drive, link or repair it
     const ytId = song.audio?.videoId || song.audio?.resolvedYoutubeId;
     if (ytId && song.audio?.sourceType !== 'local') {
       const expectedName = `yt__${ytId.replace(/[^a-zA-Z0-9_-]/g, '')}.mp3`;
       const existingYt = byName.get(expectedName);
       if (existingYt) {
-        updates.push({
-          songId: song.id,
-          driveAudioFileId: existingYt.id,
-          driveAudioFileName: existingYt.name,
-          driveAudioMimeType: existingYt.mimeType || 'audio/mpeg',
-          driveAudioSizeBytes: existingYt.sizeBytes,
-        });
-        reusedCount += 1;
-        processed += 1;
+        await maybeRepairExistingRemote(song, existingYt, false);
         continue;
       }
     }
@@ -257,6 +482,39 @@ export async function syncLocalAndYouTubeAudiosToDrive(input: {
     const driveName = buildDriveAudioFileName(song, localData.bytes, localData.mimeType);
     const existingMatch = byName.get(driveName);
     if (existingMatch) {
+      if (localData.bytes.byteLength > existingMatch.sizeBytes + 4096) {
+        onProgress?.({
+          mode: 'upload',
+          done: processed,
+          total,
+          currentFileName: song.meta.title || localData.fileName,
+        });
+        const repaired = await storage.upsertBinaryFile(
+          audioFolderId,
+          existingMatch.id,
+          existingMatch.name,
+          localData.mimeType,
+          localData.bytes,
+        );
+        byName.set(repaired.name, repaired);
+        byId.set(repaired.id, repaired);
+        updates.push({
+          songId: song.id,
+          driveAudioFileId: repaired.id,
+          driveAudioFileName: repaired.name,
+          driveAudioMimeType: repaired.mimeType || localData.mimeType,
+          driveAudioSizeBytes: repaired.sizeBytes || localData.bytes.byteLength,
+        });
+        uploadedCount += 1;
+        processed += 1;
+        onProgress?.({
+          mode: 'upload',
+          done: processed,
+          total,
+          currentFileName: song.meta.title || localData.fileName,
+        });
+        continue;
+      }
       updates.push({
         songId: song.id,
         driveAudioFileId: existingMatch.id,
@@ -336,6 +594,26 @@ export async function downloadDriveAudioForSong(
     song.audio?.localFileName || song.audio?.driveAudioFileName || `${song.meta.title || 'audio'}.mp3`;
   const mimeType = song.audio?.driveAudioMimeType || 'audio/mpeg';
   const localAudioId = song.audio?.localAudioId ?? genId('aud');
+  const mp3State = inspectMp3Header(bytes, mimeType, fileName);
+
+  const expectedSize = song.audio?.driveAudioSizeBytes;
+  if (
+    typeof expectedSize === 'number' &&
+    expectedSize > 0 &&
+    bytes.byteLength < Math.floor(expectedSize * 0.98) &&
+    mp3State !== 'verified-complete'
+  ) {
+    throw new Error(
+      `Áudio baixado do Google Drive veio incompleto (${bytes.byteLength} de ${expectedSize} bytes).`,
+    );
+  }
+
+  // If the file on Drive itself has an unfinalized/truncated MP3 header, do NOT pin it permanently
+  // in IndexedDB so the device automatically downloads the complete file once Drive is repaired.
+  if (mp3State === 'incomplete') {
+    await deleteAudioFileFromDb(song.id);
+    return new File([bytes], fileName, { type: mimeType });
+  }
 
   await saveAudioFileToDb(song.id, localAudioId, fileName, mimeType, bytes);
   return new File([bytes], fileName, { type: mimeType });
@@ -356,7 +634,10 @@ export async function downloadAllDriveAudiosOffline(
   for (let i = 0; i < targets.length; i += 1) {
     const song = targets[i];
     const existing = await loadAudioFileFromDb(song.id);
-    if (existing && existing.bytes && existing.bytes.byteLength > 0) {
+    if (
+      existing &&
+      isCachedAudioValidForSong(existing.bytes, song, existing.mimeType, existing.fileName)
+    ) {
       skippedCount += 1;
       continue;
     }

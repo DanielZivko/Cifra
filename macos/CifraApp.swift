@@ -31,6 +31,8 @@ final class CifraLocalServer {
         self.googleAuthFile = appDir.appendingPathComponent("google-auth.json", isDirectory: false)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: localAudioDir, withIntermediateDirectories: true)
+        // Clean up any leftover partial staging folders from a prior interrupted run
+        try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent(".staging", isDirectory: true))
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -147,7 +149,11 @@ final class CifraLocalServer {
             var sent = 0
             while sent < data.count {
                 let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
-                if n <= 0 { break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
                 sent += n
             }
         }
@@ -210,6 +216,12 @@ final class CifraLocalServer {
         }
 
         // 2b. Persistent Local Audio Storage (~/Library/Application Support/Cifra/local-audio)
+        if path == "/api/audio/compress" && req.method == "POST" {
+            let filename = comps?.queryItems?.first(where: { $0.name == "filename" })?.value ?? "audio.mp3"
+            handleCompressAudioToMp3(fd, filename: filename, body: req.body)
+            return
+        }
+
         if path == "/api/local-audio/save" && req.method == "POST" {
             let songId = comps?.queryItems?.first(where: { $0.name == "songId" })?.value ?? ""
             let filename = comps?.queryItems?.first(where: { $0.name == "filename" })?.value ?? "audio.mp3"
@@ -444,10 +456,11 @@ final class CifraLocalServer {
         }
     }
 
-    private func findCachedAudio(_ videoId: String) -> (filename: String, url: URL, size: UInt64)? {
+    private func findCachedAudio(_ videoId: String, in dir: URL? = nil) -> (filename: String, url: URL, size: UInt64)? {
+        let baseDir = dir ?? cacheDir
         for ext in ["mp3", "m4a", "webm", "opus"] {
             let name = "\(videoId).\(ext)"
-            let url = cacheDir.appendingPathComponent(name)
+            let url = baseDir.appendingPathComponent(name)
             if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                let size = attrs[.size] as? UInt64, size > 4096 {
                 return (name, url, size)
@@ -464,8 +477,13 @@ final class CifraLocalServer {
     }
 
     private func cleanupOldCache() {
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
-        let sorted = urls.sorted { a, b in
+        let allowedExts: Set<String> = ["mp3", "m4a", "webm", "opus"]
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey]) else { return }
+        let audioUrls = urls.filter { u in
+            let vals = try? u.resourceValues(forKeys: [.isRegularFileKey])
+            return (vals?.isRegularFile ?? false) && allowedExts.contains(u.pathExtension.lowercased())
+        }
+        let sorted = audioUrls.sorted { a, b in
             let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return da > db
@@ -570,7 +588,16 @@ final class CifraLocalServer {
         }()
 
         let watchUrl = "https://www.youtube.com/watch?v=\(videoId)"
-        let outTemplate = cacheDir.appendingPathComponent("\(videoId).%(ext)s").path
+        // Download & transcode in an isolated staging folder and move atomically into cacheDir
+        // ONLY after yt-dlp/ffmpeg finishes completely (prevents serving/uploading partial MP3s!).
+        let stagingDir = cacheDir
+            .appendingPathComponent(".staging", isDirectory: true)
+            .appendingPathComponent("\(videoId)-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: stagingDir)
+        }
+        let outTemplate = stagingDir.appendingPathComponent("\(videoId).%(ext)s").path
 
         func hasLocalhostProxy(_ env: [String: String]) -> Bool {
             for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
@@ -611,7 +638,7 @@ final class CifraLocalServer {
                 args += ["--js-runtimes", jsrt]
             }
             if let ff = ffmpeg {
-                args += ["--ffmpeg-location", ff, "-x", "--audio-format", "mp3", "--audio-quality", "192K"]
+                args += ["--ffmpeg-location", ff, "-x", "--audio-format", "mp3", "--audio-quality", "96K"]
             } else {
                 args += ["-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio"]
             }
@@ -651,17 +678,30 @@ final class CifraLocalServer {
             return
         }
 
-        guard let hit = findCachedAudio(videoId) else {
+        guard let staged = findCachedAudio(videoId, in: stagingDir) else {
             sendJson(fd, status: "500 Internal Server Error", obj: ["ok": false, "error": "MP3 não encontrado no cache após download."])
+            return
+        }
+
+        // Remove any previous cached extension for this videoId and promote atomically into cacheDir
+        for ext in ["mp3", "m4a", "webm", "opus"] {
+            let oldUrl = cacheDir.appendingPathComponent("\(videoId).\(ext)")
+            try? FileManager.default.removeItem(at: oldUrl)
+        }
+        let finalUrl = cacheDir.appendingPathComponent(staged.filename)
+        do {
+            try FileManager.default.moveItem(at: staged.url, to: finalUrl)
+        } catch {
+            sendJson(fd, status: "500 Internal Server Error", obj: ["ok": false, "error": "Falha ao finalizar MP3 no cache: \(error.localizedDescription)"])
             return
         }
 
         sendJson(fd, status: "200 OK", obj: [
             "ok": true,
             "cached": false,
-            "filename": hit.filename,
-            "sizeBytes": hit.size,
-            "audioUrl": "/api/yt-cache/file/\(hit.filename)",
+            "filename": staged.filename,
+            "sizeBytes": staged.size,
+            "audioUrl": "/api/yt-cache/file/\(staged.filename)",
         ])
     }
 
@@ -686,6 +726,57 @@ final class CifraLocalServer {
         for u in urls where u.deletingPathExtension().lastPathComponent == songId {
             try? FileManager.default.removeItem(at: u)
         }
+    }
+
+    private func handleCompressAudioToMp3(_ fd: Int32, filename: String, body: Data) {
+        guard !body.isEmpty else {
+            sendResponse(fd, status: "400 Bad Request", contentType: "text/plain", body: Data("Empty body".utf8))
+            return
+        }
+        let home = NSHomeDirectory()
+        let resPath = Bundle.main.resourcePath ?? ""
+        guard let ffmpeg = findExecutable([
+            "\(resPath)/ffmpeg",
+            "\(home)/.local/share/youtube-mp3/ffmpeg",
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+        ]) else {
+            sendResponse(fd, status: "503 Service Unavailable", contentType: "text/plain", body: Data("ffmpeg unavailable".utf8))
+            return
+        }
+        let extRaw = URL(fileURLWithPath: filename).pathExtension.lowercased()
+        let safeExt = extRaw.isEmpty ? "mp3" : extRaw.filter { $0.isLetter || $0.isNumber }
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("cifra-compress-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let inUrl = tmpDir.appendingPathComponent("input.\(safeExt.isEmpty ? "mp3" : safeExt)")
+        let outUrl = tmpDir.appendingPathComponent("output.mp3")
+        do {
+            try body.write(to: inUrl)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: ffmpeg)
+            proc.arguments = [
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inUrl.path,
+                "-vn", "-c:a", "libmp3lame", "-b:a", "96k",
+                outUrl.path,
+            ]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0,
+               let outData = try? Data(contentsOf: outUrl),
+               outData.count > 1024,
+               outData.count < body.count {
+                sendResponse(fd, status: "200 OK", contentType: "audio/mpeg", body: outData)
+                return
+            }
+        } catch {
+            // Fall through to 204 so client keeps original bytes cleanly
+        }
+        sendResponse(fd, status: "204 No Content", contentType: "text/plain", body: Data())
     }
 
     private func handleSaveLocalAudio(_ fd: Int32, songId: String, filename: String, body: Data) {
@@ -725,8 +816,16 @@ final class CifraLocalServer {
     private func handleAudioFileStream(_ fd: Int32, filename: String, method: String, rangeHeader: String?) {
         let base = URL(fileURLWithPath: filename).lastPathComponent
         let parts = base.split(separator: ".", maxSplits: 1)
-        guard parts.count == 2, isValidVideoId(String(parts[0])) else {
+        let videoId = parts.count == 2 ? String(parts[0]) : ""
+        guard parts.count == 2, isValidVideoId(videoId) else {
             sendResponse(fd, status: "400 Bad Request", contentType: "text/plain", body: Data("Invalid".utf8))
+            return
+        }
+        downloadLock.lock()
+        let downloading = activeDownloads.contains(videoId)
+        downloadLock.unlock()
+        if downloading {
+            sendResponse(fd, status: "409 Conflict", contentType: "text/plain", body: Data("Audio download in progress".utf8))
             return
         }
         let fileUrl = cacheDir.appendingPathComponent(base)

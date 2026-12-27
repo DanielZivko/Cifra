@@ -1,9 +1,13 @@
 import { useEffect, useMemo } from 'react';
 import { useCifraStore } from '../store/useCifraStore';
 import type { CifraAudioController } from './audioController';
-import { loadAudioFileFromDb } from '../store/db';
+import { deleteAudioFileFromDb, loadAudioFileFromDb } from '../store/db';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { useGoogleSyncStore } from '../sync/useGoogleSyncStore';
+import {
+  isCachedAudioValidForSong,
+  isSuspiciousRemoteAudioSize,
+} from '../sync/audioDriveSync';
 import {
   buildLocalAudioSourceKey,
   restoreLocalAudioFileForSong,
@@ -172,7 +176,7 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
     }
 
     if (ytId) {
-      const ytKey = `yt:${songId}:${ytId}:${song.audio?.driveAudioFileId ?? ''}`;
+      const ytKey = `yt:${songId}:${ytId}:${song.audio?.driveAudioFileId ?? ''}:${song.audio?.driveAudioSizeBytes ?? ''}`;
       if (audioController.getLoadedSourceKey() === ytKey && audioController.hasMediaLoaded()) {
         return;
       }
@@ -191,6 +195,18 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
       const tryLoadLocalOfflineCache = async (): Promise<boolean> => {
         const cachedDb = await loadAudioFileFromDb(songId);
         if (cachedDb && cachedDb.bytes && cachedDb.bytes.byteLength > 0) {
+          if (
+            !isCachedAudioValidForSong(
+              cachedDb.bytes,
+              song,
+              cachedDb.mimeType || 'audio/mpeg',
+              cachedDb.fileName || `yt__${ytId}.mp3`,
+            )
+          ) {
+            // Evict truncated or stale offline cache so a repaired Drive MP3 is fetched cleanly
+            await deleteAudioFileFromDb(songId);
+            return false;
+          }
           if (cancelled || useCifraStore.getState().activeSongId !== songId) return true;
           const file = new File([cachedDb.bytes], cachedDb.fileName || `yt__${ytId}.mp3`, {
             type: cachedDb.mimeType || 'audio/mpeg',
@@ -263,9 +279,14 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
           audioController.setLoadedSourceKey(ytKey);
           audioController.loadAudioUrl(res.audioUrl, playRequestedWhileChecking);
           updateAudioRuntime({ error: null });
-          // If opt-in Drive audio sync is enabled and this YouTube MP3 isn't in Drive yet, back it up in background
+          // If opt-in Drive audio sync is enabled and this YouTube MP3 isn't in Drive yet
+          // (or its Drive copy has a suspicious/truncated size), back it up / repair it in background
           if (
-            !song.audio?.driveAudioFileId &&
+            (!song.audio?.driveAudioFileId ||
+              isSuspiciousRemoteAudioSize(
+                song.audio.driveAudioSizeBytes,
+                song.audio.driveAudioFileName,
+              )) &&
             useSettingsStore.getState().syncAudioWithDrive &&
             useGoogleSyncStore.getState().session
           ) {
@@ -331,6 +352,7 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
     song?.audio?.localAudioId,
     song?.audio?.localFileName,
     song?.audio?.driveAudioFileId,
+    song?.audio?.driveAudioSizeBytes,
     song?.audio?.videoId,
     song?.audio?.resolvedYoutubeId,
     autoDownloadDriveAudio,

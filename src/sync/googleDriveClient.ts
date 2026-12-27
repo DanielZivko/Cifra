@@ -625,13 +625,23 @@ export class GoogleDriveClient implements DriveSyncStorage {
   }
 
   async downloadBinaryFile(fileId: string): Promise<ArrayBuffer> {
-    const res = await this.request(
-      `${GOOGLE_DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
-      {},
-      0,
-      false,
-      120_000,
-    );
-    return res.arrayBuffer();
+    const url = `${GOOGLE_DRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const res = await this.request(url, {}, 0, false, 120_000);
+      const buf = await res.arrayBuffer();
+      const contentLengthHeader = res.headers.get('Content-Length');
+      const expectedLen = contentLengthHeader ? Number(contentLengthHeader) : NaN;
+      if (Number.isFinite(expectedLen) && expectedLen > 0 && buf.byteLength < expectedLen) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          continue;
+        }
+        throw new Error(
+          `Download incompleto do Google Drive (${buf.byteLength} de ${expectedLen} bytes).`,
+        );
+      }
+      return buf;
+    }
+    throw new Error('Falha ao baixar arquivo de áudio do Google Drive.');
   }
 }

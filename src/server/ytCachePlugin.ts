@@ -86,20 +86,25 @@ function cleanupOldCache(): void {
   }
 }
 
-function findCachedAudioFile(videoId: string): { filename: string; sizeBytes: number } | null {
-  ensureCacheDir();
+function findCachedAudioFile(
+  videoId: string,
+  dir: string = CACHE_DIR,
+): { filename: string; sizeBytes: number } | null {
+  fs.mkdirSync(dir, { recursive: true });
   for (const ext of ['mp3', 'm4a', 'webm', 'opus']) {
     const filename = `${videoId}.${ext}`;
-    const full = path.join(CACHE_DIR, filename);
+    const full = path.join(dir, filename);
     if (fs.existsSync(full)) {
       const st = fs.statSync(full);
       if (st.size > 4096) {
-        // Touch mtime for LRU freshness
-        try {
-          const now = new Date();
-          fs.utimesSync(full, now, now);
-        } catch {
-          // ignore
+        // Touch mtime for LRU freshness when reading from main cache
+        if (dir === CACHE_DIR) {
+          try {
+            const now = new Date();
+            fs.utimesSync(full, now, now);
+          } catch {
+            // ignore
+          }
         }
         return { filename, sizeBytes: st.size };
       }
@@ -148,7 +153,15 @@ async function downloadYouTubeToCache(
       return nodeBin ? `node:${nodeBin}` : null;
     })();
     const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-    const outputTemplate = path.join(CACHE_DIR, `${videoId}.%(ext)s`);
+    // Stage download & ffmpeg transcode in an isolated folder and rename atomically into CACHE_DIR
+    // ONLY after yt-dlp finishes completely (prevents serving/uploading partial MP3s).
+    const stagingDir = path.join(
+      CACHE_DIR,
+      '.staging',
+      `${videoId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+    fs.mkdirSync(stagingDir, { recursive: true });
+    const outputTemplate = path.join(stagingDir, `${videoId}.%(ext)s`);
 
     const hasLocalhostProxy = ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY']
       .some((k) => /127\.0\.0\.1|localhost/i.test(process.env[k] ?? ''));
@@ -191,7 +204,7 @@ async function downloadYouTubeToCache(
             '--audio-format',
             'mp3',
             '--audio-quality',
-            '192K',
+            '96K',
             '-o',
             outputTemplate,
             watchUrl,
@@ -236,26 +249,43 @@ async function downloadYouTubeToCache(
       });
     };
 
-    // Prefer curl_cffi (--impersonate chrome) so system/proxy CA bundles work reliably;
-    // gracefully retry without proxy or without --impersonate when needed.
     try {
-      await runYtDlp(['--impersonate', 'chrome'], hasLocalhostProxy);
-    } catch (firstErr) {
-      const msg = firstErr instanceof Error ? firstErr.message : '';
-      if (!hasLocalhostProxy && /proxy|certificate|ssl/i.test(msg)) {
-        await runYtDlp(['--impersonate', 'chrome'], true);
-      } else if (/impersonate|curl_cffi/i.test(msg)) {
-        await runYtDlp([], true);
-      } else {
-        throw firstErr;
+      // Prefer curl_cffi (--impersonate chrome) so system/proxy CA bundles work reliably;
+      // gracefully retry without proxy or without --impersonate when needed.
+      try {
+        await runYtDlp(['--impersonate', 'chrome'], hasLocalhostProxy);
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message : '';
+        if (!hasLocalhostProxy && /proxy|certificate|ssl/i.test(msg)) {
+          await runYtDlp(['--impersonate', 'chrome'], true);
+        } else if (/impersonate|curl_cffi/i.test(msg)) {
+          await runYtDlp([], true);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const staged = findCachedAudioFile(videoId, stagingDir);
+      if (!staged) {
+        throw new Error('Áudio baixado não encontrado no cache.');
+      }
+      for (const ext of ['mp3', 'm4a', 'webm', 'opus']) {
+        const oldFull = path.join(CACHE_DIR, `${videoId}.${ext}`);
+        try {
+          if (fs.existsSync(oldFull)) fs.unlinkSync(oldFull);
+        } catch {
+          // ignore
+        }
+      }
+      fs.renameSync(path.join(stagingDir, staged.filename), path.join(CACHE_DIR, staged.filename));
+      return staged;
+    } finally {
+      try {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      } catch {
+        // ignore
       }
     }
-
-    const result = findCachedAudioFile(videoId);
-    if (!result) {
-      throw new Error('Áudio baixado não encontrado no cache.');
-    }
-    return result;
   })();
 
   inFlight.set(videoId, job);
@@ -344,6 +374,12 @@ function handleAudioRequest(
     if (!/^[a-zA-Z0-9_-]{11}\.(mp3|m4a|webm|opus)$/i.test(filename)) {
       res.writeHead(400);
       res.end('Invalid filename');
+      return;
+    }
+    const videoId = filename.slice(0, 11);
+    if (inFlight.has(videoId)) {
+      res.writeHead(409);
+      res.end('Audio download in progress');
       return;
     }
     const full = path.join(CACHE_DIR, filename);

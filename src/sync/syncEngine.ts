@@ -407,12 +407,18 @@ function mergeIdenticalSongs(local: SongDocument, remote: SongDocument): SongDoc
     ? (JSON.parse(JSON.stringify(local)) as SongDocument)
     : preserveLocalAudioOnMerge(remote, local);
 
-  // Preserve Drive audio metadata from whichever side carries it (prefer remote if both exist)
-  const driveAudioSource = remote.audio?.driveAudioFileId
-    ? remote.audio
-    : local.audio?.driveAudioFileId
-      ? local.audio
-      : null;
+  // Preserve Drive audio metadata from whichever side carries it (preferring larger repaired size if same file)
+  const driveAudioSource =
+    remote.audio?.driveAudioFileId && local.audio?.driveAudioFileId
+      ? remote.audio.driveAudioFileId === local.audio.driveAudioFileId &&
+        (local.audio.driveAudioSizeBytes ?? 0) > (remote.audio.driveAudioSizeBytes ?? 0)
+        ? local.audio
+        : remote.audio
+      : remote.audio?.driveAudioFileId
+        ? remote.audio
+        : local.audio?.driveAudioFileId
+          ? local.audio
+          : null;
 
   if (driveAudioSource) {
     base.audio = {

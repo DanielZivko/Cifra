@@ -69,8 +69,7 @@ fn mime_for_filename(name: &str) -> &'static str {
     }
 }
 
-fn find_cached_file(video_id: &str) -> Option<(String, u64)> {
-    let dir = cache_dir();
+fn find_cached_file_in(dir: &Path, video_id: &str) -> Option<(String, u64)> {
     for ext in ["mp3", "m4a", "webm", "opus"] {
         let filename = format!("{video_id}.{ext}");
         let full = dir.join(&filename);
@@ -81,6 +80,11 @@ fn find_cached_file(video_id: &str) -> Option<(String, u64)> {
         }
     }
     None
+}
+
+fn find_cached_file(video_id: &str) -> Option<(String, u64)> {
+    let dir = cache_dir();
+    find_cached_file_in(&dir, video_id)
 }
 
 fn cleanup_old_cache() {
@@ -343,7 +347,13 @@ async fn download_youtube_mp3(
     let (filename, size_bytes) = tauri::async_runtime::spawn_blocking(move || -> Result<(String, u64), String> {
         cleanup_old_cache();
         let dir = cache_dir();
-        let out_template = dir.join(format!("{vid}.%(ext)s"));
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging_dir = dir.join(".staging").join(format!("{vid}-{nonce}"));
+        let _ = fs::create_dir_all(&staging_dir);
+        let out_template = staging_dir.join(format!("{vid}.%(ext)s"));
         let watch_url = format!("https://www.youtube.com/watch?v={vid}");
 
         let run_once = |use_impersonate: bool| -> Result<(), String> {
@@ -354,7 +364,7 @@ async fn download_youtube_mp3(
             }
             if let Some(ref ff) = ffmpeg {
                 cmd.arg("--ffmpeg-location").arg(ff);
-                cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "2"]);
+                cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "96K"]);
             } else {
                 cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio"]);
             }
@@ -375,17 +385,34 @@ async fn download_youtube_mp3(
             }
         };
 
-        if let Err(err) = run_once(true) {
+        let dl_res = if let Err(err) = run_once(true) {
             if err.to_ascii_lowercase().contains("impersonate")
                 || err.to_ascii_lowercase().contains("curl_cffi")
             {
-                run_once(false)?;
+                run_once(false)
             } else {
-                return Err(err);
+                Err(err)
             }
-        }
+        } else {
+            Ok(())
+        };
 
-        find_cached_file(&vid).ok_or_else(|| "MP3 baixado não encontrado no cache.".to_string())
+        let result = dl_res.and_then(|_| {
+            let (filename, size_bytes) = find_cached_file_in(&staging_dir, &vid)
+                .ok_or_else(|| "MP3 baixado não encontrado no cache.".to_string())?;
+            for ext in ["mp3", "m4a", "webm", "opus"] {
+                let _ = fs::remove_file(dir.join(format!("{vid}.{ext}")));
+            }
+            let src = staging_dir.join(&filename);
+            let dst = dir.join(&filename);
+            if fs::rename(&src, &dst).is_err() {
+                fs::copy(&src, &dst).map_err(|e| format!("Falha ao salvar MP3 no cache: {e}"))?;
+            }
+            Ok((filename, size_bytes))
+        });
+
+        let _ = fs::remove_dir_all(&staging_dir);
+        result
     })
     .await
     .map_err(|e| format!("Erro interno ao baixar áudio: {e}"))??;
