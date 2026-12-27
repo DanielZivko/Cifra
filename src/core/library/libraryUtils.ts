@@ -93,12 +93,63 @@ export function getSongAudioStatus(song: SongDocument): SongAudioStatus {
   return hasSource ? 'has-audio' : 'none';
 }
 
-/** Partitions setlists into Pinned, Active, and Archived buckets sorted by `order` */
+export interface LibrarySongIndex {
+  songById: Map<string, SongDocument>;
+  versionsByTitleKey: Map<string, SongDocument[]>;
+  multiVersionTitleKeys: Set<string>;
+  duplicateGroupCount: number;
+}
+
+const librarySongIndexCache = new WeakMap<SongDocument[], LibrarySongIndex>();
+
+/**
+ * Module-level WeakMap-cached O(N) library index keyed by the immutable `songs` array reference.
+ * Survives Sidebar unmount/remount cycles so reopening the mobile songs drawer is O(1) instant!
+ */
+export function getLibrarySongIndex(songs: SongDocument[]): LibrarySongIndex {
+  const cached = librarySongIndexCache.get(songs);
+  if (cached) return cached;
+
+  const byId = new Map<string, SongDocument>();
+  const byTitle = new Map<string, SongDocument[]>();
+  const multiKeys = new Set<string>();
+  for (const s of songs) {
+    byId.set(s.id, s);
+    const normTitle = getSongIndexMeta(s).normTitle;
+    if (!normTitle) continue;
+    let list = byTitle.get(normTitle);
+    if (!list) {
+      list = [s];
+      byTitle.set(normTitle, list);
+    } else {
+      list.push(s);
+      if (list.length === 2) multiKeys.add(normTitle);
+    }
+  }
+  const index: LibrarySongIndex = {
+    songById: byId,
+    versionsByTitleKey: byTitle,
+    multiVersionTitleKeys: multiKeys,
+    duplicateGroupCount: multiKeys.size,
+  };
+  librarySongIndexCache.set(songs, index);
+  return index;
+}
+
+const partitionedSetlistsCache = new WeakMap<
+  Setlist[],
+  { pinned: Setlist[]; active: Setlist[]; archived: Setlist[] }
+>();
+
+/** Partitions setlists into Pinned, Active, and Archived buckets sorted by `order` (WeakMap-cached) */
 export function partitionSetlistsForDisplay(setlists: Setlist[]): {
   pinned: Setlist[];
   active: Setlist[];
   archived: Setlist[];
 } {
+  const cached = partitionedSetlistsCache.get(setlists);
+  if (cached) return cached;
+
   const pinned: Setlist[] = [];
   const active: Setlist[] = [];
   const archived: Setlist[] = [];
@@ -111,11 +162,18 @@ export function partitionSetlistsForDisplay(setlists: Setlist[]): {
   pinned.sort(byOrder);
   active.sort(byOrder);
   archived.sort(byOrder);
-  return { pinned, active, archived };
+  const res = { pinned, active, archived };
+  partitionedSetlistsCache.set(setlists, res);
+  return res;
 }
 
-/** Maps every songId -> ordered list of setlists that contain it */
+const songSetlistMapCache = new WeakMap<Setlist[], Map<string, Setlist[]>>();
+
+/** Maps every songId -> ordered list of setlists that contain it (WeakMap-cached) */
 export function buildSongSetlistMap(setlists: Setlist[]): Map<string, Setlist[]> {
+  const cached = songSetlistMapCache.get(setlists);
+  if (cached) return cached;
+
   const { pinned, active, archived } = partitionSetlistsForDisplay(setlists);
   const ordered = [...pinned, ...active, ...archived];
   const map = new Map<string, Setlist[]>();
@@ -129,6 +187,7 @@ export function buildSongSetlistMap(setlists: Setlist[]): Map<string, Setlist[]>
       arr.push(sl);
     }
   }
+  songSetlistMapCache.set(setlists, map);
   return map;
 }
 

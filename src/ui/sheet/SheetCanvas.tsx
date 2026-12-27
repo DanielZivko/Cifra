@@ -338,7 +338,7 @@ function renderSvgPrimitive(
   return null;
 }
 
-export const SheetCanvas: React.FC<SheetCanvasProps> = ({
+export const SheetCanvas: React.FC<SheetCanvasProps> = React.memo(({
   audioController,
   readOnly = false,
   transposeSemitones = 0,
@@ -2675,4 +2675,5 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = ({
       )}
     </div>
   );
-};
+});
+SheetCanvas.displayName = 'SheetCanvas';

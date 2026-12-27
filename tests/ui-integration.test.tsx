@@ -7,6 +7,11 @@ import { getDefaultStagePageLayout, useSettingsStore } from '../src/store/useSet
 import { useGoogleSyncStore } from '../src/sync/useGoogleSyncStore';
 import * as googleConfig from '../src/sync/googleConfig';
 import { createDemoLibrary } from '../src/core/model/defaults';
+import {
+  buildSongSetlistMap,
+  getLibrarySongIndex,
+  partitionSetlistsForDisplay,
+} from '../src/core/library/libraryUtils';
 import { layoutSongScene } from '../src/core/render/layoutEngine';
 import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
 import { Capacitor } from '@capacitor/core';
@@ -3955,6 +3960,90 @@ describe('Cifra App UI & KeyEngine integration', () => {
         delete (navigator as unknown as { vibrate?: unknown }).vibrate;
       }
       localStorage.removeItem('cifra_single_page_hint_seen_v1');
+    }
+  });
+
+  it('StageViewBar uses non-overlapping 2-row mobile grid & Sidebar opens progressively in 2 frames with WeakMap-cached indexes', () => {
+    // 1. Verify WeakMap caches return identical references across remounts (O(1) reopen)
+    const initialState = useCifraStore.getState();
+    expect(getLibrarySongIndex(initialState.songs)).toBe(getLibrarySongIndex(initialState.songs));
+    expect(partitionSetlistsForDisplay(initialState.setlists)).toBe(
+      partitionSetlistsForDisplay(initialState.setlists),
+    );
+    expect(buildSongSetlistMap(initialState.setlists)).toBe(
+      buildSongSetlistMap(initialState.setlists),
+    );
+
+    // 2. Build a 120-song setlist to exercise large-library mobile Sidebar open
+    const baseSong = initialState.songs[0];
+    const manySongs = Array.from({ length: 120 }, (_, i) => ({
+      ...baseSong,
+      id: `bulk_song_${i + 1}`,
+      meta: { ...baseSong.meta, title: `Samba ${String(i + 1).padStart(3, '0')}` },
+    }));
+    const bigSetlist = {
+      ...initialState.setlists[0],
+      id: 'sl_big',
+      name: 'Show Completo',
+      collapsed: false,
+      entries: manySongs.map((s) => ({ songId: s.id })),
+    };
+
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    try {
+      useCifraStore.setState({
+        setlists: [bigSetlist],
+        songs: manySongs,
+        activeSetlistId: 'sl_big',
+        activeSongId: manySongs[21].id,
+        focusMode: true,
+      });
+
+      render(<App />);
+
+      // Verify StageViewBar uses clean 2-row mobile grid with fluid title slot (zero flex-1 + w-full collision!)
+      const topBarGrid = screen.getByTestId('stage-top-bar-grid');
+      expect(topBarGrid.className).toContain('grid-cols-[auto_minmax(0,1fr)_auto]');
+      expect(topBarGrid.className).toContain('md:flex');
+
+      const navZone = screen.getByTestId('stage-nav-zone');
+      expect(navZone.className).toContain('col-start-2');
+      expect(navZone.className).toContain('row-start-1');
+      expect(navZone.className).not.toContain('order-last');
+
+      const titleSlot = screen.getByTestId('stage-title-slot');
+      expect(titleSlot.className).toContain('flex-1');
+      expect(titleSlot.className).toContain('min-w-0');
+
+      const toolsRow = screen.getByTestId('stage-mobile-tools-row');
+      expect(toolsRow.className).toContain('col-span-3');
+      expect(toolsRow.className).toContain('row-start-2');
+      expect(toolsRow.className).toContain('md:contents');
+
+      // Frame 1: Sidebar mounts at most 24 song cards synchronously (instant open, zero freeze!)
+      const frame1Cards = document.querySelectorAll('[data-setlist-card="true"]');
+      expect(frame1Cards.length).toBe(24);
+
+      // Frame 2 (rAF flush): hydrates smoothly to full page size (60)
+      act(() => {
+        const pending = rafQueue.splice(0, rafQueue.length);
+        for (const cb of pending) cb(16);
+      });
+      const frame2Cards = document.querySelectorAll('[data-setlist-card="true"]');
+      expect(frame2Cards.length).toBe(60);
+
+      // Mobile drawer overlay scrim does not apply expensive backdrop-blur over the SVG sheet
+      const sidebarPanel = screen.getByTestId('stage-sidebar-panel');
+      expect(sidebarPanel.innerHTML).not.toContain('backdrop-blur-[1px]');
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
     }
   });
 });

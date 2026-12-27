@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronsRight, Headphones, Music, Pause, RotateCcw, X } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
@@ -564,6 +564,25 @@ export const App: React.FC = () => {
     setStageFullscreen((v) => !v);
   };
 
+  const handleStagePinchStart = useCallback(() => {
+    stageGestureRef.current = null;
+    suppressStageClickUntilRef.current = performance.now() + 500;
+  }, []);
+
+  const handleStagePinchEnd = useCallback(() => {
+    stageGestureRef.current = null;
+    suppressStageClickUntilRef.current = performance.now() + 450;
+  }, []);
+
+  const handleStageDragOrPanEnd = useCallback(() => {
+    stageGestureRef.current = null;
+    suppressStageClickUntilRef.current = performance.now() + 350;
+  }, []);
+
+  const handleToggleStageSidebar = useCallback(() => {
+    setStageSidebarOpen((v) => !v);
+  }, []);
+
   // Read-Only Visualization / Stage Mode: top stage bar + fit-to-screen cropped chord sheet + toggleable left songs/setlists drawer + compact bottom mini player!
   // 1 tap/click on sheet toggles full-bleed distraction-free fullscreen; horizontal swipe changes songs!
   if (focusMode) {
@@ -580,7 +599,7 @@ export const App: React.FC = () => {
         {!stageFullscreen && (
           <StageViewBar
             sidebarOpen={stageSidebarOpen}
-            onToggleSidebar={() => setStageSidebarOpen((v) => !v)}
+            onToggleSidebar={handleToggleStageSidebar}
           />
         )}
 
@@ -594,7 +613,7 @@ export const App: React.FC = () => {
               }`}
             >
               <div
-                className="absolute inset-0 bg-black/60 backdrop-blur-[1px] md:hidden"
+                className="absolute inset-0 bg-black/65 md:hidden"
                 onClick={() => setStageSidebarOpen(false)}
               />
               <div
@@ -668,18 +687,9 @@ export const App: React.FC = () => {
                 audioController={audioRef.current}
                 transposeSemitones={stageTransposeSemitones}
                 preferFlat={stagePreferFlat}
-                onStagePinchStart={() => {
-                  stageGestureRef.current = null;
-                  suppressStageClickUntilRef.current = performance.now() + 500;
-                }}
-                onStagePinchEnd={() => {
-                  stageGestureRef.current = null;
-                  suppressStageClickUntilRef.current = performance.now() + 450;
-                }}
-                onStageDragEnd={() => {
-                  stageGestureRef.current = null;
-                  suppressStageClickUntilRef.current = performance.now() + 350;
-                }}
+                onStagePinchStart={handleStagePinchStart}
+                onStagePinchEnd={handleStagePinchEnd}
+                onStageDragEnd={handleStageDragOrPanEnd}
               />
             ) : (
               <SheetCanvas
@@ -687,18 +697,9 @@ export const App: React.FC = () => {
                 readOnly
                 transposeSemitones={stageTransposeSemitones}
                 preferFlat={stagePreferFlat}
-                onStagePinchStart={() => {
-                  stageGestureRef.current = null;
-                  suppressStageClickUntilRef.current = performance.now() + 500;
-                }}
-                onStagePinchEnd={() => {
-                  stageGestureRef.current = null;
-                  suppressStageClickUntilRef.current = performance.now() + 450;
-                }}
-                onStagePanEnd={() => {
-                  stageGestureRef.current = null;
-                  suppressStageClickUntilRef.current = performance.now() + 350;
-                }}
+                onStagePinchStart={handleStagePinchStart}
+                onStagePinchEnd={handleStagePinchEnd}
+                onStagePanEnd={handleStageDragOrPanEnd}
               />
             )}
 
@@ -844,7 +845,7 @@ export const App: React.FC = () => {
       {mobileDrawer && (
         <div className="fixed inset-0 z-40 flex" data-testid={`mobile-drawer-${mobileDrawer}`}>
           <div
-            className="absolute inset-0 bg-black/60 backdrop-blur-[1px]"
+            className="absolute inset-0 bg-black/65"
             onClick={() => setMobileDrawer(null)}
           />
           {mobileDrawer === 'sidebar' ? (

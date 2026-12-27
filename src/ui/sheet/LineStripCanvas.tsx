@@ -161,7 +161,7 @@ function renderSvgPrimitive(prim: RenderPrimitive, idx: number): React.ReactNode
  * - Supports 60fps audio sync following (with peek-on-drag) and independent no-audio Auto-Scroll
  *   (BPM or 4-movement Adaptive BPM + optional 1-bar visual count-in + free drag without interrupting scroll).
  */
-export const LineStripCanvas: React.FC<LineStripCanvasProps> = ({
+export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
   audioController,
   transposeSemitones = 0,
   preferFlat = false,
@@ -1069,4 +1069,5 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = ({
       )}
     </div>
   );
-};
+});
+LineStripCanvas.displayName = 'LineStripCanvas';

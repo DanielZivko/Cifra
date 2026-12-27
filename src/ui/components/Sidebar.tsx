@@ -1,4 +1,12 @@
-import React, { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  startTransition,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -68,6 +76,7 @@ import {
   buildSongSetlistMap,
   EN_COLLATOR,
   formatSetlistAsWhatsAppText,
+  getLibrarySongIndex,
   getSongAudioStatus,
   getSongIndexMeta,
   partitionSetlistsForDisplay,
@@ -78,8 +87,14 @@ const LIBRARY_DRAG_MIME = 'application/x-cifra-library-songs';
 const SETLIST_DRAG_MIME = 'application/x-cifra-setlist-reorder';
 const EMPTY_SONGS: SongDocument[] = [];
 const EMPTY_LAST_VIEWED: Record<string, number> = {};
-const ALL_SONGS_PAGE_SIZE = 100;
-const SETLIST_PAGE_SIZE = 100;
+const ALL_SONGS_PAGE_SIZE = 60;
+const SETLIST_PAGE_SIZE = 60;
+/**
+ * Maximum song cards mounted synchronously on Frame 1 when opening the Sidebar.
+ * Keeps opening the mobile songs drawer instant (<16ms) even across 100+ song setlists,
+ * then smoothly hydrates the rest of the page on the next animation frame via `startTransition`.
+ */
+const INITIAL_FRAME_SONG_BUDGET = 24;
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
@@ -177,8 +192,25 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [extraFiltersOpen, setExtraFiltersOpen] = useState(false);
   const [setlistVisibleCounts, setSetlistVisibleCounts] = useState<Record<string, number>>({});
+  const [hydratedFullList, setHydratedFullList] = useState(false);
   const deferredAllQuery = useDeferredValue(allQuery);
   const deferredSetlistQuery = useDeferredValue(setlistQuery);
+
+  // Two-frame progressive mount: paint the drawer + first ~24 song rows immediately on Frame 1,
+  // then expand to the full page size in a low-priority transition on Frame 2 without jank!
+  useEffect(() => {
+    if (hydratedFullList) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      setHydratedFullList(true);
+      return;
+    }
+    const rafId = requestAnimationFrame(() => {
+      startTransition(() => {
+        setHydratedFullList(true);
+      });
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [hydratedFullList]);
 
   // Batch Selection Mode (works in both "Todas as músicas" and "Setlists", + Ctrl/Cmd+Click)
   const [selectionMode, setSelectionMode] = useState(false);
@@ -593,32 +625,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
     );
   };
 
-  // Single O(N) index built once per `songs` change: replaces O(N²) getSongVersions() scans
-  // and O(N) per-setlist Map rebuilds across 4,000+ song libraries!
-  const { songById, versionsByTitleKey, multiVersionTitleKeys, duplicateGroupCount } = useMemo(() => {
-    const byId = new Map<string, SongDocument>();
-    const byTitle = new Map<string, SongDocument[]>();
-    const multiKeys = new Set<string>();
-    for (const s of songs) {
-      byId.set(s.id, s);
-      const normTitle = getSongIndexMeta(s).normTitle;
-      if (!normTitle) continue;
-      let list = byTitle.get(normTitle);
-      if (!list) {
-        list = [s];
-        byTitle.set(normTitle, list);
-      } else {
-        list.push(s);
-        if (list.length === 2) multiKeys.add(normTitle);
-      }
-    }
-    return {
-      songById: byId,
-      versionsByTitleKey: byTitle,
-      multiVersionTitleKeys: multiKeys,
-      duplicateGroupCount: multiKeys.size,
-    };
-  }, [songs]);
+  // Module-level WeakMap-cached O(N) index (O(1) instant hit across Sidebar unmount/remount cycles!)
+  const { songById, versionsByTitleKey, multiVersionTitleKeys, duplicateGroupCount } = useMemo(
+    () => getLibrarySongIndex(songs),
+    [songs],
+  );
 
   const songSetlistMap = useMemo(() => buildSongSetlistMap(setlists), [setlists]);
 
@@ -1735,7 +1746,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
               Nenhuma música encontrada
             </div>
           ) : (
-            allSongsGroups.slice(0, allVisibleGroupCount).map((group) => {
+            allSongsGroups
+              .slice(
+                0,
+                hydratedFullList
+                  ? allVisibleGroupCount
+                  : Math.min(allVisibleGroupCount, INITIAL_FRAME_SONG_BUDGET),
+              )
+              .map((group) => {
               if (group.items.length === 1) {
                 const song = group.items[0];
                 const active = song.id === activeSongId && activeSetlistId === null;
@@ -1745,7 +1763,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                 const dragProps = buildLibraryDragProps(song);
 
                 return (
-                  <div key={song.id} className="relative">
+                  <div key={song.id} className="relative sidebar-song-row">
                     <div
                       data-testid={`all-song-card-${song.id}`}
                       {...dragProps}
@@ -2081,6 +2099,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
     idxInBucket: number,
     bucketLen: number,
     truncatedSetlistIds?: string[],
+    frameBudget?: { remaining: number },
   ) => {
     const isCollapsed = Boolean(sl.collapsed) && !normalizedSetlistQ;
     let totalEntryCount = 0;
@@ -2127,9 +2146,18 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
     }
 
     const canReorder = !normalizedSetlistQ && !selectionMode && totalEntryCount > 1;
-    const visibleLimit = setlistVisibleCounts[sl.id] ?? SETLIST_PAGE_SIZE;
+    const baseVisibleLimit = setlistVisibleCounts[sl.id] ?? SETLIST_PAGE_SIZE;
+    const effectiveVisibleLimit =
+      !hydratedFullList && frameBudget && !isCollapsed
+        ? Math.min(baseVisibleLimit, Math.max(0, frameBudget.remaining))
+        : baseVisibleLimit;
     const visibleEntries =
-      !isCollapsed && entries.length > visibleLimit ? entries.slice(0, visibleLimit) : entries;
+      !isCollapsed && entries.length > effectiveVisibleLimit
+        ? entries.slice(0, effectiveVisibleLimit)
+        : entries;
+    if (!hydratedFullList && frameBudget && !isCollapsed) {
+      frameBudget.remaining = Math.max(0, frameBudget.remaining - visibleEntries.length);
+    }
     const hasMoreEntries = !isCollapsed && entries.length > visibleEntries.length;
     if (hasMoreEntries && truncatedSetlistIds) {
       truncatedSetlistIds.push(sl.id);
@@ -2788,7 +2816,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                       setDragState(null);
                       setDropTarget(null);
                     }}
-                    className={`relative group flex items-center justify-between rounded-lg pl-0.5 pr-1.5 py-1.5 [@media(hover:none)]:py-2 text-[12.5px] cursor-pointer transition ${
+                    className={`sidebar-song-row relative group flex items-center justify-between rounded-lg pl-0.5 pr-1.5 py-1.5 [@media(hover:none)]:py-2 text-[12.5px] cursor-pointer transition ${
                       isSelectedInThisSl
                         ? 'bg-amber-400/18 text-amber-100 ring-1 ring-amber-400/50'
                         : isDragging
@@ -2928,15 +2956,13 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                           <svg
                             viewBox="0 0 8 14"
                             className="h-3 w-[7px] text-neutral-500/75 shrink-0"
-                            fill="currentColor"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
                             aria-hidden="true"
                           >
-                            <circle cx="2" cy="2.5" r="1.15" />
-                            <circle cx="6" cy="2.5" r="1.15" />
-                            <circle cx="2" cy="7" r="1.15" />
-                            <circle cx="6" cy="7" r="1.15" />
-                            <circle cx="2" cy="11.5" r="1.15" />
-                            <circle cx="6" cy="11.5" r="1.15" />
+                            <path d="M2 2.5h.01M6 2.5h.01M2 7h.01M6 7h.01M2 11.5h.01M6 11.5h.01" />
                           </svg>
                         )}
                         <span
@@ -3081,21 +3107,22 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
 
     const archivedIsExpanded = archivedOpen || Boolean(normalizedSetlistQ);
     const truncatedSetlistIds: string[] = [];
+    const frameBudget = !hydratedFullList ? { remaining: INITIAL_FRAME_SONG_BUDGET } : undefined;
 
     const renderedPinned = pinnedToRender
       .map((sl, i) =>
-        renderSetlistSection(sl, i, partitionedSetlists.pinned.length, truncatedSetlistIds),
+        renderSetlistSection(sl, i, partitionedSetlists.pinned.length, truncatedSetlistIds, frameBudget),
       )
       .filter(Boolean);
     const renderedActive = activeToRender
       .map((sl, i) =>
-        renderSetlistSection(sl, i, partitionedSetlists.active.length, truncatedSetlistIds),
+        renderSetlistSection(sl, i, partitionedSetlists.active.length, truncatedSetlistIds, frameBudget),
       )
       .filter(Boolean);
     const renderedArchived = archivedIsExpanded
       ? archivedToRender
           .map((sl, i) =>
-            renderSetlistSection(sl, i, partitionedSetlists.archived.length, truncatedSetlistIds),
+            renderSetlistSection(sl, i, partitionedSetlists.archived.length, truncatedSetlistIds, frameBudget),
           )
           .filter(Boolean)
       : [];
