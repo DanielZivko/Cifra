@@ -28,6 +28,7 @@ import {
 } from '../../core/sync/beatSyncEngine';
 import type { CifraAudioController } from '../../audio/audioController';
 import { AppSlider } from './CustomControls';
+import { VolumePopoverButton } from './VolumePopoverButton';
 import { useViewportClamp } from '../hooks/useViewportClamp';
 import { attachLocalAudioFileToActiveSong } from '../../audio/localAudioPersistence';
 import {
@@ -128,6 +129,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
 
   const [urlInput, setUrlInput] = useState(song.audio?.url ?? '');
   const [speedPopoverOpen, setSpeedPopoverOpen] = useState(false);
+  const [volumePopoverOpen, setVolumePopoverOpen] = useState(false);
   const [sourcePopoverOpen, setSourcePopoverOpen] = useState(false);
   const [morePopoverOpen, setMorePopoverOpen] = useState(false);
   const [scrubMs, setScrubMs] = useState<number | null>(null);
@@ -821,15 +823,33 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
           </button>
         </div>
 
-        {/* Right: Sync controls + compact mobile Source/More/Collapse popovers (<sm) or desktop Speed/Rewind (sm:+) */}
+        {/* Right: Volume + Sync controls + compact mobile Source/More/Collapse popovers (<sm) or desktop Speed/Rewind (sm:+) */}
         <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+          <VolumePopoverButton
+            audioController={audioController}
+            testIdPrefix="player"
+            size="compact"
+            open={volumePopoverOpen}
+            onOpenChange={(next) => {
+              if (next) {
+                setSpeedPopoverOpen(false);
+                setSourcePopoverOpen(false);
+                setMorePopoverOpen(false);
+              }
+              setVolumePopoverOpen(next);
+            }}
+          />
+
           <div ref={speedPopoverRef} className="hidden sm:block lg:relative">
             <button
               type="button"
               title="Velocidade de reprodução (0.25x – 2x · Ctrl + [ / ])"
               aria-label="Velocidade de reprodução"
               aria-expanded={speedPopoverOpen}
-              onClick={() => setSpeedPopoverOpen((open) => !open)}
+              onClick={() => {
+                setVolumePopoverOpen(false);
+                setSpeedPopoverOpen((open) => !open);
+              }}
               className={`h-8 min-w-[44px] rounded-xl px-2.5 text-xs font-semibold transition ${
                 speedPopoverOpen || audioRuntime.playbackRate !== 1
                   ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/50 hover:bg-amber-400/30'
@@ -975,6 +995,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
               aria-label="Fonte de áudio (Link ou arquivo local)"
               aria-expanded={sourcePopoverOpen}
               onClick={() => {
+                setVolumePopoverOpen(false);
                 setMorePopoverOpen(false);
                 setSourcePopoverOpen((v) => !v);
               }}
@@ -1073,6 +1094,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
               aria-label="Mais controles de áudio"
               aria-expanded={morePopoverOpen}
               onClick={() => {
+                setVolumePopoverOpen(false);
                 setSourcePopoverOpen(false);
                 setMorePopoverOpen((v) => !v);
               }}

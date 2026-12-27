@@ -4,6 +4,7 @@ import { useCifraStore } from '../../store/useCifraStore';
 import { useSettingsStore } from '../../store/useSettingsStore';
 import type { CifraAudioController } from '../../audio/audioController';
 import { AppSlider } from './CustomControls';
+import { VolumePopoverButton } from './VolumePopoverButton';
 
 interface StageMiniPlayerProps {
   audioController: CifraAudioController | null;
@@ -157,7 +158,7 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
     <footer
       data-testid="stage-mini-player"
       aria-label="Player reduzido do modo visualização"
-      className="shrink-0 mx-auto w-full max-w-[920px] rounded-2xl bg-[#2f2f2f]/95 px-3 sm:px-4 py-1.5 sm:py-2 text-neutral-100 shadow-2xl ring-1 ring-white/10 backdrop-blur"
+      className="relative z-20 shrink-0 mx-auto w-full max-w-[920px] rounded-2xl bg-[#2f2f2f]/95 px-3 sm:px-4 py-1.5 sm:py-2 text-neutral-100 shadow-2xl ring-1 ring-white/10 backdrop-blur"
     >
       <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 sm:gap-x-2.5 gap-y-1.5">
         {/* Transport controls (always comfortably spaced with >=40px touch targets on mobile) */}
@@ -237,34 +238,42 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
           )}
         </div>
 
-        {/* Badges (stay on Row 1 right on mobile, move to right end on sm:+) */}
-        {(useVirtualTimeline && autoScrollBpmBadge) || pitchBadge ? (
-          <div className="flex items-center gap-1.5 shrink-0 sm:order-last">
-            {useVirtualTimeline && autoScrollBpmBadge && (
-              <span
-                data-testid="stage-autoscroll-bpm-badge"
-                title={
-                  stageLineScrollMode === 'adaptive'
-                    ? 'Velocidade adaptativa (calculada pelos últimos 4 arrastes)'
-                    : 'Velocidade baseada no BPM da música'
-                }
-                className="shrink-0 rounded-md bg-emerald-400/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30 tabular-nums whitespace-nowrap"
-              >
-                {autoScrollBpmBadge}
-              </span>
-            )}
+        {/* Right controls: Badges + Volume popover button (Row 1 right in Em linha on <sm; right end on all other modes/sizes) */}
+        <div
+          className={`flex items-center gap-1.5 shrink-0 ${
+            isLineMode ? 'sm:order-last' : 'order-last'
+          }`}
+        >
+          {useVirtualTimeline && autoScrollBpmBadge && (
+            <span
+              data-testid="stage-autoscroll-bpm-badge"
+              title={
+                stageLineScrollMode === 'adaptive'
+                  ? 'Velocidade adaptativa (calculada pelos últimos 4 arrastes)'
+                  : 'Velocidade baseada no BPM da música'
+              }
+              className="shrink-0 rounded-md bg-emerald-400/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-emerald-300 ring-1 ring-emerald-400/30 tabular-nums whitespace-nowrap"
+            >
+              {autoScrollBpmBadge}
+            </span>
+          )}
 
-            {pitchBadge && (
-              <span
-                data-testid="stage-audio-pitch-badge"
-                title={`Áudio transposto automaticamente em ${pitchBadge} para acompanhar a cifra`}
-                className="shrink-0 rounded-md bg-amber-400/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-300 ring-1 ring-amber-400/30"
-              >
-                {pitchBadge}
-              </span>
-            )}
-          </div>
-        ) : null}
+          {pitchBadge && (
+            <span
+              data-testid="stage-audio-pitch-badge"
+              title={`Áudio transposto automaticamente em ${pitchBadge} para acompanhar a cifra`}
+              className="shrink-0 rounded-md bg-amber-400/15 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-amber-300 ring-1 ring-amber-400/30"
+            >
+              {pitchBadge}
+            </span>
+          )}
+
+          <VolumePopoverButton
+            audioController={audioController}
+            testIdPrefix="stage"
+            size="stage"
+          />
+        </div>
 
         {/* Full-width progress bar row on narrow phones (<sm), inline flex-1 on tablets/desktop (sm:+) */}
         <div

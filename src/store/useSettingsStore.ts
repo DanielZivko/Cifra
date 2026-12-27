@@ -37,6 +37,8 @@ export function clampSidebarWidth(raw: number): number {
 }
 
 export interface UserSettingsData {
+  /** Master audio playback volume (0..1, persisted across Editor & Visualization modes) */
+  audioVolume: number;
   /** Opt-in: sync local audio files and cached YouTube MP3s to Google Drive (default: false) */
   syncAudioWithDrive: boolean;
   /** Opt-in: auto-download Drive-backed MP3s when opening a chart instead of waiting for Play (default: false) */
@@ -97,6 +99,7 @@ const SETTINGS_STORAGE_KEY = 'cifra_user_settings_v1';
 const LAST_VIEWED_STORAGE_KEY = 'cifra_song_last_viewed_v1';
 
 export const DEFAULT_USER_SETTINGS: UserSettingsData = {
+  audioVolume: 1.0,
   syncAudioWithDrive: false,
   autoDownloadDriveAudio: false,
   formHighlightColor: null,
@@ -159,6 +162,10 @@ function loadPersistedSettings(): UserSettingsData {
     const validLayouts: StagePageLayout[] = ['all', 'single', 'line'];
     const validPaperThemes: StagePaperTheme[] = ['white', 'warm', 'dark'];
     return {
+      audioVolume:
+        typeof parsed.audioVolume === 'number' && Number.isFinite(parsed.audioVolume)
+          ? Math.max(0, Math.min(1, Math.round(parsed.audioVolume * 100) / 100))
+          : 1.0,
       syncAudioWithDrive: Boolean(parsed.syncAudioWithDrive),
       autoDownloadDriveAudio: Boolean(parsed.autoDownloadDriveAudio),
       formHighlightColor: validColors.includes(parsed.formHighlightColor ?? null)
@@ -285,6 +292,7 @@ interface SettingsStoreState extends UserSettingsData {
   sidebarAllVisibleGroupCount: number;
 
   setSettingsModalOpen: (open: boolean) => void;
+  setAudioVolume: (volume: number) => void;
   setSyncAudioWithDrive: (enabled: boolean) => void;
   setAutoDownloadDriveAudio: (enabled: boolean) => void;
   setFormHighlightColor: (color: FormHighlightColor | null) => void;
@@ -332,6 +340,7 @@ const initialSettings = loadPersistedSettings();
 
 function extractData(s: SettingsStoreState): UserSettingsData {
   return {
+    audioVolume: s.audioVolume,
     syncAudioWithDrive: s.syncAudioWithDrive,
     autoDownloadDriveAudio: s.autoDownloadDriveAudio,
     formHighlightColor: s.formHighlightColor,
@@ -374,6 +383,13 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   sidebarAllVisibleGroupCount: 80,
 
   setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+
+  setAudioVolume: (volume) => {
+    const clamped = Math.max(0, Math.min(1, Math.round((Number.isFinite(volume) ? volume : 1) * 100) / 100));
+    if (clamped === get().audioVolume) return;
+    set({ audioVolume: clamped });
+    persistSettings(extractData(get()));
+  },
 
   setSyncAudioWithDrive: (enabled) => {
     set({ syncAudioWithDrive: enabled });

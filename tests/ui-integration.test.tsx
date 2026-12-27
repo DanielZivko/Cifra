@@ -1170,12 +1170,14 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(topBar.compareDocumentPosition(mainCanvas) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(mainCanvas.compareDocumentPosition(miniPlayer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // Verify StageMiniPlayer has ONLY Restart (left of Play/Pause), unified Play/Pause, and Progress Slider
+    // Verify StageMiniPlayer has ONLY Restart (left of Play/Pause), unified Play/Pause, Volume button, and Progress Slider
     const restartBtn = within(miniPlayer).getByRole('button', { name: 'Voltar ao começo' });
     const playBtn = within(miniPlayer).getByRole('button', { name: 'Tocar áudio' });
+    const volumeBtn = within(miniPlayer).getByTestId('stage-volume-btn');
     const slider = within(miniPlayer).getByRole('slider', { name: 'Progresso do áudio' });
-    expect(within(miniPlayer).getAllByRole('button')).toHaveLength(2);
+    expect(within(miniPlayer).getAllByRole('button')).toHaveLength(3);
     expect(restartBtn.compareDocumentPosition(playBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(volumeBtn).toBeTruthy();
     expect(slider).toBeTruthy();
     expect(screen.queryByTestId('stage-audio-pitch-badge')).toBeNull();
 
@@ -4323,5 +4325,44 @@ describe('Cifra App UI & KeyEngine integration', () => {
       rafSpy.mockRestore();
       cancelSpy.mockRestore();
     }
+  });
+
+  it('provides a synced volume button with slider popover in both Editor (PlayerDock) and Visualization (StageMiniPlayer) modes', () => {
+    render(<App />);
+
+    // 1. Editor Mode: open Volume popover in PlayerDock
+    const editorVolBtn = screen.getByTestId('player-volume-btn');
+    expect(useSettingsStore.getState().audioVolume).toBe(1);
+    fireEvent.click(editorVolBtn);
+    const editorPopover = screen.getByTestId('player-volume-popover');
+    expect(within(editorPopover).getByTestId('player-volume-value').textContent).toBe('100%');
+
+    // Click quick 50% detent inside popover -> updates setting to 0.5
+    fireEvent.click(within(editorPopover).getByText('50%'));
+    expect(useSettingsStore.getState().audioVolume).toBe(0.5);
+    expect(within(editorPopover).getByTestId('player-volume-value').textContent).toBe('50%');
+
+    // Toggle Mute -> goes to 0% ("Mudo"), then unmuting restores 50%!
+    const muteBtn = within(editorPopover).getByTestId('player-volume-mute-btn');
+    fireEvent.click(muteBtn);
+    expect(useSettingsStore.getState().audioVolume).toBe(0);
+    expect(within(editorPopover).getByTestId('player-volume-value').textContent).toBe('Mudo');
+    fireEvent.click(muteBtn);
+    expect(useSettingsStore.getState().audioVolume).toBe(0.5);
+
+    // 2. Switch to Visualization Mode -> StageMiniPlayer shows the same volume and opens its own slider popover!
+    act(() => {
+      useCifraStore.getState().toggleFocusMode();
+    });
+    const stageVolBtn = screen.getByTestId('stage-volume-btn');
+    expect(stageVolBtn.getAttribute('aria-label')).toContain('50%');
+    fireEvent.click(stageVolBtn);
+    const stagePopover = screen.getByTestId('stage-volume-popover');
+    expect(within(stagePopover).getByTestId('stage-volume-value').textContent).toBe('50%');
+
+    // Reset back to 100% via reset pill inside Visualization Mode popover
+    fireEvent.click(within(stagePopover).getByTestId('stage-volume-reset-btn'));
+    expect(useSettingsStore.getState().audioVolume).toBe(1);
+    expect(within(stagePopover).getByTestId('stage-volume-value').textContent).toBe('100%');
   });
 });

@@ -59,6 +59,7 @@ export const App: React.FC = () => {
   const stageZoom = useCifraStore((s) => s.stageZoom);
   const resetStageZoom = useCifraStore((s) => s.resetStageZoom);
   const stagePageLayout = useSettingsStore((s) => s.stagePageLayout);
+  const audioVolume = useSettingsStore((s) => s.audioVolume);
   const stageLineZoom = useSettingsStore((s) => s.stageLineZoom);
   const resetStageLineZoom = useSettingsStore((s) => s.resetStageLineZoom);
   const stageAutoScrollActive = useCifraStore((s) => s.stageAutoScrollActive);
@@ -299,6 +300,7 @@ export const App: React.FC = () => {
         useCifraStore.getState().updateAudioRuntime({ error, isPlaying: false });
       },
     });
+    audioRef.current.setVolume(useSettingsStore.getState().audioVolume);
   }
 
   useEffect(() => {
@@ -398,6 +400,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     audioRef.current?.setPitchSemitones(focusMode ? stageTransposeSemitones : 0);
   }, [focusMode, stageTransposeSemitones]);
+
+  // Keep master playback volume synced with persisted user setting across Editor & Visualization modes
+  useEffect(() => {
+    audioRef.current?.setVolume(audioVolume);
+  }, [audioVolume]);
 
   // Global ultra-fast keyboard engine
   useKeyEngine(audioRef.current);

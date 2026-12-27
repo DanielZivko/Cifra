@@ -35,6 +35,7 @@ interface YTPlayerInstance {
   pauseVideo(): void;
   seekTo(seconds: number, allowSeekAhead?: boolean): void;
   setPlaybackRate(rate: number): void;
+  setVolume?(volume: number): void;
   getCurrentTime(): number;
   getDuration(): number;
   getPlayerState(): number;
@@ -171,6 +172,7 @@ export class CifraAudioController {
 
   // Sample-accurate Web Audio buffer engine (used at 1.0x speed & 0st pitch — native CoreAudio!)
   private waCtx: AudioContext | null = null;
+  private waGain: GainNode | null = null;
   private waSource: AudioBufferSourceNode | null = null;
   private waStartCtxTime = 0;
   private waStartOffsetSec = 0;
@@ -191,6 +193,7 @@ export class CifraAudioController {
 
   private isPlaying = false;
   private playbackRate = 1.0;
+  private volume = 1.0;
   private durationMs = 0;
 
   // Smooth clock interpolation for YouTube (which updates getCurrentTime ~every 200ms)
@@ -393,7 +396,7 @@ export class CifraAudioController {
         this.callbacks.onPlayStateChange(false);
       }
     };
-    node.connect(ctx.destination);
+    node.connect(this.ensureWebAudioGain(ctx));
 
     this.pitchShifter = shifter;
     this.pitchNode = node;
@@ -447,7 +450,55 @@ export class CifraAudioController {
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return null;
     this.waCtx = new AudioCtx();
+    this.waGain = null;
     return this.waCtx;
+  }
+
+  private ensureWebAudioGain(ctx: AudioContext): AudioNode {
+    if (this.waGain && this.waCtx === ctx) return this.waGain;
+    if (typeof ctx.createGain === 'function') {
+      const gain = ctx.createGain();
+      gain.gain.value = this.volume;
+      gain.connect(ctx.destination);
+      this.waGain = gain;
+      return gain;
+    }
+    return ctx.destination;
+  }
+
+  public getVolume(): number {
+    return this.volume;
+  }
+
+  public setVolume(nextVolume: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(nextVolume) ? nextVolume : 1));
+    this.volume = clamped;
+
+    if (this.waGain && this.waCtx) {
+      try {
+        if (typeof this.waGain.gain.setTargetAtTime === 'function') {
+          this.waGain.gain.setTargetAtTime(clamped, this.waCtx.currentTime, 0.015);
+        } else {
+          this.waGain.gain.value = clamped;
+        }
+      } catch {
+        this.waGain.gain.value = clamped;
+      }
+    }
+
+    if (this.localAudio) {
+      this.localAudio.volume = clamped;
+    }
+    if (this.standbyAudio) {
+      this.standbyAudio.volume = clamped;
+    }
+    if (this.ytPlayer) {
+      try {
+        this.ytPlayer.setVolume?.(Math.round(clamped * 100));
+      } catch {
+        // ignore
+      }
+    }
   }
 
   /**
@@ -512,7 +563,7 @@ export class CifraAudioController {
         this.callbacks.onPlayStateChange(false);
       };
     }
-    src.connect(ctx.destination);
+    src.connect(this.ensureWebAudioGain(ctx));
     src.start(0, startSec);
 
     this.waSource = src;
@@ -599,6 +650,7 @@ export class CifraAudioController {
           const dur = (e.target.getDuration() || 0) * 1000;
           this.durationMs = dur;
           e.target.setPlaybackRate(this.playbackRate);
+          e.target.setVolume?.(Math.round(this.volume * 100));
           this.callbacks.onReady(dur);
           this.startClockLoop();
         },
@@ -718,6 +770,7 @@ export class CifraAudioController {
     const audio = new Audio(url);
     audio.preload = 'auto';
     audio.playbackRate = this.playbackRate;
+    audio.volume = this.volume;
     // Preserve pitch when slowing down for transcription
     (audio as HTMLAudioElement & { preservesPitch?: boolean }).preservesPitch = true;
 
@@ -873,6 +926,7 @@ export class CifraAudioController {
         // ignore
       }
       this.ytPlayer.setPlaybackRate(this.playbackRate);
+      this.ytPlayer.setVolume?.(Math.round(this.volume * 100));
       this.ytPlayer.playVideo();
       this.startClockLoop();
     } else if (this.shouldUseWsolaEngine()) {
@@ -1256,6 +1310,14 @@ export class CifraAudioController {
 
   public dispose(): void {
     this.unload();
+    if (this.waGain) {
+      try {
+        this.waGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.waGain = null;
+    }
     if (this.waCtx && this.waCtx.state !== 'closed') {
       void this.waCtx.close().catch(() => {});
     }
