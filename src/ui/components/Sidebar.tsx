@@ -185,13 +185,22 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
 
   const isExpanded = resizable && sidebarExpanded;
 
-  const [tab, setTab] = useState<'setlists' | 'all'>('setlists');
-  const [allQuery, setAllQuery] = useState('');
-  const [setlistQuery, setSetlistQuery] = useState('');
-  const [searchActiveSetlistOnly, setSearchActiveSetlistOnly] = useState(false);
-  const [archivedOpen, setArchivedOpen] = useState(false);
-  const [extraFiltersOpen, setExtraFiltersOpen] = useState(false);
-  const [setlistVisibleCounts, setSetlistVisibleCounts] = useState<Record<string, number>>({});
+  const tab = useSettingsStore((s) => s.sidebarTab);
+  const setTab = useSettingsStore((s) => s.setSidebarTab);
+  const allQuery = useSettingsStore((s) => s.sidebarAllQuery);
+  const setAllQuery = useSettingsStore((s) => s.setSidebarAllQuery);
+  const setlistQuery = useSettingsStore((s) => s.sidebarSetlistQuery);
+  const setSetlistQuery = useSettingsStore((s) => s.setSidebarSetlistQuery);
+  const searchActiveSetlistOnly = useSettingsStore((s) => s.sidebarSearchActiveSetlistOnly);
+  const setSearchActiveSetlistOnly = useSettingsStore((s) => s.setSidebarSearchActiveSetlistOnly);
+  const archivedOpen = useSettingsStore((s) => s.sidebarArchivedOpen);
+  const setArchivedOpen = useSettingsStore((s) => s.setSidebarArchivedOpen);
+  const extraFiltersOpen = useSettingsStore((s) => s.sidebarExtraFiltersOpen);
+  const setExtraFiltersOpen = useSettingsStore((s) => s.setSidebarExtraFiltersOpen);
+  const setlistVisibleCounts = useSettingsStore((s) => s.sidebarSetlistVisibleCounts);
+  const setSetlistVisibleCounts = useSettingsStore((s) => s.setSidebarSetlistVisibleCounts);
+  const allVisibleGroupCount = useSettingsStore((s) => s.sidebarAllVisibleGroupCount);
+  const setAllVisibleGroupCount = useSettingsStore((s) => s.setSidebarAllVisibleGroupCount);
   const [hydratedFullList, setHydratedFullList] = useState(false);
   const deferredAllQuery = useDeferredValue(allQuery);
   const deferredSetlistQuery = useDeferredValue(setlistQuery);
@@ -335,6 +344,60 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
   } | null>(null);
 
   const setlistsScrollRef = useRef<HTMLDivElement | null>(null);
+  const allSongsScrollRef = useRef<HTMLDivElement | null>(null);
+  const restoringScrollRef = useRef(false);
+  const scrollDirtyRef = useRef<{ setlists: boolean; all: boolean }>({
+    setlists: false,
+    all: false,
+  });
+  const latestScrollTopRef = useRef<{ setlists: number; all: number }>({
+    setlists: useSettingsStore.getState().sidebarSetlistsScrollTop,
+    all: useSettingsStore.getState().sidebarAllSongsScrollTop,
+  });
+
+  // Restore saved scroll positions seamlessly on mount, tab switch, and after 2-frame hydration
+  useLayoutEffect(() => {
+    const { sidebarSetlistsScrollTop, sidebarAllSongsScrollTop } = useSettingsStore.getState();
+    latestScrollTopRef.current = {
+      setlists: sidebarSetlistsScrollTop,
+      all: sidebarAllSongsScrollTop,
+    };
+    restoringScrollRef.current = true;
+    if (setlistsScrollRef.current) {
+      setlistsScrollRef.current.scrollTop = sidebarSetlistsScrollTop;
+    }
+    if (allSongsScrollRef.current) {
+      allSongsScrollRef.current.scrollTop = sidebarAllSongsScrollTop;
+    }
+    const raf =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => {
+            restoringScrollRef.current = false;
+          })
+        : null;
+    if (raf === null) {
+      restoringScrollRef.current = false;
+    }
+    return () => {
+      if (raf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(raf);
+      }
+      restoringScrollRef.current = false;
+    };
+  }, [tab, isExpanded, hydratedFullList]);
+
+  // Flush remembered scroll positions to localStorage cleanly on Sidebar unmount
+  useEffect(() => {
+    return () => {
+      const store = useSettingsStore.getState();
+      if (scrollDirtyRef.current.setlists) {
+        store.setSidebarScrollTop('setlists', latestScrollTopRef.current.setlists, true);
+      }
+      if (scrollDirtyRef.current.all) {
+        store.setSidebarScrollTop('all', latestScrollTopRef.current.all, true);
+      }
+    };
+  }, []);
   const bundleInputRef = useRef<HTMLInputElement | null>(null);
   const importMenuRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -638,10 +701,13 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
     [setlists],
   );
 
-  // Reset per-setlist expanded page sizes when search query changes
+  // Reset per-setlist expanded page sizes ONLY when search query actually changes after mount
+  const prevSetlistQueryRef = useRef(normalizedSetlistQ);
   useEffect(() => {
+    if (prevSetlistQueryRef.current === normalizedSetlistQ) return;
+    prevSetlistQueryRef.current = normalizedSetlistQ;
     setSetlistVisibleCounts({});
-  }, [normalizedSetlistQ]);
+  }, [normalizedSetlistQ, setSetlistVisibleCounts]);
 
   const needFilterOptions =
     showAllSongsPane &&
@@ -845,7 +911,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
   ]);
 
   // Group filteredAllSongs by normalized title preserving sort order
-  const [allVisibleGroupCount, setAllVisibleGroupCount] = useState(ALL_SONGS_PAGE_SIZE);
   const allSongsGroups = useMemo(() => {
     if (!showAllSongsPane) return [];
     const groups: Array<{ key: string; title: string; items: SongDocument[] }> = [];
@@ -863,11 +928,19 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
     return groups;
   }, [filteredAllSongs, showAllSongsPane]);
 
-  // New filter/search result -> restart progressive rendering from the top
+  // New filter/search result -> restart progressive rendering from the top (skip initial mount to preserve scroll!)
+  const prevAllResultSigRef = useRef<string | null>(null);
+  const allResultSig = `${filteredAllSongs.length}:${filteredAllSongs[0]?.id ?? ''}:${allQuery}:${allSongsFilterArtist}:${allSongsFilterGenre}:${allSongsFilterKey}:${allSongsFilterAudio}:${allSongsFilterOrphan}:${allSongsFilterMultiVersion}:${allSongsSortBy}:${allSongsSortDir}`;
   useEffect(() => {
+    if (!showAllSongsPane) return;
+    if (prevAllResultSigRef.current === null) {
+      prevAllResultSigRef.current = allResultSig;
+      return;
+    }
+    if (prevAllResultSigRef.current === allResultSig) return;
+    prevAllResultSigRef.current = allResultSig;
     setAllVisibleGroupCount(ALL_SONGS_PAGE_SIZE);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filteredAllSongs.length, filteredAllSongs[0]?.id]);
+  }, [allResultSig, showAllSongsPane, setAllVisibleGroupCount]);
 
   // Flat visible order of song IDs in "Todas as músicas" for Shift+Click range selection & Select All
   const visibleAllSongIds = useMemo(
@@ -1505,7 +1578,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
               data-testid="all-songs-more-filters-btn"
               aria-expanded={extraFiltersOpen}
               title="Filtros (Artista, Estilo, Tom, Áudio, Sem setlist, Versões)"
-              onClick={() => setExtraFiltersOpen((v) => !v)}
+              onClick={() => setExtraFiltersOpen(!extraFiltersOpen)}
               className={`relative flex h-7 [@media(hover:none)]:h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-[10.5px] font-medium ring-1 transition cursor-pointer ${
                 extraFiltersOpen || totalActiveFilterCount > 0
                   ? 'bg-amber-400/15 text-amber-200 ring-amber-400/40'
@@ -1730,9 +1803,16 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
 
         {/* Scrollable "Todas as músicas" list */}
         <div
+          ref={allSongsScrollRef}
+          data-testid="sidebar-all-songs-scroll"
           className="min-h-0 flex-1 overflow-y-auto pr-0.5 space-y-1"
           onScroll={(e) => {
             const el = e.currentTarget;
+            if (!restoringScrollRef.current && hydratedFullList) {
+              latestScrollTopRef.current.all = el.scrollTop;
+              scrollDirtyRef.current.all = true;
+              useSettingsStore.getState().setSidebarScrollTop('all', el.scrollTop);
+            }
             if (
               allVisibleGroupCount < allSongsGroups.length &&
               el.scrollHeight - el.scrollTop - el.clientHeight < 600
@@ -3195,7 +3275,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
               type="button"
               data-testid="setlist-search-scope-toggle"
               aria-pressed={searchActiveSetlistOnly}
-              onClick={() => setSearchActiveSetlistOnly((v) => !v)}
+              onClick={() => setSearchActiveSetlistOnly(!searchActiveSetlistOnly)}
               className={`inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ring-1 transition cursor-pointer ${
                 searchActiveSetlistOnly
                   ? 'bg-amber-400 text-neutral-950 ring-amber-300'
@@ -3210,9 +3290,15 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
 
         <div
           ref={setlistsScrollRef}
+          data-testid="sidebar-setlists-scroll"
           onScroll={(e) => {
-            if (truncatedSetlistIds.length === 0) return;
             const el = e.currentTarget;
+            if (!restoringScrollRef.current && hydratedFullList) {
+              latestScrollTopRef.current.setlists = el.scrollTop;
+              scrollDirtyRef.current.setlists = true;
+              useSettingsStore.getState().setSidebarScrollTop('setlists', el.scrollTop);
+            }
+            if (truncatedSetlistIds.length === 0) return;
             if (el.scrollHeight - el.scrollTop - el.clientHeight < 600) {
               const targetId = truncatedSetlistIds[truncatedSetlistIds.length - 1];
               setSetlistVisibleCounts((prev) => ({
@@ -3256,7 +3342,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
                     type="button"
                     data-testid="setlists-archived-toggle"
                     aria-expanded={archivedIsExpanded}
-                    onClick={() => setArchivedOpen((v) => !v)}
+                    onClick={() => setArchivedOpen(!archivedOpen)}
                     className="flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-[11px] font-medium text-neutral-400 hover:bg-white/5 hover:text-neutral-200 transition cursor-pointer"
                   >
                     <span className="inline-flex items-center gap-1.5">

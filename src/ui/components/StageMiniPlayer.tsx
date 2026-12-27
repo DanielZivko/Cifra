@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ChevronsRight, Pause, Play, SkipBack } from 'lucide-react';
 import { useCifraStore } from '../../store/useCifraStore';
 import { useSettingsStore } from '../../store/useSettingsStore';
@@ -33,6 +33,8 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
   const stageAutoScrollTotalBeats = useCifraStore((s) => s.stageAutoScrollTotalBeats);
   const stageAutoScrollEffectiveBpm = useCifraStore((s) => s.stageAutoScrollEffectiveBpm);
   const stageAutoScrollCountInBeat = useCifraStore((s) => s.stageAutoScrollCountInBeat);
+  const stageAutoScrollCountInBar = useCifraStore((s) => s.stageAutoScrollCountInBar);
+  const stageAutoScrollCountInTotalBars = useCifraStore((s) => s.stageAutoScrollCountInTotalBars);
   const setStageAutoScrollActive = useCifraStore((s) => s.setStageAutoScrollActive);
   const seekStageAutoScrollBeat = useCifraStore((s) => s.seekStageAutoScrollBeat);
 
@@ -41,6 +43,23 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
   const isLineMode = stagePageLayout === 'line';
 
   const [scrubMs, setScrubMs] = useState<number | null>(null);
+  const [lastTransport, setLastTransport] = useState<'audio' | 'autoscroll'>('audio');
+
+  useEffect(() => {
+    setLastTransport('audio');
+  }, [activeSongId]);
+
+  useEffect(() => {
+    if (stageAutoScrollActive) {
+      setLastTransport('autoscroll');
+    }
+  }, [stageAutoScrollActive]);
+
+  useEffect(() => {
+    if (audioRuntime.isPlaying) {
+      setLastTransport('audio');
+    }
+  }, [audioRuntime.isPlaying]);
 
   const song = useMemo(
     () => songs.find((s) => s.id === activeSongId) ?? songs[0],
@@ -61,8 +80,13 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
   const currentMs = scrubMs ?? Math.max(0, audioRuntime.currentTimeMs || 0);
   const canControlAudio = Boolean(audioController && hasAudioLinked);
 
-  // Use virtual teleprompter timeline in "Em linha" when Auto-Scroll is active OR when no audio is linked
-  const useVirtualTimeline = isLineMode && (stageAutoScrollActive || !hasAudioLinked);
+  // Use virtual teleprompter timeline in "Em linha" when Auto-Scroll is active, paused mid-scroll, or when no audio is linked
+  const useVirtualTimeline =
+    isLineMode &&
+    (stageAutoScrollActive ||
+      !hasAudioLinked ||
+      (!audioRuntime.isPlaying &&
+        (lastTransport === 'autoscroll' || (stageAutoScrollBeat > 0.001 && currentMs === 0))));
   const safeTotalBeats = Math.max(1, stageAutoScrollTotalBeats);
   const safeBpm = Math.max(30, stageAutoScrollEffectiveBpm || 100);
   const virtualCurrentMs = (stageAutoScrollBeat / safeBpm) * 60000;
@@ -123,7 +147,9 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
 
   const autoScrollBpmBadge = isLineMode
     ? stageAutoScrollCountInBeat !== null
-      ? `Contagem ${stageAutoScrollCountInBeat}`
+      ? stageAutoScrollCountInTotalBars > 1 && stageAutoScrollCountInBar !== null
+        ? `Cont. ${stageAutoScrollCountInBar}/${stageAutoScrollCountInTotalBars} · ${stageAutoScrollCountInBeat}`
+        : `Contagem ${stageAutoScrollCountInBeat}`
       : `${stageLineScrollMode === 'adaptive' ? '~' : ''}${Math.round(safeBpm)} BPM`
     : null;
 

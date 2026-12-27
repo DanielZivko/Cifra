@@ -365,6 +365,8 @@ interface CifraStoreState {
   stageAutoScrollTotalBeats: number;
   stageAutoScrollEffectiveBpm: number;
   stageAutoScrollCountInBeat: number | null;
+  stageAutoScrollCountInBar: number | null;
+  stageAutoScrollCountInTotalBars: number;
   stageAutoScrollSeekNonce: number;
   stageAutoScrollSeekTargetBeat: number | null;
   stageTransposeSemitones: number;
@@ -486,6 +488,8 @@ interface CifraStoreState {
     totalBeats?: number;
     effectiveBpm?: number;
     countInBeat?: number | null;
+    countInBar?: number | null;
+    countInTotalBars?: number;
   }) => void;
   resetStageAutoScroll: () => void;
   setStageTranspose: (semitones: number, preferFlat?: boolean) => void;
@@ -925,6 +929,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     stageAutoScrollTotalBeats: 1,
     stageAutoScrollEffectiveBpm: 100,
     stageAutoScrollCountInBeat: null,
+    stageAutoScrollCountInBar: null,
+    stageAutoScrollCountInTotalBars: 1,
     stageAutoScrollSeekNonce: 0,
     stageAutoScrollSeekTargetBeat: null,
     stageTransposeSemitones: 0,
@@ -2539,14 +2545,14 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       if (prev.stageAutoScrollActive === active) return;
       set({
         stageAutoScrollActive: active,
-        ...(active ? {} : { stageAutoScrollCountInBeat: null }),
+        ...(active ? {} : { stageAutoScrollCountInBeat: null, stageAutoScrollCountInBar: null }),
       });
     },
     toggleStageAutoScroll: () => {
       const next = !get().stageAutoScrollActive;
       set({
         stageAutoScrollActive: next,
-        ...(next ? {} : { stageAutoScrollCountInBeat: null }),
+        ...(next ? {} : { stageAutoScrollCountInBeat: null, stageAutoScrollCountInBar: null }),
       });
     },
     seekStageAutoScrollBeat: (beat) => {
@@ -2555,6 +2561,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       set({
         stageAutoScrollBeat: clamped,
         stageAutoScrollCountInBeat: null,
+        stageAutoScrollCountInBar: null,
         stageAutoScrollSeekNonce: st.stageAutoScrollSeekNonce + 1,
         stageAutoScrollSeekTargetBeat: clamped,
       });
@@ -2566,11 +2573,23 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const nextBpm = patch.effectiveBpm !== undefined ? patch.effectiveBpm : st.stageAutoScrollEffectiveBpm;
       const nextCount =
         patch.countInBeat !== undefined ? patch.countInBeat : st.stageAutoScrollCountInBeat;
+      const nextCountBar =
+        patch.countInBar !== undefined
+          ? patch.countInBar
+          : nextCount === null
+            ? null
+            : st.stageAutoScrollCountInBar;
+      const nextCountTotalBars =
+        patch.countInTotalBars !== undefined
+          ? patch.countInTotalBars
+          : st.stageAutoScrollCountInTotalBars;
       if (
         nextBeat === st.stageAutoScrollBeat &&
         nextTotal === st.stageAutoScrollTotalBeats &&
         nextBpm === st.stageAutoScrollEffectiveBpm &&
-        nextCount === st.stageAutoScrollCountInBeat
+        nextCount === st.stageAutoScrollCountInBeat &&
+        nextCountBar === st.stageAutoScrollCountInBar &&
+        nextCountTotalBars === st.stageAutoScrollCountInTotalBars
       ) {
         return;
       }
@@ -2579,6 +2598,8 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         stageAutoScrollTotalBeats: nextTotal,
         stageAutoScrollEffectiveBpm: nextBpm,
         stageAutoScrollCountInBeat: nextCount,
+        stageAutoScrollCountInBar: nextCountBar,
+        stageAutoScrollCountInTotalBars: nextCountTotalBars,
       });
     },
     resetStageAutoScroll: () => {
@@ -2586,6 +2607,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         stageAutoScrollActive: false,
         stageAutoScrollBeat: 0,
         stageAutoScrollCountInBeat: null,
+        stageAutoScrollCountInBar: null,
         stageAutoScrollSeekTargetBeat: null,
       });
     },

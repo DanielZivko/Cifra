@@ -48,7 +48,7 @@ function makeRepeatSong(): SongDocument {
 }
 
 describe('Single-line teleprompter layout & adaptive scroll engine', () => {
-  it('lays out an entire multi-break song into 1 horizontal strip preserving header and ossia', () => {
+  it('lays out an entire multi-break song into 1 compact horizontal strip omitting header and preserving ossia', () => {
     const song = makeRepeatSong();
     const stripScene = layoutSongScene(song, { singleLineStrip: true });
     expect(stripScene.pages.length).toBe(1);
@@ -62,13 +62,14 @@ describe('Single-line teleprompter layout & adaptive scroll engine', () => {
     expect(page.measureBoxes[1].x).toBeGreaterThan(page.measureBoxes[0].x);
     expect(page.measureBoxes[2].x).toBeGreaterThan(page.measureBoxes[1].x);
 
-    // Complete song header (title, composer, version) is included at the start of the strip
+    // Header (title, composer, arranger, version, genre/bpm) is omitted in "Em linha" to maximize vertical space
     const texts = page.primitives
       .filter((p) => p.type === 'text')
       .map((p) => (p.type === 'text' ? p.text : ''));
-    expect(texts).toContain('Linha Teste');
-    expect(texts).toContain('Compositor');
-    expect(texts).toContain('Ao Vivo');
+    expect(texts).not.toContain('Linha Teste');
+    expect(texts).not.toContain('Compositor');
+    expect(texts).not.toContain('Ao Vivo');
+    expect(page.height).toBeLessThan(185);
 
     // Expanding via buildLinearViewSong preserves ossia staves across unrolled repeats!
     const { linearSong } = buildLinearViewSong(song);

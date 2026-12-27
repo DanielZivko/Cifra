@@ -175,6 +175,8 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
   const audioCurrentTimeMs = useCifraStore((s) => s.audioRuntime.currentTimeMs);
   const stageAutoScrollActive = useCifraStore((s) => s.stageAutoScrollActive);
   const stageAutoScrollCountInBeat = useCifraStore((s) => s.stageAutoScrollCountInBeat);
+  const stageAutoScrollCountInBar = useCifraStore((s) => s.stageAutoScrollCountInBar);
+  const stageAutoScrollCountInTotalBars = useCifraStore((s) => s.stageAutoScrollCountInTotalBars);
   const stageAutoScrollSeekNonce = useCifraStore((s) => s.stageAutoScrollSeekNonce);
   const stageAutoScrollSeekTargetBeat = useCifraStore((s) => s.stageAutoScrollSeekTargetBeat);
   const setStageAutoScrollActive = useCifraStore((s) => s.setStageAutoScrollActive);
@@ -186,6 +188,7 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
   const stageLineScrollMode = useSettingsStore((s) => s.stageLineScrollMode);
   const stageLineZoom = useSettingsStore((s) => s.stageLineZoom);
   const stageLineCountIn = useSettingsStore((s) => s.stageLineCountIn);
+  const stageLineCountInBars = useSettingsStore((s) => s.stageLineCountInBars);
   const stageLineShowGuide = useSettingsStore((s) => s.stageLineShowGuide);
   const stagePaperTheme = useSettingsStore((s) => s.stagePaperTheme);
   const setStageLineZoom = useSettingsStore((s) => s.setStageLineZoom);
@@ -257,27 +260,28 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
   // Scale comfortably for desktop, tablets, portrait smartphones (width-aware so ~2 bars stay visible ahead),
   // AND short landscape smartphones (never clipping vertically or hiding the bottom guide arrow).
   const baseFitScale = useMemo(() => {
-    const pageH = Math.max(185, page?.height ?? 210);
-    const availH = Math.max(160, viewport.h - (stageLineShowGuide ? 28 : 12));
+    const pageH = Math.max(110, page?.height ?? 125);
+    const availH = Math.max(140, viewport.h - (stageLineShowGuide ? 28 : 12));
     const heightScale = (availH * 0.72) / pageH;
     const widthScale = viewport.w > 0 ? (viewport.w * 0.75) / 255 : 2.35;
     return Math.max(0.68, Math.min(2.35, heightScale, widthScale));
   }, [viewport.h, viewport.w, page?.height, stageLineShowGuide]);
 
   const maxVerticalSafeScale = useMemo(() => {
-    const pageH = Math.max(185, page?.height ?? 210);
-    const availH = Math.max(140, viewport.h - (stageLineShowGuide ? 26 : 8));
+    const pageH = Math.max(110, page?.height ?? 125);
+    const availH = Math.max(120, viewport.h - (stageLineShowGuide ? 26 : 8));
     return Math.max(baseFitScale, availH / pageH);
   }, [viewport.h, page?.height, stageLineShowGuide, baseFitScale]);
 
   const pxPerPt = Math.min(maxVerticalSafeScale, baseFitScale * stageLineZoom);
   const stripPxW = Math.ceil((page?.width ?? 594) * pxPerPt);
-  const stripPxH = Math.ceil((page?.height ?? 210) * pxPerPt);
+  const stripPxH = Math.ceil((page?.height ?? 125) * pxPerPt);
 
   // Mutable 60fps controller refs (avoid React re-renders per frame)
   const beatRef = useRef<number>(0);
   const visualXRef = useRef<number>(timeline.minX);
   const lastTargetXRef = useRef<number>(timeline.minX);
+  const lastAppliedAudioMsRef = useRef<number>(audioCurrentTimeMs);
   const jumpAnimRef = useRef<{
     fromX: number;
     toX: number;
@@ -288,8 +292,10 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
   const countInRef = useRef<{
     startMs: number;
     totalBeats: number;
+    beatsPerMeasure: number;
+    totalBars: number;
     bpm: number;
-    lastShownBeat: number;
+    lastShownGlobalBeat: number;
   } | null>(null);
   const adaptiveRef = useRef<AdaptiveTempoTracker>(new AdaptiveTempoTracker(initialBpm));
   const dragRef = useRef<{
@@ -313,6 +319,7 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
     stageAutoScrollActive,
     stageLineScrollMode,
     stageLineCountIn,
+    stageLineCountInBars,
     setStageAutoScrollActive,
     syncStageAutoScrollTelemetry,
     onStageDragEnd,
@@ -329,6 +336,7 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
     stageAutoScrollActive,
     stageLineScrollMode,
     stageLineCountIn,
+    stageLineCountInBars,
     setStageAutoScrollActive,
     syncStageAutoScrollTelemetry,
     onStageDragEnd,
@@ -370,6 +378,7 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
     const startX = beatToStripX(timeline, 0).x;
     visualXRef.current = startX;
     lastTargetXRef.current = startX;
+    lastAppliedAudioMsRef.current = audioCurrentTimeMs;
     jumpAnimRef.current = null;
     peekRef.current = null;
     countInRef.current = null;
@@ -379,6 +388,7 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
       totalBeats: Math.max(1, timeline.totalBeats),
       effectiveBpm: initialBpm,
       countInBeat: null,
+      countInBar: null,
     });
     applyTrackTransform();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -437,8 +447,10 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stageAutoScrollSeekNonce, stageAutoScrollSeekTargetBeat]);
 
-  // Handle Audio seek while paused (so dragging StageMiniPlayer audio slider repositions the strip immediately!)
+  // Handle Audio seek while paused (ONLY when audioCurrentTimeMs genuinely changes — NEVER on Auto-Scroll pause!)
   useEffect(() => {
+    if (audioCurrentTimeMs === lastAppliedAudioMsRef.current) return;
+    lastAppliedAudioMsRef.current = audioCurrentTimeMs;
     if (audioIsPlaying || stageAutoScrollActive || !hasSyncPoints) return;
     const syncedBeat = audioTimeToTimelineBeat(song, timeline, audioCurrentTimeMs);
     if (syncedBeat === null) return;
@@ -451,15 +463,19 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioCurrentTimeMs, audioIsPlaying, stageAutoScrollActive, hasSyncPoints, song, timeline]);
 
-  // Handle Auto-Scroll start / stop transitions (including optional 1-bar count-in)
+  // Handle Auto-Scroll start / pause transitions (pause keeps current position intact; optional 1..4-bar count-in on start)
   useEffect(() => {
     if (!stageAutoScrollActive) {
       countInRef.current = null;
-      syncStageAutoScrollTelemetry({ countInBeat: null });
+      syncStageAutoScrollTelemetry({
+        beat: beatRef.current,
+        countInBeat: null,
+        countInBar: null,
+      });
       return;
     }
 
-    // Restart cleanly if user pressed Auto-Scroll while already at the end of the song
+    // Restart cleanly ONLY if user pressed Auto-Scroll while already at the end of the song
     if (timeline.totalBeats > 0 && beatRef.current >= timeline.totalBeats - 0.05) {
       beatRef.current = 0;
       const startX = beatToStripX(timeline, 0).x;
@@ -476,17 +492,23 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
 
     if (stageLineCountIn) {
       const pos = beatToStripX(timeline, beatRef.current);
-      const totalCountBeats = Math.max(1, pos.beatsInMeasure);
+      const beatsPerMeasure = Math.max(1, pos.beatsInMeasure);
+      const totalBars = Math.max(1, Math.min(4, stageLineCountInBars));
+      const totalCountBeats = beatsPerMeasure * totalBars;
       countInRef.current = {
         startMs: now,
         totalBeats: totalCountBeats,
+        beatsPerMeasure,
+        totalBars,
         bpm: activeBpm,
-        lastShownBeat: 1,
+        lastShownGlobalBeat: 0,
       };
       syncStageAutoScrollTelemetry({
         beat: beatRef.current,
         effectiveBpm: activeBpm,
         countInBeat: 1,
+        countInBar: 1,
+        countInTotalBars: totalBars,
       });
     } else {
       countInRef.current = null;
@@ -495,6 +517,7 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
         beat: beatRef.current,
         effectiveBpm: activeBpm,
         countInBeat: null,
+        countInBar: null,
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -597,12 +620,22 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
           if (elapsedBeats >= ci.totalBeats) {
             countInRef.current = null;
             adaptiveRef.current.seed(now, beatRef.current);
-            cur.syncStageAutoScrollTelemetry({ countInBeat: null, effectiveBpm: activeBpm });
+            cur.syncStageAutoScrollTelemetry({
+              countInBeat: null,
+              countInBar: null,
+              effectiveBpm: activeBpm,
+            });
           } else {
-            const shown = Math.min(ci.totalBeats, Math.floor(elapsedBeats) + 1);
-            if (shown !== ci.lastShownBeat) {
-              ci.lastShownBeat = shown;
-              cur.syncStageAutoScrollTelemetry({ countInBeat: shown });
+            const globalBeatIdx = Math.min(ci.totalBeats - 1, Math.floor(elapsedBeats));
+            if (globalBeatIdx !== ci.lastShownGlobalBeat) {
+              ci.lastShownGlobalBeat = globalBeatIdx;
+              const barNum = Math.floor(globalBeatIdx / ci.beatsPerMeasure) + 1;
+              const beatInBar = (globalBeatIdx % ci.beatsPerMeasure) + 1;
+              cur.syncStageAutoScrollTelemetry({
+                countInBeat: beatInBar,
+                countInBar: barNum,
+                countInTotalBars: ci.totalBars,
+              });
             }
           }
         } else if (!dragRef.current && cur.timeline.totalBeats > 0) {
@@ -971,13 +1004,21 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
         isDragging ? 'cursor-grabbing' : 'cursor-grab'
       }`}
     >
-      {/* 1-bar visual count-in badge above the reading anchor */}
+      {/* Visual count-in badge (1..4 bars) above the reading anchor */}
       {stageAutoScrollCountInBeat !== null && (
         <div
           data-testid="stage-line-countin"
           className="pointer-events-none absolute top-4 left-1/4 z-30 -translate-x-1/2 flex items-center gap-2 rounded-full bg-[#1f1f1f]/92 px-3.5 py-1.5 text-sm font-bold text-amber-300 shadow-2xl ring-1 ring-amber-400/50 backdrop-blur"
         >
           <span className="h-2.5 w-2.5 rounded-full bg-amber-400 animate-ping" />
+          {stageAutoScrollCountInTotalBars > 1 && stageAutoScrollCountInBar !== null && (
+            <span
+              data-testid="stage-line-countin-bar"
+              className="font-mono text-[11px] font-semibold text-amber-200/80 tabular-nums"
+            >
+              {stageAutoScrollCountInBar}/{stageAutoScrollCountInTotalBars}
+            </span>
+          )}
           <span className="font-mono tabular-nums">{stageAutoScrollCountInBeat}</span>
         </div>
       )}
@@ -1004,7 +1045,7 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
               stagePaperTheme === 'dark'
                 ? 'bg-[#171717] ring-1 ring-white/10'
                 : stagePaperTheme === 'warm'
-                  ? 'bg-[#f4efe2]'
+                  ? 'bg-[#f4ddb4]'
                   : 'bg-white'
             } shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden`}
           >
@@ -1014,7 +1055,7 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
                 stagePaperTheme === 'dark'
                   ? '[filter:invert(0.91)_hue-rotate(180deg)_contrast(1.06)]'
                   : stagePaperTheme === 'warm'
-                    ? '[filter:sepia(0.22)_brightness(0.96)_contrast(1.02)]'
+                    ? '[filter:brightness(0.78)_sepia(0.52)_saturate(1.42)_contrast(1.03)]'
                     : ''
               }`}
               xmlns="http://www.w3.org/2000/svg"

@@ -50,6 +50,8 @@ describe('Cifra App UI & KeyEngine integration', () => {
       stageAutoScrollTotalBeats: 1,
       stageAutoScrollEffectiveBpm: 100,
       stageAutoScrollCountInBeat: null,
+      stageAutoScrollCountInBar: null,
+      stageAutoScrollCountInTotalBars: 1,
       stageAutoScrollSeekNonce: 0,
       stageAutoScrollSeekTargetBeat: null,
       stageTransposeSemitones: 0,
@@ -4075,14 +4077,26 @@ describe('Cifra App UI & KeyEngine integration', () => {
       expect(screen.getByTestId('mobile-chord-bar-collapsed')).toBeTruthy();
       expect(screen.getByTestId('mobile-player-toggle')).toBeTruthy();
 
-      // Portrait phone (360x800): Update button is present inside the compact mobile toolbar row
+      // Portrait phone (360x800): Drive & Update float cleanly at top-right of page area (same as Stage Mode),
+      // keeping mobile Toolbar ultra-compact and PlayerDock uses compact 2-row popovers
       Object.defineProperty(window, 'innerWidth', { value: 360, configurable: true });
       Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
       act(() => {
         window.dispatchEvent(new Event('resize'));
       });
-      const mobileRow = screen.getByTestId('mobile-toolbar-row');
-      expect(within(mobileRow).getByTestId('update-check-btn-toolbar')).toBeTruthy();
+      const editorFloating = screen.getByTestId('editor-floating-status');
+      expect(within(editorFloating).getByTestId('update-check-btn-floating')).toBeTruthy();
+      expect(within(editorFloating).getByTestId('google-sync-login-btn')).toBeTruthy();
+
+      // Expand mobile PlayerDock on portrait phone -> check compact popovers (Fonte + Mais) & inline collapse
+      fireEvent.click(screen.getByTestId('mobile-player-toggle'));
+      fireEvent.click(screen.getByTestId('player-mobile-source-btn'));
+      expect(screen.getByTestId('player-source-popover')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('player-mobile-more-btn'));
+      expect(screen.queryByTestId('player-source-popover')).toBeNull();
+      expect(screen.getByTestId('player-more-popover')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('player-mobile-collapse-btn'));
+      expect(screen.getByTestId('mobile-player-toggle')).toBeTruthy();
 
       // 3. Visualization Mode: clicking directly on the inner <svg> icon of UpdateCheckButton opens popover WITHOUT triggering fullscreen!
       act(() => {
@@ -4141,6 +4155,173 @@ describe('Cifra App UI & KeyEngine integration', () => {
     } finally {
       Object.defineProperty(window, 'innerWidth', { value: origW, configurable: true });
       Object.defineProperty(window, 'innerHeight', { value: origH, configurable: true });
+    }
+  });
+
+  it('Line mode omits header, preserves position on auto-scroll pause (even with synced audio), supports 1..4-bar count-in, uses richer warm paper, and Sidebar remembers tab, scroll & expanded folders across close/reopen', () => {
+    let nowMs = 1000;
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+    let rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    let nextRafId = 1;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextRafId++;
+      rafQueue.push({ id, cb });
+      return id;
+    });
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+      rafQueue = rafQueue.filter((item) => item.id !== id);
+    });
+    const flushRaf = (ms: number) => {
+      nowMs = ms;
+      const pending = rafQueue.splice(0, rafQueue.length);
+      for (const item of pending) item.cb(ms);
+    };
+
+    try {
+      // Attach audio + syncMap (120 BPM) to song[0] to reproduce the exact pause-reset bug!
+      const st0 = useCifraStore.getState();
+      const s0 = st0.songs[0];
+      const syncedSong = {
+        ...s0,
+        meta: { ...s0.meta, bpm: 120, timeSignature: { beats: 2, beatType: 4 } },
+        audio: {
+          url: '',
+          sourceType: 'local' as const,
+          localFileName: 'o-mar.mp3',
+          syncMap: {
+            mode: 'per-bar' as const,
+            anchorUnrolledIndex: 0,
+            anchorBeat: 1,
+            latencyOffsetMs: 0,
+            timestampsMs: [0, 1000, 2000, 3000, 4000, 5000, 6000, 7000],
+          },
+        },
+      };
+      useCifraStore.setState({
+        songs: [syncedSong, ...st0.songs.slice(1)],
+        focusMode: true,
+        audioRuntime: {
+          ...st0.audioRuntime,
+          isPlaying: false,
+          currentTimeMs: 0,
+          durationMs: 30000,
+        },
+      });
+
+      const { container } = render(<App />);
+      flushRaf(1016);
+
+      // 1. Switch to "Em linha" + "Quente" paper + enable 3-bar count-in
+      fireEvent.click(screen.getByTestId('stage-page-layout-btn'));
+      fireEvent.click(screen.getByTestId('stage-layout-opt-line'));
+      fireEvent.click(screen.getByTestId('stage-line-settings-toggle'));
+      fireEvent.click(screen.getByTestId('stage-line-countin-toggle'));
+      expect(screen.getByTestId('stage-line-countin-bars-selector')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('stage-line-countin-bars-3'));
+      expect(useSettingsStore.getState().stageLineCountInBars).toBe(3);
+
+      fireEvent.click(screen.getByTestId('stage-paper-theme-warm'));
+      fireEvent.click(screen.getByTestId('stage-page-layout-btn'));
+
+      // Check 1: Single-line strip omits title/composer/arranger header
+      const stripSvgTexts = Array.from(
+        screen.getByTestId('stage-line-strip').querySelectorAll('svg text'),
+      ).map((el) => el.textContent);
+      expect(stripSvgTexts).not.toContain('O Mar Serenou');
+      expect(stripSvgTexts).not.toContain('Clara Nunes');
+
+      // Check 4: Warm paper uses warmer brightness-first yellow-cream filter
+      const warmPage = screen.getByTestId('sheet-page');
+      expect(warmPage.getAttribute('data-paper-theme')).toBe('warm');
+      const warmSvgClass = warmPage.querySelector('svg')?.getAttribute('class') ?? '';
+      expect(warmSvgClass).toContain('brightness(0.78)_sepia(0.52)_saturate(1.42)');
+
+      // Check 3: 3-bar count-in in 2/4 (= 6 beats at 120 BPM = 500ms/beat) displays bar/total + beat
+      const autoScrollBtn = screen.getByTestId('stage-autoscroll-btn');
+      fireEvent.click(autoScrollBtn);
+      expect(useCifraStore.getState().stageAutoScrollCountInBar).toBe(1);
+      expect(useCifraStore.getState().stageAutoScrollCountInBeat).toBe(1);
+      expect(useCifraStore.getState().stageAutoScrollCountInTotalBars).toBe(3);
+      expect(screen.getByTestId('stage-line-countin-bar').textContent).toBe('1/3');
+
+      // Advance 1.1s (2.2 beats in 2/4 -> Bar 2, Beat 1!)
+      act(() => {
+        flushRaf(1000 + 1100);
+      });
+      expect(useCifraStore.getState().stageAutoScrollCountInBar).toBe(2);
+      expect(useCifraStore.getState().stageAutoScrollCountInBeat).toBe(1);
+
+      // Advance past all 3 bars (6 beats = 3000ms) -> count-in ends and scrolling begins!
+      act(() => {
+        flushRaf(1000 + 3050);
+      });
+      expect(useCifraStore.getState().stageAutoScrollCountInBeat).toBeNull();
+      expect(screen.queryByTestId('stage-line-countin')).toBeNull();
+
+      // Scroll forward across several rAF ticks (~2s at 120 BPM -> ~4 beats)
+      for (let t = 4150; t <= 6150; t += 100) {
+        act(() => {
+          flushRaf(t);
+        });
+      }
+      const beatBeforePause = useCifraStore.getState().stageAutoScrollBeat;
+      expect(beatBeforePause).toBeGreaterThan(2);
+      const trackBeforePause = screen.getByTestId('stage-line-track').style.transform;
+
+      // Check 2: PAUSE Auto-Scroll -> MUST stay right where it stopped (NEVER reset to 0 even though audio is at 0ms!)
+      fireEvent.click(autoScrollBtn);
+      act(() => {
+        flushRaf(6200);
+      });
+      expect(useCifraStore.getState().stageAutoScrollActive).toBe(false);
+      expect(useCifraStore.getState().stageAutoScrollBeat).toBeGreaterThanOrEqual(beatBeforePause);
+      expect(screen.getByTestId('stage-line-track').style.transform).toBe(trackBeforePause);
+      // StageMiniPlayer stays on the virtual paused timeline (not snapped back to 0:00 audio slider)
+      expect(screen.getByLabelText('Progresso do auto-scroll')).toBeTruthy();
+
+      // Manual Restart button returns cleanly to beat 0
+      fireEvent.click(screen.getByLabelText('Voltar ao começo'));
+      expect(useCifraStore.getState().stageAutoScrollBeat).toBe(0);
+
+      // Check 5: Sidebar remembers active tab ("Todas as músicas"), scroll position, and collapsed setlists across close/reopen!
+      const stageSidebarBtn = screen.getByTestId('stage-sidebar-toggle');
+      if (!screen.queryByTestId('stage-sidebar-panel')) {
+        fireEvent.click(stageSidebarBtn);
+        act(() => flushRaf(6300));
+      }
+      // Collapse first setlist in Setlists tab, then switch to "Todas as músicas" and scroll down
+      const firstSetlistId = useCifraStore.getState().setlists[0].id;
+      act(() => {
+        useCifraStore.getState().toggleSetlistCollapse(firstSetlistId);
+      });
+      expect(useCifraStore.getState().setlists[0].collapsed).toBe(true);
+
+      const allSongsTabBtn = within(screen.getByTestId('sidebar-panel')).getByText(/Todas as músicas/i);
+      fireEvent.click(allSongsTabBtn);
+      act(() => flushRaf(6350));
+      expect(useSettingsStore.getState().sidebarTab).toBe('all');
+
+      const allScroller = screen.getByTestId('sidebar-all-songs-scroll');
+      allScroller.scrollTop = 240;
+      fireEvent.scroll(allScroller);
+      expect(useSettingsStore.getState().sidebarAllSongsScrollTop).toBe(240);
+
+      // Close Sidebar completely (unmounts Sidebar!)
+      fireEvent.click(stageSidebarBtn);
+      expect(screen.queryByTestId('sidebar-panel')).toBeNull();
+
+      // Reopen Sidebar -> opens directly in "Todas as músicas" with exact scrollTop=240 and setlist still collapsed!
+      fireEvent.click(stageSidebarBtn);
+      act(() => flushRaf(6450));
+      expect(useSettingsStore.getState().sidebarTab).toBe('all');
+      const reopenedAllScroller = screen.getByTestId('sidebar-all-songs-scroll');
+      expect(reopenedAllScroller.scrollTop).toBe(240);
+      expect(useCifraStore.getState().setlists[0].collapsed).toBe(true);
+      expect(container).toBeTruthy();
+    } finally {
+      perfSpy.mockRestore();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
     }
   });
 });

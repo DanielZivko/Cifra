@@ -1183,50 +1183,52 @@ export function layoutSongScene(
       fill: '#ffffff',
     });
 
-    let cursorY = marginTop;
+    let cursorY = isSingleLineStrip ? 14 : marginTop;
 
     if (pageIndex === 0) {
-      titleLines.forEach((line, lIdx) => {
-        primitives.push({
-          type: 'text',
-          x: marginLeft,
-          y: cursorY + titleFirstBaselineOffset + lIdx * titleLineHeight,
-          text: line,
-          font: 'chordSemiBold',
-          fontSize: titleFontSize,
-          color: BLACK,
-          align: 'left',
+      if (!isSingleLineStrip) {
+        titleLines.forEach((line, lIdx) => {
+          primitives.push({
+            type: 'text',
+            x: marginLeft,
+            y: cursorY + titleFirstBaselineOffset + lIdx * titleLineHeight,
+            text: line,
+            font: 'chordSemiBold',
+            fontSize: titleFontSize,
+            color: BLACK,
+            align: 'left',
+          });
         });
-      });
 
-      if (subtitleText) {
-        primitives.push({
-          type: 'text',
-          x: marginLeft + 1,
-          y: cursorY + subtitleBaselineOffset,
-          text: subtitleText,
-          font: 'uiRegular',
-          fontSize: 14,
-          color: MUTED,
-          align: 'left',
-        });
+        if (subtitleText) {
+          primitives.push({
+            type: 'text',
+            x: marginLeft + 1,
+            y: cursorY + subtitleBaselineOffset,
+            text: subtitleText,
+            font: 'uiRegular',
+            fontSize: 14,
+            color: MUTED,
+            align: 'left',
+          });
+        }
+
+        const rightEdge = PAGE_WIDTH - marginRight;
+        for (const rLine of rightHeaderLines) {
+          primitives.push({
+            type: 'text',
+            x: rightEdge,
+            y: cursorY + rLine.yOffset,
+            text: rLine.text,
+            font: rLine.font,
+            fontSize: rLine.fontSize,
+            color: rLine.color,
+            align: 'right',
+          });
+        }
+
+        cursorY += headerHeight;
       }
-
-      const rightEdge = PAGE_WIDTH - marginRight;
-      for (const rLine of rightHeaderLines) {
-        primitives.push({
-          type: 'text',
-          x: rightEdge,
-          y: cursorY + rLine.yOffset,
-          text: rLine.text,
-          font: rLine.font,
-          fontSize: rLine.fontSize,
-          color: rLine.color,
-          align: 'right',
-        });
-      }
-
-      cursorY += headerHeight;
     } else {
       primitives.push({
         type: 'text',
@@ -2717,7 +2719,7 @@ export function layoutSongScene(
           maxBottomY = Math.max(maxBottomY, mb.navJumpBox.y + mb.navJumpBox.height);
         }
       }
-      pageHeight = Math.max(185, Math.ceil(maxBottomY + 26));
+      pageHeight = Math.max(112, Math.ceil(maxBottomY + 22));
       if (primitives[0] && primitives[0].type === 'rect') {
         primitives[0] = {
           ...primitives[0],

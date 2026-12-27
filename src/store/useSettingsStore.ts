@@ -53,14 +53,28 @@ export interface UserSettingsData {
   stageLineScrollMode: StageLineScrollMode;
   /** In "Em linha" mode: strip zoom multiplier (0.6..2.2, default 1.0) */
   stageLineZoom: number;
-  /** In "Em linha" mode: show 1-bar visual count-in before starting auto-scroll */
+  /** In "Em linha" mode: show visual count-in before starting auto-scroll */
   stageLineCountIn: boolean;
+  /** In "Em linha" mode: number of bars for visual count-in (1..4, default 1) */
+  stageLineCountInBars: 1 | 2 | 3 | 4;
   /** In "Em linha" mode: show discreet upward guide arrow below chart at ~25% */
   stageLineShowGuide: boolean;
   /** Visual-only paper theme in Visualization / Stage Mode ('white' | 'warm' | 'dark') — never affects PDF export */
   stagePaperTheme: StagePaperTheme;
   /** Resizable desktop left sidebar width in px (persisted across Editor & Visualization modes) */
   sidebarWidth: number;
+  /** Remembered active Sidebar tab ('setlists' | 'all') across close/reopen & sessions */
+  sidebarTab: 'setlists' | 'all';
+  /** Remembered expanded state of Archived setlists section */
+  sidebarArchivedOpen: boolean;
+  /** Remembered expanded state of Extra filters panel in "Todas as músicas" */
+  sidebarExtraFiltersOpen: boolean;
+  /** Remembered "Só na setlist ativa" filter toggle in Setlists tab */
+  sidebarSearchActiveSetlistOnly: boolean;
+  /** Remembered scroll position (px) of the Setlists list */
+  sidebarSetlistsScrollTop: number;
+  /** Remembered scroll position (px) of the "Todas as músicas" list */
+  sidebarAllSongsScrollTop: number;
   /** "Todas as músicas" filter by artist/composer ('' = all, '__none__' = sem artista) */
   allSongsFilterArtist: string;
   /** "Todas as músicas" filter by genre/style ('' = all, '__none__' = sem estilo) */
@@ -92,9 +106,16 @@ export const DEFAULT_USER_SETTINGS: UserSettingsData = {
   stageLineScrollMode: 'bpm',
   stageLineZoom: 1.0,
   stageLineCountIn: false,
+  stageLineCountInBars: 1,
   stageLineShowGuide: true,
   stagePaperTheme: 'white',
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
+  sidebarTab: 'setlists',
+  sidebarArchivedOpen: false,
+  sidebarExtraFiltersOpen: false,
+  sidebarSearchActiveSetlistOnly: false,
+  sidebarSetlistsScrollTop: 0,
+  sidebarAllSongsScrollTop: 0,
   allSongsFilterArtist: '',
   allSongsFilterGenre: '',
   allSongsFilterKey: '',
@@ -163,6 +184,10 @@ function loadPersistedSettings(): UserSettingsData {
           ? Math.max(0.6, Math.min(2.2, Math.round(parsed.stageLineZoom * 100) / 100))
           : 1.0,
       stageLineCountIn: Boolean(parsed.stageLineCountIn),
+      stageLineCountInBars:
+        typeof parsed.stageLineCountInBars === 'number' && Number.isFinite(parsed.stageLineCountInBars)
+          ? (Math.max(1, Math.min(4, Math.round(parsed.stageLineCountInBars))) as 1 | 2 | 3 | 4)
+          : 1,
       stageLineShowGuide:
         typeof parsed.stageLineShowGuide === 'boolean' ? parsed.stageLineShowGuide : true,
       stagePaperTheme:
@@ -173,6 +198,22 @@ function loadPersistedSettings(): UserSettingsData {
         typeof parsed.sidebarWidth === 'number'
           ? clampSidebarWidth(parsed.sidebarWidth)
           : SIDEBAR_DEFAULT_WIDTH,
+      sidebarTab: parsed.sidebarTab === 'all' ? 'all' : 'setlists',
+      sidebarArchivedOpen: Boolean(parsed.sidebarArchivedOpen),
+      sidebarExtraFiltersOpen: Boolean(parsed.sidebarExtraFiltersOpen),
+      sidebarSearchActiveSetlistOnly: Boolean(parsed.sidebarSearchActiveSetlistOnly),
+      sidebarSetlistsScrollTop:
+        typeof parsed.sidebarSetlistsScrollTop === 'number' &&
+        Number.isFinite(parsed.sidebarSetlistsScrollTop) &&
+        parsed.sidebarSetlistsScrollTop >= 0
+          ? Math.round(parsed.sidebarSetlistsScrollTop)
+          : 0,
+      sidebarAllSongsScrollTop:
+        typeof parsed.sidebarAllSongsScrollTop === 'number' &&
+        Number.isFinite(parsed.sidebarAllSongsScrollTop) &&
+        parsed.sidebarAllSongsScrollTop >= 0
+          ? Math.round(parsed.sidebarAllSongsScrollTop)
+          : 0,
       allSongsFilterArtist:
         typeof parsed.allSongsFilterArtist === 'string' ? parsed.allSongsFilterArtist : '',
       allSongsFilterGenre:
@@ -237,6 +278,11 @@ interface SettingsStoreState extends UserSettingsData {
   settingsModalOpen: boolean;
   /** Local-only map of songId -> last viewed epoch ms (never mutates SongDocument or triggers sync) */
   lastViewedBySongId: Record<string, number>;
+  /** Session-retained Sidebar queries & progressive pagination limits across unmount/remount */
+  sidebarAllQuery: string;
+  sidebarSetlistQuery: string;
+  sidebarSetlistVisibleCounts: Record<string, number>;
+  sidebarAllVisibleGroupCount: number;
 
   setSettingsModalOpen: (open: boolean) => void;
   setSyncAudioWithDrive: (enabled: boolean) => void;
@@ -251,9 +297,23 @@ interface SettingsStoreState extends UserSettingsData {
   adjustStageLineZoom: (delta: number) => void;
   resetStageLineZoom: () => void;
   setStageLineCountIn: (enabled: boolean) => void;
+  setStageLineCountInBars: (bars: number) => void;
   setStageLineShowGuide: (show: boolean) => void;
   setStagePaperTheme: (theme: StagePaperTheme) => void;
   setSidebarWidth: (width: number) => void;
+  setSidebarTab: (tab: 'setlists' | 'all') => void;
+  setSidebarArchivedOpen: (open: boolean) => void;
+  setSidebarExtraFiltersOpen: (open: boolean) => void;
+  setSidebarSearchActiveSetlistOnly: (only: boolean) => void;
+  setSidebarScrollTop: (pane: 'setlists' | 'all', scrollTop: number, persistNow?: boolean) => void;
+  setSidebarAllQuery: (query: string) => void;
+  setSidebarSetlistQuery: (query: string) => void;
+  setSidebarSetlistVisibleCounts: (
+    updater:
+      | Record<string, number>
+      | ((prev: Record<string, number>) => Record<string, number>),
+  ) => void;
+  setSidebarAllVisibleGroupCount: (updater: number | ((prev: number) => number)) => void;
   setAllSongsFilterArtist: (artist: string) => void;
   setAllSongsFilterGenre: (genre: string) => void;
   setAllSongsFilterKey: (key: string) => void;
@@ -281,9 +341,16 @@ function extractData(s: SettingsStoreState): UserSettingsData {
     stageLineScrollMode: s.stageLineScrollMode,
     stageLineZoom: s.stageLineZoom,
     stageLineCountIn: s.stageLineCountIn,
+    stageLineCountInBars: s.stageLineCountInBars,
     stageLineShowGuide: s.stageLineShowGuide,
     stagePaperTheme: s.stagePaperTheme,
     sidebarWidth: s.sidebarWidth,
+    sidebarTab: s.sidebarTab,
+    sidebarArchivedOpen: s.sidebarArchivedOpen,
+    sidebarExtraFiltersOpen: s.sidebarExtraFiltersOpen,
+    sidebarSearchActiveSetlistOnly: s.sidebarSearchActiveSetlistOnly,
+    sidebarSetlistsScrollTop: s.sidebarSetlistsScrollTop,
+    sidebarAllSongsScrollTop: s.sidebarAllSongsScrollTop,
     allSongsFilterArtist: s.allSongsFilterArtist,
     allSongsFilterGenre: s.allSongsFilterGenre,
     allSongsFilterKey: s.allSongsFilterKey,
@@ -295,10 +362,16 @@ function extractData(s: SettingsStoreState): UserSettingsData {
   };
 }
 
+let scrollPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
 export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   ...initialSettings,
   settingsModalOpen: false,
   lastViewedBySongId: loadLastViewedMap(),
+  sidebarAllQuery: '',
+  sidebarSetlistQuery: '',
+  sidebarSetlistVisibleCounts: {},
+  sidebarAllVisibleGroupCount: 80,
 
   setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
 
@@ -379,6 +452,13 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
     persistSettings(extractData(get()));
   },
 
+  setStageLineCountInBars: (bars) => {
+    const clamped = Math.max(1, Math.min(4, Math.round(bars))) as 1 | 2 | 3 | 4;
+    if (clamped === get().stageLineCountInBars) return;
+    set({ stageLineCountInBars: clamped });
+    persistSettings(extractData(get()));
+  },
+
   setStageLineShowGuide: (show) => {
     if (show === get().stageLineShowGuide) return;
     set({ stageLineShowGuide: show });
@@ -396,6 +476,75 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
     if (clamped === get().sidebarWidth) return;
     set({ sidebarWidth: clamped });
     persistSettings(extractData(get()));
+  },
+
+  setSidebarTab: (tab) => {
+    if (tab === get().sidebarTab) return;
+    set({ sidebarTab: tab });
+    persistSettings(extractData(get()));
+  },
+
+  setSidebarArchivedOpen: (open) => {
+    if (open === get().sidebarArchivedOpen) return;
+    set({ sidebarArchivedOpen: open });
+    persistSettings(extractData(get()));
+  },
+
+  setSidebarExtraFiltersOpen: (open) => {
+    if (open === get().sidebarExtraFiltersOpen) return;
+    set({ sidebarExtraFiltersOpen: open });
+    persistSettings(extractData(get()));
+  },
+
+  setSidebarSearchActiveSetlistOnly: (only) => {
+    if (only === get().sidebarSearchActiveSetlistOnly) return;
+    set({ sidebarSearchActiveSetlistOnly: only });
+    persistSettings(extractData(get()));
+  },
+
+  setSidebarScrollTop: (pane, scrollTop, persistNow = false) => {
+    const clamped = Math.max(0, Math.round(Number.isFinite(scrollTop) ? scrollTop : 0));
+    const key = pane === 'all' ? 'sidebarAllSongsScrollTop' : 'sidebarSetlistsScrollTop';
+    if (get()[key] !== clamped) {
+      set({ [key]: clamped } as Partial<SettingsStoreState>);
+    }
+    if (persistNow) {
+      if (scrollPersistTimer !== null) {
+        clearTimeout(scrollPersistTimer);
+        scrollPersistTimer = null;
+      }
+      persistSettings(extractData(get()));
+    } else {
+      if (scrollPersistTimer !== null) clearTimeout(scrollPersistTimer);
+      scrollPersistTimer = setTimeout(() => {
+        scrollPersistTimer = null;
+        persistSettings(extractData(get()));
+      }, 200);
+    }
+  },
+
+  setSidebarAllQuery: (query) => {
+    if (query === get().sidebarAllQuery) return;
+    set({ sidebarAllQuery: query });
+  },
+
+  setSidebarSetlistQuery: (query) => {
+    if (query === get().sidebarSetlistQuery) return;
+    set({ sidebarSetlistQuery: query });
+  },
+
+  setSidebarSetlistVisibleCounts: (updater) => {
+    const prev = get().sidebarSetlistVisibleCounts;
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    if (next === prev) return;
+    set({ sidebarSetlistVisibleCounts: next });
+  },
+
+  setSidebarAllVisibleGroupCount: (updater) => {
+    const prev = get().sidebarAllVisibleGroupCount;
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    if (next === prev) return;
+    set({ sidebarAllVisibleGroupCount: next });
   },
 
   setAllSongsFilterArtist: (artist) => {
@@ -468,11 +617,19 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   },
 
   resetSettingsForTests: () => {
+    if (scrollPersistTimer !== null) {
+      clearTimeout(scrollPersistTimer);
+      scrollPersistTimer = null;
+    }
     set({
       ...DEFAULT_USER_SETTINGS,
       formHighlightGroups: { ...DEFAULT_FORM_HIGHLIGHT_GROUPS },
       settingsModalOpen: false,
       lastViewedBySongId: {},
+      sidebarAllQuery: '',
+      sidebarSetlistQuery: '',
+      sidebarSetlistVisibleCounts: {},
+      sidebarAllVisibleGroupCount: 80,
     });
     try {
       if (typeof localStorage !== 'undefined') {

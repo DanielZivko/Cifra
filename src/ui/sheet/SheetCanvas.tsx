@@ -1353,14 +1353,14 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = React.memo(({
       : stagePaperTheme === 'dark'
         ? '[filter:invert(0.91)_hue-rotate(180deg)_contrast(1.06)]'
         : stagePaperTheme === 'warm'
-          ? '[filter:sepia(0.22)_brightness(0.96)_contrast(1.02)]'
+          ? '[filter:brightness(0.78)_sepia(0.52)_saturate(1.42)_contrast(1.03)]'
           : '';
     const paperContainerBg = !readOnly
       ? 'bg-white'
       : stagePaperTheme === 'dark'
         ? 'bg-[#171717] ring-1 ring-white/10'
         : stagePaperTheme === 'warm'
-          ? 'bg-[#f4efe2]'
+          ? 'bg-[#f4ddb4]'
           : 'bg-white';
 
     return (

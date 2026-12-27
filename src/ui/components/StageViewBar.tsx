@@ -77,6 +77,8 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   const resetStageLineZoom = useSettingsStore((s) => s.resetStageLineZoom);
   const stageLineCountIn = useSettingsStore((s) => s.stageLineCountIn);
   const setStageLineCountIn = useSettingsStore((s) => s.setStageLineCountIn);
+  const stageLineCountInBars = useSettingsStore((s) => s.stageLineCountInBars);
+  const setStageLineCountInBars = useSettingsStore((s) => s.setStageLineCountInBars);
   const stageLineShowGuide = useSettingsStore((s) => s.stageLineShowGuide);
   const setStageLineShowGuide = useSettingsStore((s) => s.setStageLineShowGuide);
   const stagePaperTheme = useSettingsStore((s) => s.stagePaperTheme);
@@ -675,7 +677,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                       />
                     </div>
 
-                    {/* 4. Visual count-in & Guide arrow toggles */}
+                    {/* 4. Visual count-in (1..4 bars) & Guide arrow toggles */}
                     <div className="space-y-1 border-t border-white/10 pt-2">
                       <button
                         type="button"
@@ -685,7 +687,12 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                         onClick={() => setStageLineCountIn(!stageLineCountIn)}
                         className="flex w-full [@media(hover:none)]:min-h-[40px] items-center justify-between gap-2 rounded-md px-1.5 py-1 text-left text-[11.5px] text-neutral-200 hover:bg-white/8 transition cursor-pointer"
                       >
-                        <span>Pré-contagem (1 compasso)</span>
+                        <span>
+                          Pré-contagem
+                          {stageLineCountIn
+                            ? ` (${stageLineCountInBars} ${stageLineCountInBars === 1 ? 'compasso' : 'compassos'})`
+                            : ''}
+                        </span>
                         <span
                           className={`inline-flex h-4 w-7 shrink-0 items-center rounded-full p-0.5 transition ${
                             stageLineCountIn ? 'bg-amber-400 justify-end' : 'bg-neutral-600 justify-start'
@@ -694,6 +701,33 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                           <span className="h-3 w-3 rounded-full bg-white shadow" />
                         </span>
                       </button>
+
+                      {stageLineCountIn && (
+                        <div
+                          data-testid="stage-line-countin-bars-selector"
+                          className="grid grid-cols-4 gap-1 px-1 pb-1"
+                        >
+                          {([1, 2, 3, 4] as const).map((bars) => {
+                            const active = stageLineCountInBars === bars;
+                            return (
+                              <button
+                                key={bars}
+                                type="button"
+                                data-testid={`stage-line-countin-bars-${bars}`}
+                                aria-pressed={active}
+                                onClick={() => setStageLineCountInBars(bars)}
+                                className={`rounded-md py-1 [@media(hover:none)]:min-h-[34px] text-[10.5px] font-medium transition cursor-pointer ${
+                                  active
+                                    ? 'bg-amber-400 text-neutral-950 font-semibold'
+                                    : 'bg-[#2c2c2c] text-neutral-300 hover:bg-white/10'
+                                }`}
+                              >
+                                {bars} comp.
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
 
                       <button
                         type="button"
@@ -725,7 +759,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                     {(
                       [
                         { id: 'white', label: 'Branco', dotClass: 'bg-white ring-black/25' },
-                        { id: 'warm', label: 'Quente', dotClass: 'bg-[#f2ebd9] ring-amber-900/30' },
+                        { id: 'warm', label: 'Quente', dotClass: 'bg-[#ecd09c] ring-amber-900/40' },
                         { id: 'dark', label: 'Noturno', dotClass: 'bg-[#171717] ring-white/40' },
                       ] as const satisfies ReadonlyArray<{
                         id: StagePaperTheme;

@@ -76,6 +76,7 @@ interface SplitToolButtonProps {
   icon: React.ReactNode;
   onPrimaryClick: () => void;
   items: SplitMenuItem[];
+  compact?: boolean;
 }
 
 const SplitToolButton: React.FC<SplitToolButtonProps> = ({
@@ -89,6 +90,7 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
   icon,
   onPrimaryClick,
   items,
+  compact = false,
 }) => {
   const isOpen = openMenu === menuId;
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -103,7 +105,9 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
           setOpenMenu(null);
           onPrimaryClick();
         }}
-        className="flex h-8 w-7 items-center justify-center rounded-l-xl text-neutral-200 hover:bg-[#444444] hover:text-white active:scale-95 transition"
+        className={`flex h-8 ${
+          compact ? 'w-[25px] min-[740px]:w-7' : 'w-7'
+        } items-center justify-center rounded-l-xl text-neutral-200 hover:bg-[#444444] hover:text-white active:scale-95 transition`}
       >
         {icon}
       </button>
@@ -114,7 +118,9 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
         aria-label={moreAriaLabel}
         aria-expanded={isOpen}
         onClick={() => setOpenMenu(isOpen ? null : menuId)}
-        className={`flex h-8 w-4 [@media(hover:none)]:w-6 items-center justify-center rounded-r-xl transition ${
+        className={`flex h-8 ${
+          compact ? 'w-[17px] min-[740px]:w-5' : 'w-4 [@media(hover:none)]:w-6'
+        } items-center justify-center rounded-r-xl transition ${
           isOpen
             ? 'bg-amber-400 text-neutral-950'
             : 'text-neutral-400 hover:bg-[#444444] hover:text-white'
@@ -374,8 +380,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     }
   };
 
-  const btnCls =
-    'relative flex h-8 w-8 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] hover:text-white active:scale-95 transition';
+  const btnCls = `relative flex h-8 ${
+    compactMode ? 'w-[30px] min-[740px]:w-8' : 'w-8'
+  } items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] hover:text-white active:scale-95 transition`;
 
   return (
     <header
@@ -455,7 +462,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             aria-label="Refazer"
             disabled={redoCount === 0}
             onClick={redo}
-            className="hidden min-[450px]:flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] disabled:opacity-30 transition"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] disabled:opacity-30 transition"
           >
             <Redo2 className="h-3.5 w-3.5" />
           </button>
@@ -468,23 +475,31 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <Eye className="h-3.5 w-3.5 shrink-0" />
             <span>Ver</span>
           </button>
-          {landscapeCompact && <GoogleSyncButton variant="toolbar" />}
-          <UpdateCheckButton variant="toolbar" />
         </div>
       </div>
 
-      {/* Left/Center grouped tools with dividers and split menus (collapsible on phones & landscape phones, always shown on desktop/tablets) */}
+      {/* Unified collapsible tools tray on phones (2 clean rows in portrait, 1 single row in landscape); normal split groups on desktop/tablets */}
       <div
-        className={`${
+        data-testid="editor-tools-tray"
+        className={
           compactMode
             ? mobileToolsOpen
-              ? 'flex w-full pt-1 border-t border-white/10'
+              ? 'flex w-full flex-wrap items-center gap-[3px] min-[740px]:gap-1 pt-1 border-t border-white/10'
               : 'hidden'
-            : `${mobileToolsOpen ? 'flex' : 'hidden'} md:flex`
-        } flex-wrap items-center gap-1.5`}
+            : 'contents'
+        }
       >
+        {/* Left/Center grouped tools with dividers and split menus */}
+        <div
+          className={
+            compactMode
+              ? 'contents'
+              : `${mobileToolsOpen ? 'flex' : 'hidden'} md:flex flex-wrap items-center gap-1.5`
+          }
+        >
         {/* Group 1: Text, Tablature Rhythm & Harmony */}
         <SplitToolButton
+          compact={compactMode}
           menuId="text"
           openMenu={openMenu}
           setOpenMenu={setOpenMenu}
@@ -941,10 +956,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           )}
         </div>
 
-        <ToolbarDivider />
+        {!compactMode && <ToolbarDivider />}
 
         {/* Group 2: Clipboard, Measure Insertion & Delete (Del vs Shift+Del) */}
         <SplitToolButton
+          compact={compactMode}
           menuId="copy"
           openMenu={openMenu}
           setOpenMenu={setOpenMenu}
@@ -961,6 +977,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         />
 
         <SplitToolButton
+          compact={compactMode}
           menuId="paste"
           openMenu={openMenu}
           setOpenMenu={setOpenMenu}
@@ -981,6 +998,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         />
 
         <SplitToolButton
+          compact={compactMode}
           menuId="measures"
           openMenu={openMenu}
           setOpenMenu={setOpenMenu}
@@ -1002,6 +1020,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         />
 
         <SplitToolButton
+          compact={compactMode}
           menuId="delete"
           openMenu={openMenu}
           setOpenMenu={setOpenMenu}
@@ -1026,7 +1045,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           ]}
         />
 
-        <ToolbarDivider />
+        {!compactMode && <ToolbarDivider />}
 
         {/* Group 3: Pattern Recognition & Export/Import */}
         <button
@@ -1158,7 +1177,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           />
         </div>
 
-        <ToolbarDivider />
+        {!compactMode && <ToolbarDivider />}
 
         {/* Group 4: Linear View & Highlighted Visualization / Stage Mode */}
         <button
@@ -1209,13 +1228,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
       {/* Right utility group: Zoom, Undo, Redo, Command Palette, Discreet Update Check */}
       <div
-        className={`${
+        className={
           compactMode
-            ? mobileToolsOpen
-              ? 'flex'
-              : 'hidden'
-            : `${mobileToolsOpen ? 'flex' : 'hidden'} md:flex`
-        } flex-wrap items-center gap-1 lg:gap-1.5 max-w-full`}
+            ? 'contents'
+            : `${mobileToolsOpen ? 'flex' : 'hidden'} md:flex flex-wrap items-center gap-1 lg:gap-1.5 max-w-full`
+        }
       >
         {!compactMode && (
           <button
@@ -1284,15 +1301,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <Undo2 className="h-4 w-4" />
           </button>
         )}
-        {!landscapeCompact && (
+        {!compactMode && (
           <button
             type="button"
             title="Refazer (Ctrl/Cmd + Shift + Z)"
             disabled={redoCount === 0}
             onClick={redo}
-            className={`${
-              compactMode ? 'flex min-[450px]:hidden' : 'flex'
-            } h-8 w-7 lg:w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] disabled:opacity-30 transition`}
+            className="flex h-8 w-7 lg:w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] disabled:opacity-30 transition"
           >
             <Redo2 className="h-4 w-4" />
           </button>
@@ -1304,12 +1319,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             setCommandPaletteOpen(true);
             if (compactMode) setMobileToolsOpen(false);
           }}
-          className="flex h-8 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-1.5 lg:px-2 text-[11px] text-neutral-400 hover:bg-[#444444] hover:text-neutral-100 transition"
+          className={`flex h-8 ${
+            compactMode ? 'w-[30px] sm:w-8 justify-center' : 'items-center gap-1.5 px-1.5 lg:px-2'
+          } items-center rounded-lg bg-[#2a2a2a] text-[11px] text-neutral-400 hover:bg-[#444444] hover:text-neutral-100 transition`}
         >
           <Search className="h-3.5 w-3.5" />
           <span className="hidden xl:inline">Comandos</span>
         </button>
-        {!landscapeCompact && <GoogleSyncButton variant="toolbar" />}
+        {!compactMode && <GoogleSyncButton variant="toolbar" />}
         <button
           type="button"
           data-testid="toolbar-settings-btn"
@@ -1319,11 +1336,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             setSettingsModalOpen(true);
             if (compactMode) setMobileToolsOpen(false);
           }}
-          className="flex h-8 w-7 lg:w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] hover:text-amber-300 transition"
+          className={`flex h-8 ${
+            compactMode ? 'w-[30px] sm:w-8' : 'w-7 lg:w-8'
+          } items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] hover:text-amber-300 transition`}
         >
           <Settings className="h-4 w-4" />
         </button>
         {!compactMode && <UpdateCheckButton variant="toolbar" />}
+      </div>
       </div>
     </header>
   );

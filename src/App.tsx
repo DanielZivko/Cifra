@@ -857,9 +857,23 @@ export const App: React.FC = () => {
             onOpenMobileInspector={() => setMobileDrawer('inspector')}
           />
 
-          <main className="relative flex-1 overflow-auto [overflow-anchor:none] rounded-2xl bg-[#383838] p-1.5 sm:p-2 shadow-inner">
-            <SheetCanvas audioController={audioRef.current} />
-          </main>
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            {isCompact && (
+              <div
+                data-testid="editor-floating-status"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                className="absolute right-2.5 top-2.5 z-20 flex items-center gap-1.5"
+              >
+                <GoogleSyncButton variant="floating" />
+                <UpdateCheckButton variant="floating" />
+              </div>
+            )}
+            <main className="relative flex-1 overflow-auto [overflow-anchor:none] rounded-2xl bg-[#383838] p-1.5 sm:p-2 shadow-inner">
+              <SheetCanvas audioController={audioRef.current} />
+            </main>
+          </div>
         </div>
 
         {/* Right Inspector: Metadata + 4x8 iReal Symbol Palette (Desktop; hidden on compact mobile/landscape phones) */}
@@ -936,10 +950,11 @@ export const App: React.FC = () => {
         }
       />
 
-      {/* Mobile collapsible Audio Player toggle bar (hidden while StaffDock is active in compact mode, and shared in 1 row on landscape phones) */}
-      {!(isLandscapePhone && !hasModalChordEditor) && !(isCompact && hasModalChordEditor && !mobilePlayerOpen) && (
-        <div className={isCompact ? 'block' : 'md:hidden'}>
-          {!mobilePlayerOpen ? (
+      {/* Mobile collapsible Audio Player toggle bar (hidden while StaffDock is active in compact mode, and shared in 1 row on landscape phones; collapse lives inside PlayerDock on portrait phones) */}
+      {!(isLandscapePhone && !hasModalChordEditor) &&
+        !(isCompact && hasModalChordEditor && !mobilePlayerOpen) &&
+        !mobilePlayerOpen && (
+          <div className={isCompact ? 'block' : 'md:hidden'}>
             <button
               type="button"
               data-testid="mobile-player-toggle"
@@ -949,23 +964,19 @@ export const App: React.FC = () => {
               <Headphones className="h-3.5 w-3.5 text-amber-300" />
               <span>Expandir Áudio &amp; Sincronia</span>
             </button>
-          ) : (
-            <div className="flex justify-end pb-1">
-              <button
-                type="button"
-                onClick={() => setMobilePlayerOpen(false)}
-                className="rounded-lg bg-[#2b2b2b] px-2 py-0.5 text-[10.5px] text-neutral-300"
-              >
-                Recolher áudio ▾
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+          </div>
+        )}
 
       {/* Bottom Audio Player & Beat Sync Dock (single mount so touch TAP overlay works cleanly on both desktop and mobile) */}
       <div className={mobilePlayerOpen ? 'block' : isCompact ? 'hidden' : 'hidden md:block'}>
-        <PlayerDock audioController={audioRef.current} />
+        <PlayerDock
+          audioController={audioRef.current}
+          onCollapseMobile={
+            isCompact && !isLandscapePhone && mobilePlayerOpen
+              ? () => setMobilePlayerOpen(false)
+              : undefined
+          }
+        />
       </div>
 
       {/* Modals & Overlays */}

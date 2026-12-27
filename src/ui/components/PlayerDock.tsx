@@ -2,9 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Anchor,
+  ChevronDown,
   ExternalLink,
   FolderOpen,
   Link2,
+  MoreHorizontal,
   Pause,
   Play,
   Radio,
@@ -38,6 +40,8 @@ import { triggerHaptic } from '../../platform/haptics';
 
 interface PlayerDockProps {
   audioController: CifraAudioController | null;
+  /** Provided on portrait phones so the collapse toggle lives cleanly inside the dock row */
+  onCollapseMobile?: () => void;
 }
 
 const SPEED_STEPS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -92,7 +96,10 @@ function useIsMobileOrTouch(): boolean {
   return isMobileOrTouch;
 }
 
-export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
+export const PlayerDock: React.FC<PlayerDockProps> = ({
+  audioController,
+  onCollapseMobile,
+}) => {
   const songs = useCifraStore((s) => s.songs);
   const activeSongId = useCifraStore((s) => s.activeSongId);
   const audioRuntime = useCifraStore((s) => s.audioRuntime);
@@ -121,6 +128,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
 
   const [urlInput, setUrlInput] = useState(song.audio?.url ?? '');
   const [speedPopoverOpen, setSpeedPopoverOpen] = useState(false);
+  const [sourcePopoverOpen, setSourcePopoverOpen] = useState(false);
+  const [morePopoverOpen, setMorePopoverOpen] = useState(false);
   const [scrubMs, setScrubMs] = useState<number | null>(null);
   const [tapPulse, setTapPulse] = useState(false);
   const [hoveredFormMarkerKey, setHoveredFormMarkerKey] = useState<string | null>(null);
@@ -130,7 +139,13 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const speedPopoverRef = useRef<HTMLDivElement | null>(null);
   const speedPopoverPanelRef = useRef<HTMLDivElement | null>(null);
+  const sourcePopoverRef = useRef<HTMLDivElement | null>(null);
+  const sourcePopoverPanelRef = useRef<HTMLDivElement | null>(null);
+  const morePopoverRef = useRef<HTMLDivElement | null>(null);
+  const morePopoverPanelRef = useRef<HTMLDivElement | null>(null);
   useViewportClamp(speedPopoverPanelRef, speedPopoverOpen);
+  useViewportClamp(sourcePopoverPanelRef, sourcePopoverOpen);
+  useViewportClamp(morePopoverPanelRef, morePopoverOpen);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const lastDragSeekPerfRef = useRef<number>(0);
   const tapPulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -329,6 +344,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setSpeedPopoverOpen(false);
+        setSourcePopoverOpen(false);
+        setMorePopoverOpen(false);
       }
     };
     window.addEventListener('pointerdown', onPointerDown);
@@ -338,6 +355,31 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [speedPopoverOpen]);
+
+  useEffect(() => {
+    if (!sourcePopoverOpen && !morePopoverOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (sourcePopoverOpen && sourcePopoverRef.current && !sourcePopoverRef.current.contains(target)) {
+        setSourcePopoverOpen(false);
+      }
+      if (morePopoverOpen && morePopoverRef.current && !morePopoverRef.current.contains(target)) {
+        setMorePopoverOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSourcePopoverOpen(false);
+        setMorePopoverOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sourcePopoverOpen, morePopoverOpen]);
 
   const handleSetSpeed = (rawRate: number) => {
     const snapped = snapPlaybackRate(rawRate);
@@ -434,7 +476,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
   };
 
   return (
-    <footer className="relative shrink-0 rounded-2xl bg-[#383838] px-4 py-2.5 text-neutral-200 shadow-inner">
+    <footer className="relative shrink-0 rounded-2xl bg-[#383838] px-2.5 py-2 sm:px-4 sm:py-2.5 text-neutral-200 shadow-inner">
       {/* Spotify Hybrid Pop-up Bar when Spotify URL is loaded without YouTube bridge */}
       {isSpotifyOnly && song.audio?.spotifyId && (
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#272727] px-3 py-1.5 text-xs ring-1 ring-emerald-500/30">
@@ -627,10 +669,19 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
         </div>
       )}
 
-      {/* Main Player Row: Left URL/File | Center Transport | Right Sync & Speed */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {/* Left: Compact YouTube/Spotify URL input + Local Audio button */}
-        <div className="flex items-center gap-1.5 min-w-[230px] flex-1 max-w-[360px]">
+      {/* Shared hidden local-audio file input (used by both desktop inline button and mobile source popover) */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="audio/*"
+        className="hidden"
+        onChange={handleLocalFile}
+      />
+
+      {/* Main Player Row: Compact 1-row bar on portrait phones (<sm); full URL + Transport + Sync on tablets/desktop (sm:+) */}
+      <div className="flex flex-nowrap sm:flex-wrap items-center justify-between gap-1 sm:gap-2">
+        {/* Left (tablet/desktop/landscape): Compact YouTube/Spotify URL input + Local Audio button */}
+        <div className="hidden sm:flex items-center gap-1.5 min-w-[230px] flex-1 max-w-[360px]">
           <div className="relative flex-1">
             <Link2 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
             <input
@@ -670,13 +721,6 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
           >
             <FolderOpen className="h-4 w-4" />
           </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="audio/*"
-            className="hidden"
-            onChange={handleLocalFile}
-          />
 
           {song.audio?.sourceType === 'local' && !audioRuntime.error && (
             <span
@@ -718,8 +762,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
           )}
         </div>
 
-        {/* Center Transport Controls: -2s, Loop, Restart (left of Play/Pause), Unified Play/Pause */}
-        <div className="flex items-center gap-2">
+        {/* Center Transport Controls: Restart + Play/Pause always visible; -2s & Loop inline on sm:+ (inside mobile "⋯" popover on <sm) */}
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           <button
             type="button"
             title="Voltar 2s e tocar (Shift + Espaço)"
@@ -727,7 +771,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
               audioController?.rewindMs(2000);
               audioController?.play();
             }}
-            className="flex h-8 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2 text-[11px] font-medium text-neutral-300 hover:bg-[#444444] hover:text-white transition"
+            className="hidden sm:flex h-8 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2 text-[11px] font-medium text-neutral-300 hover:bg-[#444444] hover:text-white transition"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             <span>-2s</span>
@@ -737,7 +781,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
             type="button"
             title="Loop A–B (Atalhos: [ A, ] B, \ Limpar)"
             onClick={handleToggleLoop}
-            className={`flex h-9 w-9 items-center justify-center rounded-xl transition ${
+            className={`hidden sm:flex h-9 w-9 items-center justify-center rounded-xl transition ${
               audioRuntime.loopA !== null
                 ? 'bg-amber-400 text-neutral-950'
                 : 'bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444]'
@@ -752,9 +796,9 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
             title="Voltar ao início (0:00)"
             aria-label="Voltar ao início"
             onClick={() => audioController?.seekToMs(0)}
-            className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444] hover:text-white active:scale-95 transition"
+            className="flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444] hover:text-white active:scale-95 transition"
           >
-            <SkipBack className="h-4 w-4 fill-current" />
+            <SkipBack className="h-3.5 w-3.5 sm:h-4 sm:w-4 fill-current" />
           </button>
 
           <button
@@ -763,7 +807,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
             title={audioRuntime.isPlaying ? 'Pausar (Espaço)' : 'Tocar (Espaço)'}
             aria-label={audioRuntime.isPlaying ? 'Pausar' : 'Tocar'}
             onClick={() => audioController?.togglePlayPause()}
-            className={`flex h-9 w-11 items-center justify-center rounded-xl active:scale-95 transition ${
+            className={`flex h-8 w-10 sm:h-9 sm:w-11 items-center justify-center rounded-xl active:scale-95 transition ${
               audioRuntime.isPlaying
                 ? 'bg-amber-400 text-neutral-950 hover:bg-amber-300 shadow-md shadow-amber-400/20'
                 : 'bg-[#2a2a2a] text-neutral-100 hover:bg-[#444444]'
@@ -777,9 +821,9 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
           </button>
         </div>
 
-        {/* Right: Speed Popover Slider, Auto-rewind, Sincroniza & Modo Sincronia */}
-        <div className="flex items-center gap-1.5">
-          <div ref={speedPopoverRef} className="lg:relative">
+        {/* Right: Sync controls + compact mobile Source/More/Collapse popovers (<sm) or desktop Speed/Rewind (sm:+) */}
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+          <div ref={speedPopoverRef} className="hidden sm:block lg:relative">
             <button
               type="button"
               title="Velocidade de reprodução (0.25x – 2x · Ctrl + [ / ])"
@@ -892,29 +936,258 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
             type="button"
             title="Gravar pontos de tempo apertando '.' (Atalho: F9)"
             onClick={handleToggleSyncRecord}
-            className={`flex h-8 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold transition ${
+            className={`flex h-8 items-center gap-1 sm:gap-1.5 rounded-xl px-2 sm:px-3 text-[11px] sm:text-xs font-semibold transition ${
               syncMode === 'recording'
                 ? 'bg-rose-500 text-white shadow-lg shadow-rose-500/30'
                 : 'bg-[#2a2a2a] text-neutral-100 hover:bg-[#444444]'
             }`}
           >
-            <Radio className="h-3.5 w-3.5" />
-            <span>{syncMode === 'recording' ? 'Parar (.)' : 'Sincroniza'}</span>
+            <Radio className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-[395px]:hidden">
+              {syncMode === 'recording' ? 'Parar' : 'Sincr.'}
+            </span>
+            <span className="hidden min-[395px]:inline">
+              {syncMode === 'recording' ? 'Parar (.)' : 'Sincroniza'}
+            </span>
           </button>
 
           <button
             type="button"
             title="Ativar/Desativar acompanhamento automático da cifra pelo áudio"
+            aria-label="Acompanhamento automático da cifra"
             onClick={handleToggleSyncActive}
-            className={`flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold transition ${
+            className={`flex h-8 w-8 sm:w-auto items-center justify-center gap-1.5 rounded-xl sm:px-2.5 text-xs font-semibold transition ${
               syncMode === 'active'
                 ? 'bg-emerald-500 text-neutral-950'
                 : 'bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444]'
             }`}
           >
-            <Activity className="h-3.5 w-3.5" />
+            <Activity className="h-3.5 w-3.5 shrink-0" />
             <span className="hidden sm:inline">Sync</span>
           </button>
+
+          {/* Mobile-only (<sm): Compact Audio Source (Link / Local File) popover trigger */}
+          <div ref={sourcePopoverRef} className="sm:hidden">
+            <button
+              type="button"
+              data-testid="player-mobile-source-btn"
+              title="Vincular áudio (YouTube, Spotify ou MP3 local)"
+              aria-label="Fonte de áudio (Link ou arquivo local)"
+              aria-expanded={sourcePopoverOpen}
+              onClick={() => {
+                setMorePopoverOpen(false);
+                setSourcePopoverOpen((v) => !v);
+              }}
+              className={`flex h-8 w-8 items-center justify-center rounded-xl transition ${
+                sourcePopoverOpen
+                  ? 'bg-amber-400 text-neutral-950'
+                  : ytCacheEntry.status === 'downloading'
+                    ? 'bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/50 animate-pulse'
+                    : song.audio?.sourceType === 'local' || ytCacheEntry.status === 'cached'
+                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                      : 'bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444]'
+              }`}
+            >
+              <Link2 className="h-3.5 w-3.5" />
+            </button>
+
+            {sourcePopoverOpen && (
+              <div
+                ref={sourcePopoverPanelRef}
+                role="dialog"
+                aria-label="Fonte de áudio"
+                data-testid="player-source-popover"
+                className="absolute bottom-[calc(100%+10px)] inset-x-2 z-50 mx-auto max-w-[340px] rounded-xl bg-[#252525] p-3 text-neutral-100 shadow-2xl ring-1 ring-white/15 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                    Fonte de áudio
+                  </span>
+                  {song.audio?.sourceType === 'local' && !audioRuntime.error && (
+                    <span className="rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                      Áudio Local
+                    </span>
+                  )}
+                  {ytCacheEntry.status === 'cached' && (
+                    <span className="rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                      MP3 Cache
+                    </span>
+                  )}
+                  {ytCacheEntry.status === 'downloading' && (
+                    <span className="rounded-md bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 animate-pulse">
+                      Baixando MP3...
+                    </span>
+                  )}
+                </div>
+
+                <div className="relative">
+                  <Link2 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400" />
+                  <input
+                    type="text"
+                    aria-label="Link YouTube ou Spotify"
+                    value={urlInput}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleLoadUrl();
+                        setSourcePopoverOpen(false);
+                      }
+                    }}
+                    placeholder="Colar link YouTube ou Spotify..."
+                    className="w-full rounded-xl bg-[#1c1c1c] py-2 pl-8 pr-14 text-xs text-neutral-100 placeholder-neutral-500 outline-none ring-1 ring-white/10 focus:ring-amber-400/60"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleLoadUrl();
+                      setSourcePopoverOpen(false);
+                    }}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-neutral-950 active:bg-amber-300 transition"
+                  >
+                    Abrir
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSourcePopoverOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#323232] py-2 text-xs font-medium text-neutral-100 ring-1 ring-white/10 active:bg-[#444444] transition"
+                >
+                  <FolderOpen className="h-4 w-4 text-amber-300" />
+                  <span>Abrir arquivo de áudio local (MP3, WAV...)</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Mobile-only (<sm): Compact More Study Controls (Speed, -2s, Loop A-B, -0.7s) popover */}
+          <div ref={morePopoverRef} className="sm:hidden">
+            <button
+              type="button"
+              data-testid="player-mobile-more-btn"
+              title="Mais controles (Velocidade, -2s, Loop A–B, -0.7s)"
+              aria-label="Mais controles de áudio"
+              aria-expanded={morePopoverOpen}
+              onClick={() => {
+                setSourcePopoverOpen(false);
+                setMorePopoverOpen((v) => !v);
+              }}
+              className={`flex h-8 min-w-[32px] items-center justify-center rounded-xl px-1.5 text-[10.5px] font-semibold transition ${
+                morePopoverOpen
+                  ? 'bg-amber-400 text-neutral-950'
+                  : audioRuntime.playbackRate !== 1 || audioRuntime.loopA !== null
+                    ? 'bg-amber-400/20 text-amber-300 ring-1 ring-amber-400/45'
+                    : 'bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444]'
+              }`}
+            >
+              {audioRuntime.playbackRate !== 1 ? (
+                formatRate(audioRuntime.playbackRate)
+              ) : (
+                <MoreHorizontal className="h-4 w-4" />
+              )}
+            </button>
+
+            {morePopoverOpen && (
+              <div
+                ref={morePopoverPanelRef}
+                role="dialog"
+                aria-label="Controles de estudo do áudio"
+                data-testid="player-more-popover"
+                className="absolute bottom-[calc(100%+10px)] inset-x-2 z-50 mx-auto max-w-[280px] rounded-xl bg-[#252525] p-3 text-neutral-100 shadow-2xl ring-1 ring-white/15 space-y-3"
+              >
+                {/* Speed slider */}
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-neutral-400">Velocidade</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-xs font-bold text-amber-300">
+                        {formatRate(audioRuntime.playbackRate)}
+                      </span>
+                      {audioRuntime.playbackRate !== 1 && (
+                        <button
+                          type="button"
+                          onClick={() => handleSetSpeed(1)}
+                          className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-neutral-200 active:bg-amber-400 active:text-neutral-950 transition"
+                        >
+                          1x
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <AppSlider
+                    min={0.25}
+                    max={2}
+                    step={0.25}
+                    value={snapPlaybackRate(audioRuntime.playbackRate)}
+                    ariaLabel="Slider de velocidade mobile"
+                    onChange={(val) => handleSetSpeed(val)}
+                    className="w-full"
+                  />
+                  <div className="mt-1 flex justify-between text-[9.5px] font-mono text-neutral-400">
+                    <span>0.25x</span>
+                    <span>1x</span>
+                    <span>2x</span>
+                  </div>
+                </div>
+
+                {/* Secondary study buttons: -2s, Loop A-B, Auto-rewind -0.7s */}
+                <div className="grid grid-cols-3 gap-1.5 border-t border-white/10 pt-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      audioController?.rewindMs(2000);
+                      audioController?.play();
+                    }}
+                    className="flex h-9 items-center justify-center gap-1 rounded-xl bg-[#323232] text-xs font-medium text-neutral-200 active:bg-[#444444] transition"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>-2s</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleLoop}
+                    className={`flex h-9 items-center justify-center gap-1 rounded-xl text-xs font-medium transition ${
+                      audioRuntime.loopA !== null
+                        ? 'bg-amber-400 text-neutral-950 font-semibold'
+                        : 'bg-[#323232] text-neutral-200 active:bg-[#444444]'
+                    }`}
+                  >
+                    <Repeat className="h-3.5 w-3.5" />
+                    <span>Loop</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleAutoRewind}
+                    className={`flex h-9 items-center justify-center rounded-xl text-xs font-medium transition ${
+                      audioRuntime.autoRewindOnResume
+                        ? 'bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/45'
+                        : 'bg-[#323232] text-neutral-300 active:bg-[#444444]'
+                    }`}
+                  >
+                    -0.7s
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Mobile-only (<sm): Inline collapse chevron (eliminates extra external collapse bar!) */}
+          {onCollapseMobile && (
+            <button
+              type="button"
+              data-testid="player-mobile-collapse-btn"
+              title="Recolher Áudio & Sincronia"
+              aria-label="Recolher áudio"
+              onClick={onCollapseMobile}
+              className="sm:hidden flex h-8 w-7 items-center justify-center rounded-xl bg-[#272727] text-neutral-400 hover:bg-[#3e3e3e] hover:text-neutral-100 active:scale-95 transition"
+            >
+              <ChevronDown className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -924,8 +1197,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
       )}
 
       {/* Wide Bottom Timeline Scrubber with Click+Drag, Beat Tick Marks & Loop A-B */}
-      <div className="mt-2.5 flex items-center gap-3">
-        <span className="w-10 text-right font-mono text-[11px] text-neutral-400">
+      <div className="mt-1.5 sm:mt-2.5 flex items-center gap-2 sm:gap-3">
+        <span className="w-9 sm:w-10 text-right font-mono text-[11px] text-neutral-400">
           {formatTime(displayedTimeMs)}
         </span>
 
@@ -935,7 +1208,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
           onPointerMove={handleTimelinePointerMove}
           onPointerUp={handleTimelinePointerUp}
           onPointerCancel={handleTimelinePointerUp}
-          className="relative flex h-6 [@media(hover:none)]:h-9 flex-1 cursor-pointer items-center select-none touch-none"
+          className="relative flex h-7 sm:h-6 [@media(hover:none)]:sm:h-9 flex-1 cursor-pointer items-center select-none touch-none"
         >
           {/* Base track */}
           <div className="h-2 w-full rounded-full bg-[#242424] overflow-hidden relative">
