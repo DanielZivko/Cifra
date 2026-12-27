@@ -9,6 +9,7 @@ import {
   type UpdateCheckResult,
 } from '../../core/updates/appUpdater';
 import { useCifraStore } from '../../store/useCifraStore';
+import { useViewportClamp } from '../hooks/useViewportClamp';
 
 interface UpdateCheckButtonProps {
   /** 'toolbar' sits cleanly beside Comandos in Editor Mode; 'floating' sits discreetly top-right in Visualization Mode */
@@ -26,6 +27,8 @@ export const UpdateCheckButton: React.FC<UpdateCheckButtonProps> = ({ variant = 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  useViewportClamp(popoverRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -59,7 +62,8 @@ export const UpdateCheckButton: React.FC<UpdateCheckButtonProps> = ({ variant = 
     }
   };
 
-  const handleToggle = () => {
+  const handleToggle = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
     const nextOpen = !open;
     setOpen(nextOpen);
     if (nextOpen && !checking) {
@@ -89,11 +93,16 @@ export const UpdateCheckButton: React.FC<UpdateCheckButtonProps> = ({ variant = 
 
   const buttonCls =
     variant === 'floating'
-      ? 'relative flex h-7 w-7 items-center justify-center rounded-full bg-neutral-900/55 text-neutral-400/80 ring-1 ring-white/10 backdrop-blur-sm hover:bg-neutral-900/85 hover:text-neutral-100 transition'
-      : 'relative flex h-8 w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-400 hover:bg-[#444444] hover:text-neutral-100 transition';
+      ? 'relative flex h-7 w-7 [@media(hover:none)]:h-9 [@media(hover:none)]:w-9 items-center justify-center rounded-full bg-neutral-900/55 text-neutral-400/80 ring-1 ring-white/10 backdrop-blur-sm hover:bg-neutral-900/85 hover:text-neutral-100 transition cursor-pointer'
+      : 'relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-400 hover:bg-[#444444] hover:text-neutral-100 transition cursor-pointer';
 
   return (
-    <div ref={rootRef} className="relative">
+    <div
+      ref={rootRef}
+      className="relative shrink-0"
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
       <button
         type="button"
         data-testid={`update-check-btn-${variant}`}
@@ -114,8 +123,12 @@ export const UpdateCheckButton: React.FC<UpdateCheckButtonProps> = ({ variant = 
 
       {open && (
         <div
+          ref={popoverRef}
+          role="dialog"
+          aria-label="Verificar atualizações"
           data-testid="update-check-popover"
-          className="absolute right-0 top-9 z-50 w-64 rounded-xl bg-[#252525] p-3 text-xs text-neutral-200 shadow-2xl ring-1 ring-white/15"
+          className="absolute right-0 top-[calc(100%+6px)] z-50 w-64 max-w-[calc(100vw-24px)] max-h-[75dvh] overflow-y-auto rounded-xl bg-[#252525] p-3 text-xs text-neutral-200 shadow-2xl ring-1 ring-white/15"
+          onClick={(e) => e.stopPropagation()}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <div className="mb-2 flex items-center justify-between gap-2">

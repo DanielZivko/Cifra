@@ -26,6 +26,7 @@ import {
 } from '../../core/sync/beatSyncEngine';
 import type { CifraAudioController } from '../../audio/audioController';
 import { AppSlider } from './CustomControls';
+import { useViewportClamp } from '../hooks/useViewportClamp';
 import { attachLocalAudioFileToActiveSong } from '../../audio/localAudioPersistence';
 import {
   ensureYouTubeMp3Cached,
@@ -128,6 +129,8 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const speedPopoverRef = useRef<HTMLDivElement | null>(null);
+  const speedPopoverPanelRef = useRef<HTMLDivElement | null>(null);
+  useViewportClamp(speedPopoverPanelRef, speedPopoverOpen);
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const lastDragSeekPerfRef = useRef<number>(0);
   const tapPulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -776,7 +779,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
 
         {/* Right: Speed Popover Slider, Auto-rewind, Sincroniza & Modo Sincronia */}
         <div className="flex items-center gap-1.5">
-          <div ref={speedPopoverRef} className="relative">
+          <div ref={speedPopoverRef} className="lg:relative">
             <button
               type="button"
               title="Velocidade de reprodução (0.25x – 2x · Ctrl + [ / ])"
@@ -794,9 +797,11 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({ audioController }) => {
 
             {speedPopoverOpen && (
               <div
+                ref={speedPopoverPanelRef}
                 role="dialog"
                 aria-label="Controle de velocidade"
-                className="absolute bottom-[calc(100%+10px)] right-0 z-50 w-[232px] max-w-[calc(100vw-24px)] rounded-xl bg-[#252525] p-3 text-neutral-100 shadow-2xl ring-1 ring-white/15"
+                data-testid="player-speed-popover"
+                className="absolute bottom-[calc(100%+10px)] inset-x-2 mx-auto lg:inset-x-auto lg:right-0 lg:mx-0 z-50 w-[232px] max-w-[calc(100vw-24px)] rounded-xl bg-[#252525] p-3 text-neutral-100 shadow-2xl ring-1 ring-white/15"
               >
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-[11px] font-medium text-neutral-400">Velocidade</span>

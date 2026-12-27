@@ -3374,7 +3374,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
             alt="Cifra"
             className="h-7 w-7 shrink-0 rounded-lg shadow-sm select-none"
           />
-          <h1 className="text-[19px] font-medium tracking-wide text-neutral-100 truncate">
+          <h1
+            className={`text-[19px] font-medium tracking-wide text-neutral-100 truncate ${
+              isExpanded || sidebarWidth >= 290 ? '' : 'sr-only'
+            }`}
+          >
             Músicas
           </h1>
         </div>
@@ -4111,9 +4115,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
         </div>
       )}
 
-      {/* Footer shortcuts hint (hidden while batch selection bar or 2-column expanded mode is active) */}
+      {/* Footer shortcuts hint (desktop only: hidden on touch devices, short viewports, batch mode, or 2-col expand) */}
       {!selectionMode && !isExpanded && (
-        <div className="mt-2.5 rounded-xl bg-[#2c2c2c] px-2.5 py-2 text-[10.5px] leading-relaxed text-neutral-400">
+        <div className="mt-2.5 hidden md:block [@media(hover:none)]:hidden [@media(max-height:540px)]:hidden shrink-0 rounded-xl bg-[#2c2c2c] px-2.5 py-2 text-[10.5px] leading-relaxed text-neutral-400">
           <div className="flex justify-between">
             <span>Play/Pause</span>
             <kbd className="rounded bg-[#3c3c3c] px-1.5 text-neutral-200">Espaço</kbd>

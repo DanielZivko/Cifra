@@ -253,9 +253,9 @@ export const StaffDock: React.FC = () => {
       aria-label="Editor de Pauta Ocasional"
       className="z-30 flex flex-col gap-1.5 rounded-2xl bg-[#252525]/98 px-3 py-2 text-neutral-100 shadow-2xl ring-1 ring-amber-400/35 backdrop-blur"
     >
-      {/* Row 1: Compact bar/selection status, Clef icons, Key Signature, 8va/±8ª, Start Offset, Piano Toggle & Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex flex-wrap items-center gap-1.5">
+      {/* Row 1: Left controls scroll smoothly on narrow phones; essential right actions stay pinned & always 1-tap reachable */}
+      <div className="flex items-center justify-between gap-1.5">
+        <div className="flex min-w-0 flex-1 flex-nowrap overflow-x-auto md:flex-wrap md:overflow-visible [@media(max-height:520px)]:flex-nowrap [@media(max-height:520px)]:overflow-x-auto items-center gap-1.5">
           <button
             type="button"
             data-testid="staff-select-all-btn"
@@ -443,8 +443,8 @@ export const StaffDock: React.FC = () => {
           </div>
         </div>
 
-        {/* Right icon actions: Piano toggle, Mute, Backspace, Delete, Close */}
-        <div className="flex items-center gap-1">
+        {/* Right icon actions: Piano toggle, Mute, Backspace, Delete, Close — always pinned visible */}
+        <div className="flex shrink-0 items-center gap-1 border-l border-white/10 pl-1.5 md:border-l-0 md:pl-0">
           <button
             type="button"
             data-testid="staff-piano-toggle-btn"
@@ -513,9 +513,9 @@ export const StaffDock: React.FC = () => {
         </div>
       </div>
 
-      {/* Row 2: Pure Musical SVG Icon Bar (Durations, Modifiers, Accidentals, Chord Stack, Navigation) */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex flex-wrap items-center gap-1">
+      {/* Row 2: Durations & modifiers scroll smoothly on narrow phones; Chord-Stack & < > steppers stay pinned visible */}
+      <div className="flex items-center justify-between gap-1.5">
+        <div className="flex min-w-0 flex-1 flex-nowrap overflow-x-auto md:flex-wrap md:overflow-visible [@media(max-height:520px)]:flex-nowrap [@media(max-height:520px)]:overflow-x-auto items-center gap-1">
           {/* 5 Rhythmic Figures (icon-only + subtle corner key-hint 1..5) */}
           {DURATION_ITEMS.map((item) => {
             const active = staffEdit.activeDuration === item.id;
@@ -696,8 +696,8 @@ export const StaffDock: React.FC = () => {
           </div>
         </div>
 
-        {/* Chord Stack icon toggle + Cursor Navigation */}
-        <div className="flex items-center gap-1.5">
+        {/* Chord Stack icon toggle + Cursor Navigation — always pinned visible */}
+        <div className="flex shrink-0 items-center gap-1.5 border-l border-white/10 pl-1.5 md:border-l-0 md:pl-0">
           <button
             type="button"
             data-testid="staff-chord-stack-btn"
@@ -757,7 +757,7 @@ export const StaffDock: React.FC = () => {
           <div
             data-testid="staff-virtual-piano"
             data-octaves={octaves.length}
-            className={`relative flex ${isNarrowPhone ? 'h-[84px]' : 'h-[62px]'} flex-1 select-none overflow-hidden rounded-lg bg-[#171717] p-[2px] ring-1 ring-white/15`}
+            className={`relative flex ${isNarrowPhone ? 'h-[84px]' : 'h-[62px] [@media(max-height:520px)]:h-[52px]'} flex-1 select-none overflow-hidden rounded-lg bg-[#171717] p-[2px] ring-1 ring-white/15`}
           >
             {/* 14 White Keys */}
             {octaves.flatMap((oct) =>

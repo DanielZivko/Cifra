@@ -285,18 +285,26 @@ export const GoogleSyncButton: React.FC<GoogleSyncButtonProps> = ({ variant = 't
 
   const baseButtonCls =
     variant === 'floating'
-      ? 'flex h-8 items-center gap-1.5 rounded-full bg-[#252525]/90 px-2.5 text-[11px] font-medium text-neutral-200 shadow-lg ring-1 ring-white/10 backdrop-blur hover:bg-[#353535] transition'
-      : 'flex h-8 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-2.5 text-[11px] font-medium text-neutral-200 hover:bg-[#444444] transition';
+      ? 'flex h-8 [@media(hover:none)]:h-9 items-center gap-1.5 rounded-full bg-[#252525]/90 px-2.5 text-[11px] font-medium text-neutral-200 shadow-lg ring-1 ring-white/10 backdrop-blur hover:bg-[#353535] transition cursor-pointer'
+      : 'flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-2.5 text-[11px] font-medium text-neutral-200 hover:bg-[#444444] transition cursor-pointer';
 
   if (!session) {
     return (
-      <div className="relative" ref={wrapperRef}>
+      <div
+        className="relative shrink-0"
+        ref={wrapperRef}
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+      >
         <button
           type="button"
           data-testid="google-sync-login-btn"
           title="Conectar Google Drive (Meu Drive/Cifra)"
           aria-label="Conectar Google Drive"
-          onClick={handleDisconnectedClick}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleDisconnectedClick();
+          }}
           className={baseButtonCls}
         >
           <Cloud className="h-3.5 w-3.5 text-amber-300 shrink-0" />
@@ -307,7 +315,12 @@ export const GoogleSyncButton: React.FC<GoogleSyncButtonProps> = ({ variant = 't
   }
 
   return (
-    <div className="relative" ref={wrapperRef}>
+    <div
+      className="relative shrink-0"
+      ref={wrapperRef}
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
       <button
         type="button"
         data-testid="google-sync-status-btn"
@@ -322,7 +335,10 @@ export const GoogleSyncButton: React.FC<GoogleSyncButtonProps> = ({ variant = 't
                 ? error || 'Erro de sincronização'
                 : `Sincronizado (${formatSyncTime(lastSyncedAt)})`
         }`}
-        onClick={() => setMenuOpen((v) => !v)}
+        onClick={(e) => {
+          e.stopPropagation();
+          setMenuOpen((v) => !v);
+        }}
         className={baseButtonCls}
       >
         {renderStatusIcon()}
@@ -340,7 +356,9 @@ export const GoogleSyncButton: React.FC<GoogleSyncButtonProps> = ({ variant = 't
         <div
           role="dialog"
           aria-label="Menu da conta Google Drive"
-          className="absolute right-0 top-10 z-50 w-72 rounded-2xl bg-[#282828] p-3.5 text-left text-neutral-100 shadow-2xl ring-1 ring-white/15"
+          onClick={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute right-0 top-[calc(100%+6px)] z-50 w-72 max-w-[calc(100vw-24px)] max-h-[75dvh] overflow-y-auto rounded-2xl bg-[#282828] p-3.5 text-left text-neutral-100 shadow-2xl ring-1 ring-white/15"
         >
           <div className="flex items-center gap-2.5 border-b border-white/10 pb-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-400/20 text-xs font-bold text-amber-300 ring-1 ring-amber-400/30">

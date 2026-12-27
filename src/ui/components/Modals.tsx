@@ -465,8 +465,18 @@ const CommandPaletteModalInner: React.FC = () => {
   );
 };
 
+interface MobileChordBarProps {
+  /** Collapse by default on short landscape phone screens so the chord sheet keeps maximum vertical room */
+  defaultCollapsed?: boolean;
+  /** Optional sibling pill rendered beside "Teclado de acordes" when collapsed (e.g. Audio toggle on landscape phones) */
+  collapsedTrailingAction?: React.ReactNode;
+}
+
 /** Compact Touch Musical Keyboard for Android / Mobile / Tablet portrait viewports */
-export const MobileChordBar: React.FC = () => {
+export const MobileChordBar: React.FC<MobileChordBarProps> = ({
+  defaultCollapsed = false,
+  collapsedTrailingAction,
+}) => {
   const songs = useCifraStore((s) => s.songs);
   const activeSongId = useCifraStore((s) => s.activeSongId);
   const cursor = useCifraStore((s) => s.cursor);
@@ -495,8 +505,13 @@ export const MobileChordBar: React.FC = () => {
   const secondaryChordEdit = useCifraStore((s) => s.secondaryChordEdit);
 
   const [openPopover, setOpenPopover] = useState<'ext' | 'other' | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const barRef = useRef<HTMLDivElement | null>(null);
+
+  // Auto-collapse when rotating a phone into short landscape mode, and auto-expand when returning to portrait
+  useEffect(() => {
+    setCollapsed(defaultCollapsed);
+  }, [defaultCollapsed]);
 
   const song = useMemo(
     () => songs.find((s) => s.id === activeSongId) ?? songs[0],
@@ -541,7 +556,7 @@ export const MobileChordBar: React.FC = () => {
     return (
       <div
         data-testid="mobile-chord-bar-collapsed"
-        className="lg:hidden shrink-0 flex justify-center"
+        className="lg:hidden shrink-0 flex items-center justify-center gap-2"
       >
         <button
           type="button"
@@ -553,6 +568,7 @@ export const MobileChordBar: React.FC = () => {
           <ChevronUp className="h-3.5 w-3.5 text-amber-300" />
           <span>Teclado de acordes</span>
         </button>
+        {collapsedTrailingAction}
       </div>
     );
   }
@@ -587,7 +603,7 @@ export const MobileChordBar: React.FC = () => {
         <div
           role="dialog"
           aria-label="Extensões de acorde"
-          className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 rounded-2xl bg-[#222222]/98 p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md space-y-2"
+          className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 max-h-[min(58dvh,calc(100dvh-185px))] [@media(max-height:520px)]:fixed [@media(max-height:520px)]:inset-x-2 [@media(max-height:520px)]:bottom-2 [@media(max-height:520px)]:z-50 [@media(max-height:520px)]:max-h-[calc(100dvh-16px)] overflow-y-auto rounded-2xl bg-[#222222]/98 p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md space-y-2"
         >
           <div className="flex items-center justify-between px-0.5">
             <span className="text-[11px] font-semibold text-amber-300">
@@ -640,7 +656,7 @@ export const MobileChordBar: React.FC = () => {
         <div
           role="dialog"
           aria-label="Outros símbolos musicais"
-          className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 max-h-[60vh] overflow-y-auto rounded-2xl bg-[#222222]/98 p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md space-y-2.5"
+          className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 max-h-[min(58dvh,calc(100dvh-185px))] [@media(max-height:520px)]:fixed [@media(max-height:520px)]:inset-x-2 [@media(max-height:520px)]:bottom-2 [@media(max-height:520px)]:z-50 [@media(max-height:520px)]:max-h-[calc(100dvh-16px)] overflow-y-auto rounded-2xl bg-[#222222]/98 p-2.5 text-neutral-100 shadow-2xl ring-1 ring-white/15 backdrop-blur-md space-y-2.5"
         >
           <div className="flex items-center justify-between px-0.5">
             <span className="text-[11px] font-semibold text-amber-300">
@@ -1087,13 +1103,13 @@ export const MobileChordBar: React.FC = () => {
           aria-expanded={openPopover === 'other'}
           title="Outros símbolos (barras, voltas, seções, Segno, Coda, fermata...)"
           onClick={() => setOpenPopover((v) => (v === 'other' ? null : 'other'))}
-          className={`${keyCls} gap-1 text-[10.5px] ${
+          className={`${keyCls} gap-1 px-1 text-[11px] ${
             openPopover === 'other'
               ? '!bg-amber-400 !text-neutral-950 ring-1 ring-amber-300'
               : 'text-neutral-200 ring-1 ring-white/10'
           }`}
         >
-          <MoreHorizontal className="h-3.5 w-3.5 shrink-0" />
+          <MoreHorizontal className="hidden min-[400px]:inline-block h-3.5 w-3.5 shrink-0" />
           <span>Outros</span>
         </button>
         <button

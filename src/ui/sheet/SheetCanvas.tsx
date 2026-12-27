@@ -1355,18 +1355,25 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = React.memo(({
         : stagePaperTheme === 'warm'
           ? '[filter:sepia(0.22)_brightness(0.96)_contrast(1.02)]'
           : '';
+    const paperContainerBg = !readOnly
+      ? 'bg-white'
+      : stagePaperTheme === 'dark'
+        ? 'bg-[#171717] ring-1 ring-white/10'
+        : stagePaperTheme === 'warm'
+          ? 'bg-[#f4efe2]'
+          : 'bg-white';
 
     return (
       <div
         key={page.pageIndex}
         data-testid="sheet-page"
         data-paper-theme={readOnly ? stagePaperTheme : 'white'}
-        className={`relative mx-auto shrink-0 rounded-[4px] bg-white shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden transition-[filter] duration-200 ${paperThemeFilterClass}`}
+        className={`relative mx-auto shrink-0 rounded-[4px] ${paperContainerBg} shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden`}
         style={pageStyle}
       >
         <svg
           viewBox={`0 0 ${page.width} ${effectivePageHeight}`}
-          className="h-full w-full block select-none"
+          className={`h-full w-full block select-none transition-[filter] duration-200 ${paperThemeFilterClass}`}
           xmlns="http://www.w3.org/2000/svg"
         >
           {/* 1. Pure Vector Sheet Paper + Optional Stage Form Highlighter Layer + Ink Layer */}

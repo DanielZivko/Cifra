@@ -16,6 +16,7 @@ import {
   isSupportedAudioFile,
 } from './audio/localAudioPersistence';
 import { useKeyEngine } from './ui/keyboard/useKeyEngine';
+import { useCompactViewport } from './ui/hooks/useCompactViewport';
 import { Sidebar } from './ui/components/Sidebar';
 import { Toolbar } from './ui/components/Toolbar';
 import { Inspector } from './ui/components/Inspector';
@@ -40,6 +41,8 @@ import {
 function isDesktopViewport(): boolean {
   if (typeof window === 'undefined') return true;
   if (window.innerWidth < 768) return false;
+  // Short landscape smartphones (<= 520px tall) use compact drawer layout instead of permanent sidebars
+  if (window.innerHeight > 0 && window.innerHeight <= 520) return false;
   // On touch tablets in portrait (< 1024px), default the Setlists sidebar collapsed so the sheet gets full width
   const isTouchDevice =
     typeof window.matchMedia === 'function' &&
@@ -83,6 +86,14 @@ export const App: React.FC = () => {
   const [singlePageHintVisible, setSinglePageHintVisible] = useState<boolean>(false);
   const [mobileDrawer, setMobileDrawer] = useState<'sidebar' | 'inspector' | null>(null);
   const [mobilePlayerOpen, setMobilePlayerOpen] = useState(false);
+  const { isCompact, isLandscapePhone } = useCompactViewport();
+  const hasModalChordEditor = useCifraStore(
+    (s) =>
+      s.staffEdit !== null ||
+      s.rhythmEdit !== null ||
+      s.inlineTextEdit !== null ||
+      s.secondaryChordEdit !== null,
+  );
 
   // Keep screen awake automatically whenever Visualization / Stage Mode is active
   useScreenWakeLock(focusMode);
@@ -488,8 +499,12 @@ export const App: React.FC = () => {
   ) : null;
 
   const isInteractiveStageTarget = (target: EventTarget | null): boolean => {
-    if (!(target instanceof HTMLElement)) return false;
-    return Boolean(target.closest('button, a, input, textarea, select, [role="button"], [role="dialog"], [role="listbox"]'));
+    if (!(target instanceof Element)) return false;
+    return Boolean(
+      target.closest(
+        'button, a, input, textarea, select, [role="button"], [role="dialog"], [role="listbox"], [data-stage-interactive="true"]',
+      ),
+    );
   };
 
   const handleStageGestureStart = (clientX: number, clientY: number, target: EventTarget | null) => {
@@ -604,29 +619,35 @@ export const App: React.FC = () => {
         )}
 
         <div className="relative flex min-h-0 flex-1 gap-3">
-          {/* Setlists panel: docked left on desktop (default open), slide-over drawer on mobile phones */}
+          {/* Setlists panel: docked left on desktop (default open), slide-over drawer on mobile & landscape phones */}
           {!stageFullscreen && stageSidebarOpen && (
             <div
               data-testid="stage-sidebar-panel"
-              className={`fixed inset-0 z-40 flex md:static md:inset-auto md:z-auto md:h-full md:shrink-0 ${
-                sidebarExpanded ? 'md:w-2/3' : ''
-              }`}
+              className={
+                isCompact
+                  ? 'fixed inset-0 z-50 flex'
+                  : `fixed inset-0 z-50 flex md:static md:inset-auto md:z-auto md:h-full md:shrink-0 ${
+                      sidebarExpanded ? 'md:w-2/3' : ''
+                    }`
+              }
             >
               <div
-                className="absolute inset-0 bg-black/65 md:hidden"
+                className={`absolute inset-0 bg-black/65 ${isCompact ? '' : 'md:hidden'}`}
                 onClick={() => setStageSidebarOpen(false)}
               />
               <div
-                className={`relative z-10 flex h-full max-w-[84vw] safe-area-drawer-left md:max-w-none md:p-0 ${
-                  sidebarExpanded ? 'md:w-full' : ''
+                className={`relative z-10 flex h-full max-w-[84vw] safe-area-drawer-left ${
+                  isCompact ? '' : `md:max-w-none md:p-0 ${sidebarExpanded ? 'md:w-full' : ''}`
                 }`}
               >
-                <Sidebar />
+                <Sidebar resizable={!isCompact} />
                 <button
                   type="button"
                   aria-label="Fechar lista de músicas"
                   onClick={() => setStageSidebarOpen(false)}
-                  className="ml-1.5 mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15 md:hidden"
+                  className={`ml-1.5 mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#252525]/95 text-neutral-200 shadow-lg ring-1 ring-white/15 ${
+                    isCompact ? '' : 'md:hidden'
+                  }`}
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -674,9 +695,15 @@ export const App: React.FC = () => {
                 : 'rounded-2xl bg-[#303030] p-1.5 sm:p-2'
             }`}
           >
-            {/* Discreet top-right Google Drive sync + GitHub update checker */}
+            {/* Discreet top-right Google Drive sync + GitHub update checker (isolated from stage fullscreen taps) */}
             {!stageFullscreen && (
-              <div className="absolute right-2.5 top-2.5 z-30 flex items-center gap-1.5">
+              <div
+                data-stage-interactive="true"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                className="absolute right-2.5 top-2.5 z-20 flex items-center gap-1.5"
+              >
                 <GoogleSyncButton variant="floating" />
                 <UpdateCheckButton variant="floating" />
               </div>
@@ -730,7 +757,7 @@ export const App: React.FC = () => {
                     setStageAutoScrollActive(!stageAutoScrollActive);
                   }
                 }}
-                className={`absolute bottom-3 left-3 z-30 flex min-h-[40px] [@media(hover:none)]:min-h-[44px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold shadow-2xl backdrop-blur transition active:scale-95 cursor-pointer ${
+                className={`absolute bottom-3 left-3 z-20 flex min-h-[40px] [@media(hover:none)]:min-h-[44px] items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold shadow-2xl backdrop-blur transition active:scale-95 cursor-pointer ${
                   audioIsPlaying
                     ? 'bg-amber-400/90 text-neutral-950 ring-1 ring-amber-300'
                     : stageAutoScrollActive
@@ -761,7 +788,7 @@ export const App: React.FC = () => {
             {singlePageHintVisible && stagePageLayout === 'single' && stageTotalPages > 1 && (
               <div
                 data-testid="single-page-touch-hint"
-                className="pointer-events-none absolute bottom-4 left-1/2 z-30 -translate-x-1/2 whitespace-nowrap rounded-full bg-[#1a1a1a]/90 px-4 py-1.5 text-[11px] font-medium text-amber-200 shadow-2xl ring-1 ring-amber-400/40 backdrop-blur"
+                className="pointer-events-none absolute bottom-4 left-1/2 z-20 -translate-x-1/2 whitespace-nowrap rounded-full bg-[#1a1a1a]/90 px-4 py-1.5 text-[11px] font-medium text-amber-200 shadow-2xl ring-1 ring-amber-400/40 backdrop-blur"
               >
                 ‹ Anterior · Centro: tela cheia · Próxima ›
               </div>
@@ -782,7 +809,7 @@ export const App: React.FC = () => {
                     resetStageZoom();
                   }
                 }}
-                className="absolute bottom-3 right-3 z-30 flex [@media(hover:none)]:min-h-[42px] [@media(hover:none)]:px-4 [@media(hover:none)]:text-sm items-center gap-1.5 rounded-full bg-[#1f1f1f]/92 px-3 py-1.5 text-xs font-semibold text-amber-300 shadow-2xl ring-1 ring-amber-400/45 backdrop-blur hover:bg-[#2a2a2a] hover:text-amber-200 active:scale-95 transition cursor-pointer"
+                className="absolute bottom-3 right-3 z-20 flex [@media(hover:none)]:min-h-[42px] [@media(hover:none)]:px-4 [@media(hover:none)]:text-sm items-center gap-1.5 rounded-full bg-[#1f1f1f]/92 px-3 py-1.5 text-xs font-semibold text-amber-300 shadow-2xl ring-1 ring-amber-400/45 backdrop-blur hover:bg-[#2a2a2a] hover:text-amber-200 active:scale-95 transition cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5 shrink-0" />
                 <span className="tabular-nums">{Math.round(activeStageZoom * 100)}%</span>
@@ -811,8 +838,8 @@ export const App: React.FC = () => {
     <div className="flex h-[100dvh] w-screen flex-col gap-2 sm:gap-3 bg-[#545454] safe-area-screen overflow-hidden select-none">
       {/* Main 3-column workspace (desktop) / collapsible slide-over drawers (mobile/Android) */}
       <div className="flex min-h-0 flex-1 gap-3">
-        {/* Left Sidebar: Músicas / Setlists (Desktop) */}
-        {!focusMode && sidebarOpen && (
+        {/* Left Sidebar: Músicas / Setlists (Desktop & tall tablets only; phones & landscape phones use slide-over drawer) */}
+        {!focusMode && sidebarOpen && !isCompact && (
           <div
             data-testid="editor-sidebar-panel"
             className={`hidden md:flex h-full ${sidebarExpanded ? 'md:w-2/3 md:shrink-0' : ''}`}
@@ -824,6 +851,8 @@ export const App: React.FC = () => {
         {/* Center Column: Top Toolbar + White Sheet Canvas Container */}
         <div className="flex min-w-0 flex-1 flex-col gap-2 sm:gap-3">
           <Toolbar
+            compactMode={isCompact}
+            landscapeCompact={isLandscapePhone}
             onOpenMobileSidebar={() => setMobileDrawer('sidebar')}
             onOpenMobileInspector={() => setMobileDrawer('inspector')}
           />
@@ -833,8 +862,8 @@ export const App: React.FC = () => {
           </main>
         </div>
 
-        {/* Right Inspector: Metadata + 4x8 iReal Symbol Palette (Desktop; auto-hidden when Sidebar is expanded to 2/3) */}
-        {!focusMode && inspectorOpen && !sidebarExpanded && (
+        {/* Right Inspector: Metadata + 4x8 iReal Symbol Palette (Desktop; hidden on compact mobile/landscape phones) */}
+        {!focusMode && inspectorOpen && !sidebarExpanded && !isCompact && (
           <div data-testid="editor-inspector-panel" className="hidden lg:flex h-full">
             <Inspector />
           </div>
@@ -879,36 +908,63 @@ export const App: React.FC = () => {
       {/* Occasional Staff (Ossia) Bottom Editor Dock with 2-octave Virtual Piano */}
       <StaffDock />
 
-      {/* Touch Chord Keyboard on narrow mobile/Android viewports */}
-      <MobileChordBar />
+      {/* Touch Chord Keyboard on mobile/tablet portrait & collapsible pill on landscape phones */}
+      <MobileChordBar
+        defaultCollapsed={isLandscapePhone}
+        collapsedTrailingAction={
+          isLandscapePhone ? (
+            !mobilePlayerOpen ? (
+              <button
+                type="button"
+                data-testid="mobile-player-toggle"
+                onClick={() => setMobilePlayerOpen(true)}
+                className="flex h-8 items-center gap-1.5 rounded-xl bg-[#343434] px-3 text-xs font-medium text-neutral-200 shadow-inner ring-1 ring-white/10 active:bg-[#444444] transition cursor-pointer"
+              >
+                <Headphones className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                <span>Áudio &amp; Sincronia</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setMobilePlayerOpen(false)}
+                className="flex h-8 items-center gap-1 rounded-xl bg-[#2b2b2b] px-3 text-xs font-medium text-neutral-300 ring-1 ring-white/10 active:bg-[#3a3a3a] transition cursor-pointer"
+              >
+                <span>Recolher áudio ▾</span>
+              </button>
+            )
+          ) : undefined
+        }
+      />
 
-      {/* Mobile collapsible Audio Player toggle bar (< md); single mounted PlayerDock across mobile & desktop */}
-      <div className="md:hidden">
-        {!mobilePlayerOpen ? (
-          <button
-            type="button"
-            data-testid="mobile-player-toggle"
-            onClick={() => setMobilePlayerOpen(true)}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#343434] py-1.5 text-xs font-medium text-neutral-200 shadow-inner ring-1 ring-white/10"
-          >
-            <Headphones className="h-3.5 w-3.5 text-amber-300" />
-            <span>Expandir Áudio &amp; Sincronia</span>
-          </button>
-        ) : (
-          <div className="flex justify-end pb-1">
+      {/* Mobile collapsible Audio Player toggle bar (hidden while StaffDock is active in compact mode, and shared in 1 row on landscape phones) */}
+      {!(isLandscapePhone && !hasModalChordEditor) && !(isCompact && hasModalChordEditor && !mobilePlayerOpen) && (
+        <div className={isCompact ? 'block' : 'md:hidden'}>
+          {!mobilePlayerOpen ? (
             <button
               type="button"
-              onClick={() => setMobilePlayerOpen(false)}
-              className="rounded-lg bg-[#2b2b2b] px-2 py-0.5 text-[10.5px] text-neutral-300"
+              data-testid="mobile-player-toggle"
+              onClick={() => setMobilePlayerOpen(true)}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#343434] py-1.5 text-xs font-medium text-neutral-200 shadow-inner ring-1 ring-white/10"
             >
-              Recolher áudio ▾
+              <Headphones className="h-3.5 w-3.5 text-amber-300" />
+              <span>Expandir Áudio &amp; Sincronia</span>
             </button>
-          </div>
-        )}
-      </div>
+          ) : (
+            <div className="flex justify-end pb-1">
+              <button
+                type="button"
+                onClick={() => setMobilePlayerOpen(false)}
+                className="rounded-lg bg-[#2b2b2b] px-2 py-0.5 text-[10.5px] text-neutral-300"
+              >
+                Recolher áudio ▾
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Bottom Audio Player & Beat Sync Dock (single mount so touch TAP overlay works cleanly on both desktop and mobile) */}
-      <div className={mobilePlayerOpen ? 'block' : 'hidden md:block'}>
+      <div className={mobilePlayerOpen ? 'block' : isCompact ? 'hidden' : 'hidden md:block'}>
         <PlayerDock audioController={audioRef.current} />
       </div>
 

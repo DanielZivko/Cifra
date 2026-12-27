@@ -26,6 +26,7 @@ import { getSongWrittenKey, KEY_OPTIONS } from '../../core/chord/chordEngine';
 import { getSetlistEntries } from '../../core/model/defaults';
 import { getEffectiveSongBpm } from '../../core/sync/beatSyncEngine';
 import { AppSelect, AppSlider } from './CustomControls';
+import { useViewportClamp } from '../hooks/useViewportClamp';
 
 interface StageViewBarProps {
   sidebarOpen?: boolean;
@@ -86,10 +87,17 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
   const [lineSettingsOpen, setLineSettingsOpen] = useState(false);
   const layoutMenuRef = useRef<HTMLDivElement | null>(null);
+  const layoutPopoverRef = useRef<HTMLDivElement | null>(null);
   const [highlightMenuOpen, setHighlightMenuOpen] = useState(false);
   const highlightMenuRef = useRef<HTMLDivElement | null>(null);
+  const highlightPopoverRef = useRef<HTMLDivElement | null>(null);
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
   const zoomMenuRef = useRef<HTMLDivElement | null>(null);
+  const zoomPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useViewportClamp(layoutPopoverRef, layoutMenuOpen);
+  useViewportClamp(highlightPopoverRef, highlightMenuOpen);
+  useViewportClamp(zoomPopoverRef, zoomMenuOpen);
   const activeStageZoom = isLineMode ? stageLineZoom : stageZoom;
   const stageZoomPct = Math.round(activeStageZoom * 100);
   const stageLineZoomPct = Math.round(stageLineZoom * 100);
@@ -203,13 +211,13 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
   return (
     <header
       data-testid="stage-top-bar"
-      className="relative z-30 shrink-0 mx-auto w-full max-w-[1060px] rounded-2xl bg-[#2f2f2f]/95 px-2 sm:px-3.5 py-1.5 sm:py-2 text-neutral-100 shadow-2xl ring-1 ring-white/10 backdrop-blur"
+      className="relative z-40 shrink-0 mx-auto w-full max-w-[1060px] rounded-2xl bg-[#2f2f2f]/95 px-2 sm:px-3.5 py-1.5 sm:py-2 [@media(max-height:520px)]:py-1 text-neutral-100 shadow-2xl ring-1 ring-white/10 backdrop-blur"
     >
       <div
         data-testid="stage-top-bar-grid"
-        className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-1.5 gap-y-1.5 md:flex md:flex-nowrap md:items-center md:justify-between md:gap-x-2"
+        className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-1.5 gap-y-1.5 [@media(max-height:520px)]:gap-y-1 min-[820px]:flex min-[820px]:flex-nowrap min-[820px]:items-center min-[820px]:justify-between min-[820px]:gap-x-2"
       >
-        {/* Row 1 Left (< md) / Left Edge (md+): Setlists Drawer Toggle */}
+        {/* Row 1 Left (< 820px) / Left Edge (>= 820px): Setlists Drawer Toggle */}
         {onToggleSidebar && (
           <button
             type="button"
@@ -218,21 +226,21 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
             aria-expanded={sidebarOpen}
             title={sidebarOpen ? 'Recolher lista de músicas e setlists' : 'Expandir lista de músicas e setlists'}
             onClick={onToggleSidebar}
-            className={`col-start-1 row-start-1 md:order-1 flex h-9 w-9 sm:w-auto sm:px-2.5 md:h-8 shrink-0 items-center justify-center gap-1.5 rounded-xl text-xs font-medium transition ${
+            className={`col-start-1 row-start-1 min-[820px]:order-1 flex h-9 [@media(max-height:520px)]:h-8 w-9 sm:w-auto sm:px-2.5 min-[820px]:h-8 shrink-0 items-center justify-center gap-1.5 rounded-xl text-xs font-medium transition ${
               sidebarOpen
                 ? 'bg-amber-400 text-neutral-950 shadow-sm'
                 : 'bg-[#232323] text-neutral-200 hover:bg-[#424242]'
             }`}
           >
-            <ListMusic className="h-4 w-4 md:h-3.5 md:w-3.5 shrink-0" />
+            <ListMusic className="h-4 w-4 min-[820px]:h-3.5 min-[820px]:w-3.5 shrink-0" />
             <span className="hidden sm:inline">Setlists</span>
           </button>
         )}
 
-        {/* Row 1 Center (< md) / Center Zone (md+): Previous / Fluid Title / Next Song */}
+        {/* Row 1 Center (< 820px) / Center Zone (>= 820px): Previous / Fluid Title / Next Song */}
         <div
           data-testid="stage-nav-zone"
-          className="col-start-2 row-start-1 md:order-3 flex min-w-0 md:flex-1 items-center justify-center gap-1 md:gap-1.5"
+          className="col-start-2 row-start-1 min-[820px]:order-3 flex min-w-0 min-[820px]:flex-1 items-center justify-center gap-1 min-[820px]:gap-1.5"
         >
           <button
             type="button"
@@ -240,7 +248,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
             title="Música anterior (←)"
             aria-label="Música anterior"
             onClick={() => stepActiveSongInSetlist(-1)}
-            className="flex h-9 w-8 md:h-8 md:w-auto shrink-0 items-center justify-center gap-1 rounded-xl bg-[#232323] md:px-2 xl:px-2.5 text-xs font-medium text-neutral-200 hover:bg-[#424242] disabled:opacity-35 transition"
+            className="flex h-9 [@media(max-height:520px)]:h-8 w-8 min-[820px]:h-8 min-[820px]:w-auto shrink-0 items-center justify-center gap-1 rounded-xl bg-[#232323] min-[820px]:px-2 xl:px-2.5 text-xs font-medium text-neutral-200 hover:bg-[#424242] disabled:opacity-35 transition"
           >
             <ChevronLeft className="h-4 w-4 shrink-0" />
             <span className="hidden xl:inline">Anterior</span>
@@ -248,7 +256,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
 
           <div
             data-testid="stage-title-slot"
-            className="min-w-0 flex-1 md:flex-none md:w-[155px] lg:w-[205px] overflow-hidden px-0.5 md:px-1 text-center"
+            className="min-w-0 flex-1 lg:flex-none lg:w-[205px] overflow-hidden px-0.5 min-[820px]:px-1 text-center"
             title={song.meta.title || 'Sem Título'}
           >
             <div className="truncate text-[11.5px] font-medium leading-tight text-neutral-100">
@@ -265,33 +273,33 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
             title="Próxima música (→)"
             aria-label="Próxima música"
             onClick={() => stepActiveSongInSetlist(1)}
-            className="flex h-9 w-8 md:h-8 md:w-auto shrink-0 items-center justify-center gap-1 rounded-xl bg-[#232323] md:px-2 xl:px-2.5 text-xs font-medium text-neutral-200 hover:bg-[#424242] disabled:opacity-35 transition"
+            className="flex h-9 [@media(max-height:520px)]:h-8 w-8 min-[820px]:h-8 min-[820px]:w-auto shrink-0 items-center justify-center gap-1 rounded-xl bg-[#232323] min-[820px]:px-2 xl:px-2.5 text-xs font-medium text-neutral-200 hover:bg-[#424242] disabled:opacity-35 transition"
           >
             <span className="hidden xl:inline">Próxima</span>
             <ChevronRight className="h-4 w-4 shrink-0" />
           </button>
         </div>
 
-        {/* Row 1 Right (< md) / Far Right (md+): Switch to Editor Mode */}
+        {/* Row 1 Right (< 820px) / Far Right (>= 820px): Switch to Editor Mode */}
         <button
           type="button"
           title="Abrir modo Editor (Esc)"
           aria-label="Abrir modo Editor"
           onClick={toggleFocusMode}
-          className="col-start-3 row-start-1 md:order-5 flex h-9 md:h-8 shrink-0 items-center gap-1 sm:gap-1.5 rounded-xl bg-amber-400 px-2.5 sm:px-3 text-[11.5px] sm:text-xs font-semibold text-neutral-950 hover:bg-amber-300 transition"
+          className="col-start-3 row-start-1 min-[820px]:order-5 flex h-9 [@media(max-height:520px)]:h-8 min-[820px]:h-8 shrink-0 items-center gap-1 sm:gap-1.5 rounded-xl bg-amber-400 px-2.5 sm:px-3 text-[11.5px] sm:text-xs font-semibold text-neutral-950 hover:bg-amber-300 transition"
         >
           <PenLine className="h-3.5 w-3.5 shrink-0" />
           <span>Editor</span>
         </button>
 
-        {/* Row 2 (< md): Musical tools (Transpose + BPM) on left, View tools (Layout/Zoom/Highlight) on right.
-            On md+, `md:contents` unwraps both halves directly into the 1-row desktop flex bar! */}
+        {/* Row 2 (< 820px, incl. 768px portrait tablets): Musical tools on left, View tools on right.
+            On >= 820px (landscape phones 850px, landscape tablets 1024px, desktop), `contents` unwraps into 1 clean row! */}
         <div
           data-testid="stage-mobile-tools-row"
-          className="col-span-3 row-start-2 flex items-center justify-between gap-1.5 md:contents"
+          className="col-span-3 row-start-2 flex items-center justify-between gap-1.5 min-[820px]:contents"
         >
-          {/* Transpose + BPM Group (Row 2 Left on < md, order-2 beside Setlists on md+) */}
-          <div className="md:order-2 flex items-center gap-1 sm:gap-1.5 shrink-0">
+          {/* Transpose + BPM Group */}
+          <div className="min-[820px]:order-2 flex items-center gap-1 sm:gap-1.5 shrink-0">
             <div className="flex items-center gap-1 shrink-0">
               <span className="hidden lg:inline text-[11px] font-medium text-neutral-400 mr-0.5">
                 Tom
@@ -300,7 +308,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                 type="button"
                 title="Meio tom abaixo"
                 onClick={() => handleStepSemitone(-1)}
-                className="flex h-9 w-8 sm:w-9 md:h-7 md:w-7 md:[@media(hover:none)]:h-9 md:[@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
+                className="flex h-9 [@media(max-height:520px)]:h-8 w-8 sm:w-9 min-[820px]:h-7 min-[820px]:w-7 min-[820px]:[@media(hover:none)]:h-9 min-[820px]:[@media(hover:none)]:w-9 [@media(max-height:520px)]:[@media(hover:none)]:h-8 [@media(max-height:520px)]:[@media(hover:none)]:w-8 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
               >
                 <Minus className="h-3.5 w-3.5" />
               </button>
@@ -322,14 +330,14 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                     })),
                   },
                 ]}
-                triggerClassName="inline-flex h-9 md:h-7 md:[@media(hover:none)]:h-9 w-[48px] sm:w-[54px] shrink-0 items-center justify-between gap-0.5 sm:gap-1 rounded-lg bg-[#232323] px-1.5 sm:px-2 text-xs font-bold text-amber-300 outline-none ring-1 ring-white/10 hover:bg-[#2f2f2f] hover:ring-amber-400/50 cursor-pointer transition"
+                triggerClassName="inline-flex h-9 [@media(max-height:520px)]:h-8 min-[820px]:h-7 min-[820px]:[@media(hover:none)]:h-9 [@media(max-height:520px)]:[@media(hover:none)]:h-8 w-[48px] sm:w-[54px] shrink-0 items-center justify-between gap-0.5 sm:gap-1 rounded-lg bg-[#232323] px-1.5 sm:px-2 text-xs font-bold text-amber-300 outline-none ring-1 ring-white/10 hover:bg-[#2f2f2f] hover:ring-amber-400/50 cursor-pointer transition"
               />
 
               <button
                 type="button"
                 title="Meio tom acima"
                 onClick={() => handleStepSemitone(1)}
-                className="flex h-9 w-8 sm:w-9 md:h-7 md:w-7 md:[@media(hover:none)]:h-9 md:[@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
+                className="flex h-9 [@media(max-height:520px)]:h-8 w-8 sm:w-9 min-[820px]:h-7 min-[820px]:w-7 min-[820px]:[@media(hover:none)]:h-9 min-[820px]:[@media(hover:none)]:w-9 [@media(max-height:520px)]:[@media(hover:none)]:h-8 [@media(max-height:520px)]:[@media(hover:none)]:w-8 shrink-0 items-center justify-center rounded-lg bg-[#232323] text-neutral-200 hover:bg-[#424242] transition"
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
@@ -345,13 +353,13 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                   stageTransposeSemitones !== 0
                     ? 'flex bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/40 hover:bg-amber-500/30 cursor-pointer'
                     : 'hidden sm:flex bg-[#232323]/60 text-neutral-500 opacity-35 cursor-default'
-                } h-9 w-8 sm:w-9 md:h-7 md:w-7 md:[@media(hover:none)]:h-9 md:[@media(hover:none)]:w-9 shrink-0 items-center justify-center rounded-lg transition`}
+                } h-9 [@media(max-height:520px)]:h-8 w-8 sm:w-9 min-[820px]:h-7 min-[820px]:w-7 min-[820px]:[@media(hover:none)]:h-9 min-[820px]:[@media(hover:none)]:w-9 [@media(max-height:520px)]:[@media(hover:none)]:h-8 [@media(max-height:520px)]:[@media(hover:none)]:w-8 shrink-0 items-center justify-center rounded-lg transition`}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            {/* Subtle Blinking BPM Indicator (compact on phones, fixed width on tablets/desktop) */}
+            {/* Subtle Blinking BPM Indicator */}
             <button
               type="button"
               disabled={!bpm || bpm <= 0}
@@ -364,7 +372,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                   : 'Nenhum BPM definido nesta música'
               }
               aria-label="Indicador de BPM no modo visualização"
-              className="flex h-9 md:h-7 md:[@media(hover:none)]:h-9 min-w-[52px] sm:w-[84px] shrink-0 items-center justify-center gap-1 sm:gap-1.5 rounded-full bg-[#232323] px-2 ring-1 ring-white/5 hover:ring-amber-400/40 disabled:opacity-45 transition"
+              className="flex h-9 [@media(max-height:520px)]:h-8 min-[820px]:h-7 min-[820px]:[@media(hover:none)]:h-9 [@media(max-height:520px)]:[@media(hover:none)]:h-8 min-w-[52px] sm:w-[80px] lg:w-[84px] shrink-0 items-center justify-center gap-1 sm:gap-1.5 rounded-full bg-[#232323] px-2 ring-1 ring-white/5 hover:ring-amber-400/40 disabled:opacity-45 transition"
             >
               <span
                 className={`h-2.5 w-2.5 shrink-0 rounded-full transition-all duration-75 ${
@@ -391,8 +399,8 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
             </button>
           </div>
 
-          {/* Right Tools Group (Row 2 Right on < md, order-4 beside Editor on md+): View Mode + Zoom + Highlighter */}
-          <div className="md:order-4 flex items-center gap-1 sm:gap-1.5 shrink-0">
+          {/* Right Tools Group: View Mode + Zoom + Highlighter */}
+          <div className="min-[820px]:order-4 flex items-center gap-1 sm:gap-1.5 shrink-0">
           <div ref={layoutMenuRef} className="sm:relative">
             <button
               type="button"
@@ -413,7 +421,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                 setHighlightMenuOpen(false);
                 setLayoutMenuOpen((o) => !o);
               }}
-              className={`flex h-9 w-9 md:h-8 md:w-8 md:[@media(hover:none)]:h-10 md:[@media(hover:none)]:w-10 items-center justify-center rounded-xl transition cursor-pointer ${
+              className={`flex h-9 [@media(max-height:520px)]:h-8 w-9 [@media(max-height:520px)]:w-8 min-[820px]:h-8 min-[820px]:w-8 min-[820px]:[@media(hover:none)]:h-9 min-[820px]:[@media(hover:none)]:w-9 items-center justify-center rounded-xl transition cursor-pointer ${
                 stagePageLayout !== 'all'
                   ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/50 hover:bg-amber-500/30'
                   : 'bg-[#232323] text-neutral-200 hover:bg-[#424242] hover:text-white'
@@ -430,11 +438,12 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
 
             {layoutMenuOpen && (
               <div
+                ref={layoutPopoverRef}
                 role="dialog"
                 aria-label="Modo de visualização"
                 data-testid="stage-layout-popover"
                 onClick={(e) => e.stopPropagation()}
-                className="absolute inset-x-0 top-[calc(100%+8px)] z-50 mx-auto w-full max-w-[320px] max-h-[calc(100dvh-110px)] overflow-y-auto overscroll-contain sm:inset-x-auto sm:right-0 sm:mx-0 sm:w-72 sm:max-w-none sm:max-h-[calc(100dvh-88px)] rounded-xl bg-[#252525] p-2 shadow-2xl ring-1 ring-white/15 space-y-1.5"
+                className="absolute inset-x-0 top-[calc(100%+8px)] z-50 mx-auto w-full max-w-[320px] max-h-[calc(100dvh-118px)] overflow-y-auto overscroll-contain sm:inset-x-auto sm:right-0 sm:mx-0 sm:w-72 sm:max-w-none min-[820px]:max-h-[calc(100dvh-84px)] rounded-xl bg-[#252525] p-2 shadow-2xl ring-1 ring-white/15 space-y-1.5"
               >
                 <div className="px-1.5 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
                   Modo de visualização
@@ -767,7 +776,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                 setHighlightMenuOpen(false);
                 setZoomMenuOpen((o) => !o);
               }}
-              className={`flex h-9 w-9 md:h-8 md:w-8 md:[@media(hover:none)]:h-10 md:[@media(hover:none)]:w-10 items-center justify-center rounded-xl transition cursor-pointer ${
+              className={`flex h-9 [@media(max-height:520px)]:h-8 w-9 [@media(max-height:520px)]:w-8 min-[820px]:h-8 min-[820px]:w-8 min-[820px]:[@media(hover:none)]:h-9 min-[820px]:[@media(hover:none)]:w-9 items-center justify-center rounded-xl transition cursor-pointer ${
                 isStageZoomed
                   ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/50 hover:bg-amber-500/30'
                   : 'bg-[#232323] text-neutral-200 hover:bg-[#424242] hover:text-white'
@@ -778,6 +787,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
 
             {zoomMenuOpen && (
               <div
+                ref={zoomPopoverRef}
                 role="dialog"
                 aria-label="Controle de zoom"
                 data-testid="stage-zoom-popover"
@@ -861,7 +871,7 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
                 setZoomMenuOpen(false);
                 setHighlightMenuOpen((o) => !o);
               }}
-              className={`flex h-9 w-9 md:h-8 md:w-8 md:[@media(hover:none)]:h-10 md:[@media(hover:none)]:w-10 items-center justify-center rounded-xl transition cursor-pointer ${
+              className={`flex h-9 [@media(max-height:520px)]:h-8 w-9 [@media(max-height:520px)]:w-8 min-[820px]:h-8 min-[820px]:w-8 min-[820px]:[@media(hover:none)]:h-9 min-[820px]:[@media(hover:none)]:w-9 items-center justify-center rounded-xl transition cursor-pointer ${
                 activeSwatch
                   ? activeSwatch.activeButtonClass
                   : 'bg-[#232323] text-neutral-200 hover:bg-[#424242] hover:text-white'
@@ -872,11 +882,12 @@ export const StageViewBar: React.FC<StageViewBarProps> = ({
 
             {highlightMenuOpen && (
               <div
+                ref={highlightPopoverRef}
                 role="dialog"
                 aria-label="Cor do marca-texto de forma"
                 data-testid="stage-form-highlight-popover"
                 onClick={(e) => e.stopPropagation()}
-                className="absolute inset-x-0 top-[calc(100%+8px)] z-50 mx-auto w-full max-w-[300px] max-h-[calc(100dvh-110px)] overflow-y-auto overscroll-contain sm:inset-x-auto sm:right-0 sm:mx-0 sm:w-60 sm:max-w-none sm:max-h-[calc(100dvh-88px)] rounded-xl bg-[#252525] p-2 shadow-2xl ring-1 ring-white/15 space-y-2"
+                className="absolute inset-x-0 top-[calc(100%+8px)] z-50 mx-auto w-full max-w-[300px] max-h-[calc(100dvh-118px)] overflow-y-auto overscroll-contain sm:inset-x-auto sm:right-0 sm:mx-0 sm:w-60 sm:max-w-none min-[820px]:max-h-[calc(100dvh-84px)] rounded-xl bg-[#252525] p-2 shadow-2xl ring-1 ring-white/15 space-y-2"
               >
                 <div>
                   <div className="mb-1.5 flex items-center justify-between px-1">

@@ -26,6 +26,7 @@ import {
 import { UpdateCheckButton } from './UpdateCheckButton';
 import { GoogleSyncButton } from './GoogleSyncButton';
 import { AppSlider } from './CustomControls';
+import { useViewportClamp } from '../hooks/useViewportClamp';
 import { useCifraStore } from '../../store/useCifraStore';
 import { useSettingsStore } from '../../store/useSettingsStore';
 import {
@@ -90,6 +91,8 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
   items,
 }) => {
   const isOpen = openMenu === menuId;
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  useViewportClamp(menuRef, isOpen);
   return (
     <div className="sm:relative flex items-center rounded-xl bg-[#2a2a2a] ring-1 ring-white/5">
       <button
@@ -122,6 +125,7 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
 
       {isOpen && (
         <div
+          ref={menuRef}
           role="menu"
           className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[300px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-56 rounded-xl bg-[#262626] p-1.5 shadow-2xl ring-1 ring-white/15 text-xs"
         >
@@ -157,11 +161,17 @@ const SplitToolButton: React.FC<SplitToolButtonProps> = ({
 interface ToolbarProps {
   onOpenMobileSidebar?: () => void;
   onOpenMobileInspector?: () => void;
+  /** True on portrait phones (< 768px wide) AND short landscape phones (<= 520px tall) */
+  compactMode?: boolean;
+  /** True specifically on wide-but-short landscape smartphones (shows Google Sync in top row) */
+  landscapeCompact?: boolean;
 }
 
 export const Toolbar: React.FC<ToolbarProps> = ({
   onOpenMobileSidebar,
   onOpenMobileInspector,
+  compactMode = false,
+  landscapeCompact = false,
 }) => {
   const getActiveSong = useCifraStore((s) => s.getActiveSong);
   const songs = useCifraStore((s) => s.songs);
@@ -207,6 +217,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const setSettingsModalOpen = useSettingsStore((s) => s.setSettingsModalOpen);
   const toggleLinearView = useCifraStore((s) => s.toggleLinearView);
   const toggleFocusMode = useCifraStore((s) => s.toggleFocusMode);
+  const sidebarOpen = useCifraStore((s) => s.sidebarOpen);
+  const toggleSidebar = useCifraStore((s) => s.toggleSidebar);
   const setSheetZoom = useCifraStore((s) => s.setSheetZoom);
 
   const activeSong = useMemo(
@@ -229,6 +241,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const [exportingPdf, setExportingPdf] = useState(false);
   const xmlInputRef = useRef<HTMLInputElement | null>(null);
   const toolbarRef = useRef<HTMLElement | null>(null);
+  const rhythmPopoverRef = useRef<HTMLDivElement | null>(null);
+  const transposePopoverRef = useRef<HTMLDivElement | null>(null);
+  const exportPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useViewportClamp(rhythmPopoverRef, Boolean(rhythmEdit));
+  useViewportClamp(transposePopoverRef, openMenu === 'transpose');
+  useViewportClamp(exportPopoverRef, openMenu === 'export');
 
   useEffect(() => {
     if (!openMenu) return;
@@ -361,21 +380,30 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   return (
     <header
       ref={toolbarRef}
-      className="relative flex min-h-[48px] sm:min-h-[54px] shrink-0 flex-wrap items-center justify-between gap-1.5 sm:gap-2 rounded-2xl bg-[#383838] px-2 sm:px-3 py-1.5 shadow-inner"
+      data-testid="editor-toolbar"
+      data-compact-mode={compactMode ? 'true' : 'false'}
+      className={`relative z-30 flex ${
+        compactMode ? 'min-h-[44px]' : 'min-h-[48px] sm:min-h-[54px]'
+      } shrink-0 flex-wrap items-center justify-between gap-1.5 sm:gap-2 rounded-2xl bg-[#383838] px-2 sm:px-3 py-1.5 shadow-inner`}
     >
-      {/* Mobile-only compact header controls (drawers for Músicas, Ferramentas, Símbolos + 1-tap Undo/Redo) */}
-      <div className="flex w-full items-center justify-between gap-1 md:hidden">
-        <div className="flex items-center gap-1">
+      {/* Mobile & Landscape-Phone compact header controls (drawers for Músicas, Ferramentas, Símbolos + 1-tap Undo + Ver + Update) */}
+      <div
+        data-testid="mobile-toolbar-row"
+        className={`flex w-full min-w-0 items-center justify-between gap-1 ${
+          compactMode ? '' : 'md:hidden'
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-1">
           {onOpenMobileSidebar && (
             <button
               type="button"
               data-testid="mobile-sidebar-btn"
               aria-label="Abrir lista de músicas e setlists"
               onClick={onOpenMobileSidebar}
-              className="flex h-8 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2 text-xs font-medium text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444]"
+              className="flex h-8 shrink-0 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2 text-xs font-medium text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444]"
             >
               <ListMusic className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden min-[380px]:inline">Setlists</span>
+              <span className="hidden min-[440px]:inline">Setlists</span>
             </button>
           )}
           <button
@@ -384,14 +412,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             aria-label="Expandir ou recolher barra de ferramentas"
             aria-expanded={mobileToolsOpen}
             onClick={() => setMobileToolsOpen((v) => !v)}
-            className={`flex h-8 items-center gap-1 rounded-xl px-2 text-xs font-medium ring-1 ring-white/5 transition ${
+            className={`flex h-8 shrink-0 items-center gap-1 rounded-xl px-2 text-xs font-medium ring-1 ring-white/5 transition ${
               mobileToolsOpen
                 ? 'bg-amber-400 text-neutral-950'
                 : 'bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444]'
             }`}
           >
             <Wrench className="h-3.5 w-3.5 shrink-0" />
-            <span>Ferramentas</span>
+            <span className="min-[410px]:hidden">Ferram.</span>
+            <span className="hidden min-[410px]:inline">Ferramentas</span>
           </button>
           {onOpenMobileInspector && (
             <button
@@ -399,14 +428,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               data-testid="mobile-inspector-btn"
               aria-label="Abrir painel de símbolos e metadados"
               onClick={onOpenMobileInspector}
-              className="flex h-8 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2 text-xs font-medium text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444]"
+              className="flex h-8 shrink-0 items-center gap-1 rounded-xl bg-[#2a2a2a] px-2 text-xs font-medium text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444]"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
-              <span>Símbolos</span>
+              <span className="min-[410px]:hidden">Símb.</span>
+              <span className="hidden min-[410px]:inline">Símbolos</span>
             </button>
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
             data-testid="mobile-undo-btn"
@@ -414,7 +444,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             aria-label="Desfazer"
             disabled={undoCount === 0}
             onClick={undo}
-            className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] disabled:opacity-30 transition"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] disabled:opacity-30 transition"
           >
             <Undo2 className="h-3.5 w-3.5" />
           </button>
@@ -425,7 +455,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             aria-label="Refazer"
             disabled={redoCount === 0}
             onClick={redo}
-            className="hidden min-[420px]:flex h-8 w-8 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] disabled:opacity-30 transition"
+            className="hidden min-[450px]:flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#2a2a2a] text-neutral-200 ring-1 ring-white/5 hover:bg-[#444444] disabled:opacity-30 transition"
           >
             <Redo2 className="h-3.5 w-3.5" />
           </button>
@@ -433,17 +463,26 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             type="button"
             title="Modo de Visualização"
             onClick={toggleFocusMode}
-            className="flex h-8 items-center gap-1 rounded-xl bg-amber-400 px-2.5 text-xs font-bold text-neutral-950 shadow-sm"
+            className="flex h-8 shrink-0 items-center gap-1 rounded-xl bg-amber-400 px-2 sm:px-2.5 text-xs font-bold text-neutral-950 shadow-sm"
           >
-            <Eye className="h-3.5 w-3.5" />
+            <Eye className="h-3.5 w-3.5 shrink-0" />
             <span>Ver</span>
           </button>
+          {landscapeCompact && <GoogleSyncButton variant="toolbar" />}
           <UpdateCheckButton variant="toolbar" />
         </div>
       </div>
 
-      {/* Left/Center grouped tools with dividers and split menus (collapsible on phones, always shown on desktop) */}
-      <div className={`${mobileToolsOpen ? 'flex' : 'hidden'} md:flex flex-wrap items-center gap-1.5`}>
+      {/* Left/Center grouped tools with dividers and split menus (collapsible on phones & landscape phones, always shown on desktop/tablets) */}
+      <div
+        className={`${
+          compactMode
+            ? mobileToolsOpen
+              ? 'flex w-full pt-1 border-t border-white/10'
+              : 'hidden'
+            : `${mobileToolsOpen ? 'flex' : 'hidden'} md:flex`
+        } flex-wrap items-center gap-1.5`}
+      >
         {/* Group 1: Text, Tablature Rhythm & Harmony */}
         <SplitToolButton
           menuId="text"
@@ -535,6 +574,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
               {rhythmOpen && rhythmEdit && (
                 <div
+                  ref={rhythmPopoverRef}
                   data-testid="rhythm-popover"
                   className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[310px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-[276px] rounded-xl bg-[#2b2b2b] p-2.5 shadow-2xl ring-1 ring-white/15"
                   onPointerDown={(e) => e.stopPropagation()}
@@ -808,8 +848,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               aria-pressed={staffOpen}
               onClick={() => {
                 setOpenMenu(null);
-                if (staffOpen) closeStaffEdit();
-                else startStaffEdit();
+                if (staffOpen) {
+                  closeStaffEdit();
+                } else {
+                  startStaffEdit();
+                  if (compactMode) setMobileToolsOpen(false);
+                }
               }}
               className={`${btnCls} ${
                 staffOpen
@@ -845,7 +889,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </button>
 
           {openMenu === 'transpose' && (
-            <div className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[260px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-52 rounded-xl bg-[#2b2b2b] p-2.5 shadow-2xl ring-1 ring-white/15">
+            <div
+              ref={transposePopoverRef}
+              role="dialog"
+              aria-label="Transposição rápida"
+              data-testid="transpose-popover"
+              className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[260px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-52 rounded-xl bg-[#2b2b2b] p-2.5 shadow-2xl ring-1 ring-white/15"
+            >
               <div className="mb-2 text-[11px] font-medium uppercase tracking-wider text-neutral-400">
                 Transposição Rápida
               </div>
@@ -985,6 +1035,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           onClick={() => {
             setOpenMenu(null);
             setPatternModalOpen(true);
+            if (compactMode) setMobileToolsOpen(false);
           }}
           className={`${btnCls} ${
             liveSuggestions.length > 0 ? 'text-amber-300 ring-1 ring-amber-400/40' : ''
@@ -1010,7 +1061,13 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </button>
 
           {openMenu === 'export' && (
-            <div className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[300px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-56 rounded-xl bg-[#2b2b2b] p-1.5 shadow-2xl ring-1 ring-white/15 text-xs">
+            <div
+              ref={exportPopoverRef}
+              role="menu"
+              aria-label="Exportar e importar"
+              data-testid="export-popover"
+              className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[300px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-56 rounded-xl bg-[#2b2b2b] p-1.5 shadow-2xl ring-1 ring-white/15 text-xs"
+            >
               <button
                 type="button"
                 onClick={() => void handleExportPdf()}
@@ -1132,38 +1189,66 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           )}
         </button>
 
-        {/* Prominent Highlighted Stage / Read-Only Visualization Button */}
-        <button
-          type="button"
-          title="Modo de Visualização (oculta a interface, bloqueia edições e exibe controles de palco)"
-          onClick={toggleFocusMode}
-          className={`flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold tracking-wide shadow-md transition active:scale-95 ${
-            focusMode
-              ? 'bg-emerald-400 text-neutral-950 shadow-emerald-500/25 hover:bg-emerald-300'
-              : 'bg-amber-400 text-neutral-950 shadow-amber-500/25 hover:bg-amber-300'
-          }`}
-        >
-          <Eye className="h-[18px] w-[18px] shrink-0" />
-          <span>Visualizar</span>
-        </button>
+        {/* Prominent Highlighted Stage / Read-Only Visualization Button (hidden in compact tray since top row already shows Ver) */}
+        {!compactMode && (
+          <button
+            type="button"
+            title="Modo de Visualização (oculta a interface, bloqueia edições e exibe controles de palco)"
+            onClick={toggleFocusMode}
+            className={`flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-bold tracking-wide shadow-md transition active:scale-95 ${
+              focusMode
+                ? 'bg-emerald-400 text-neutral-950 shadow-emerald-500/25 hover:bg-emerald-300'
+                : 'bg-amber-400 text-neutral-950 shadow-amber-500/25 hover:bg-amber-300'
+            }`}
+          >
+            <Eye className="h-[18px] w-[18px] shrink-0" />
+            <span>Visualizar</span>
+          </button>
+        )}
       </div>
 
       {/* Right utility group: Zoom, Undo, Redo, Command Palette, Discreet Update Check */}
-      <div className={`${mobileToolsOpen ? 'flex' : 'hidden'} md:flex items-center gap-1.5`}>
-        {onOpenMobileInspector && (
+      <div
+        className={`${
+          compactMode
+            ? mobileToolsOpen
+              ? 'flex'
+              : 'hidden'
+            : `${mobileToolsOpen ? 'flex' : 'hidden'} md:flex`
+        } flex-wrap items-center gap-1 lg:gap-1.5 max-w-full`}
+      >
+        {!compactMode && (
+          <button
+            type="button"
+            data-testid="tablet-sidebar-toggle"
+            title={sidebarOpen ? 'Recolher painel de músicas e setlists' : 'Abrir painel de músicas e setlists'}
+            aria-label={sidebarOpen ? 'Recolher painel de músicas' : 'Abrir painel de músicas'}
+            aria-pressed={sidebarOpen}
+            onClick={toggleSidebar}
+            className={`hidden md:flex lg:hidden h-8 items-center gap-1 rounded-lg px-1.5 text-[10.5px] transition ${
+              sidebarOpen
+                ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/35 hover:bg-amber-500/30'
+                : 'bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444]'
+            }`}
+          >
+            <ListMusic className="h-3.5 w-3.5" />
+            <span>Setlists</span>
+          </button>
+        )}
+        {onOpenMobileInspector && !compactMode && (
           <button
             type="button"
             title="Abrir painel de símbolos e metadados"
             aria-label="Abrir painel de símbolos"
             onClick={onOpenMobileInspector}
-            className="hidden md:flex lg:hidden h-8 items-center gap-1 rounded-lg bg-[#2a2a2a] px-2 text-[11px] text-neutral-200 hover:bg-[#444444] transition"
+            className="hidden md:flex lg:hidden h-8 items-center gap-1 rounded-lg bg-[#2a2a2a] px-1.5 text-[10.5px] text-neutral-200 hover:bg-[#444444] transition"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
             <span>Símbolos</span>
           </button>
         )}
         <div
-          className="flex h-8 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-2 text-neutral-300"
+          className="flex h-8 items-center gap-1 lg:gap-1.5 rounded-lg bg-[#2a2a2a] px-1.5 lg:px-2 text-neutral-300"
           title="Zoom da página (Ctrl + Scroll · clique na % para 100%)"
         >
           <ZoomIn className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
@@ -1174,59 +1259,71 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             step={0.05}
             value={sheetZoom}
             onChange={(val) => setSheetZoom(val)}
-            className="w-14 sm:w-16"
+            className="w-10 lg:w-16"
           />
           <button
             type="button"
             onClick={() => setSheetZoom(1.0)}
             title="Restaurar zoom para 100%"
-            className="min-w-[34px] text-right text-[11px] font-medium tabular-nums text-neutral-200 hover:text-amber-300 transition"
+            className="min-w-[28px] lg:min-w-[34px] text-right text-[10.5px] lg:text-[11px] font-medium tabular-nums text-neutral-200 hover:text-amber-300 transition"
           >
             {Math.round(sheetZoom * 100)}%
           </button>
         </div>
 
-        <ToolbarDivider />
+        {!compactMode && <div className="hidden lg:block mx-0.5 h-6 w-px shrink-0 bg-white/10" aria-hidden="true" />}
 
-        <button
-          type="button"
-          title="Desfazer (Ctrl/Cmd + Z)"
-          disabled={undoCount === 0}
-          onClick={undo}
-          className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] disabled:opacity-30 transition"
-        >
-          <Undo2 className="h-4 w-4" />
-        </button>
-        <button
-          type="button"
-          title="Refazer (Ctrl/Cmd + Shift + Z)"
-          disabled={redoCount === 0}
-          onClick={redo}
-          className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] disabled:opacity-30 transition"
-        >
-          <Redo2 className="h-4 w-4" />
-        </button>
+        {!compactMode && (
+          <button
+            type="button"
+            title="Desfazer (Ctrl/Cmd + Z)"
+            disabled={undoCount === 0}
+            onClick={undo}
+            className="flex h-8 w-7 lg:w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] disabled:opacity-30 transition"
+          >
+            <Undo2 className="h-4 w-4" />
+          </button>
+        )}
+        {!landscapeCompact && (
+          <button
+            type="button"
+            title="Refazer (Ctrl/Cmd + Shift + Z)"
+            disabled={redoCount === 0}
+            onClick={redo}
+            className={`${
+              compactMode ? 'flex min-[450px]:hidden' : 'flex'
+            } h-8 w-7 lg:w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] disabled:opacity-30 transition`}
+          >
+            <Redo2 className="h-4 w-4" />
+          </button>
+        )}
         <button
           type="button"
           title="Paleta de Comandos"
-          onClick={() => setCommandPaletteOpen(true)}
-          className="flex h-8 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-2 text-[11px] text-neutral-400 hover:bg-[#444444] hover:text-neutral-100 transition"
+          onClick={() => {
+            setCommandPaletteOpen(true);
+            if (compactMode) setMobileToolsOpen(false);
+          }}
+          className="flex h-8 items-center gap-1.5 rounded-lg bg-[#2a2a2a] px-1.5 lg:px-2 text-[11px] text-neutral-400 hover:bg-[#444444] hover:text-neutral-100 transition"
         >
           <Search className="h-3.5 w-3.5" />
           <span className="hidden xl:inline">Comandos</span>
         </button>
-        <GoogleSyncButton variant="toolbar" />
+        {!landscapeCompact && <GoogleSyncButton variant="toolbar" />}
         <button
           type="button"
           data-testid="toolbar-settings-btn"
           title="Configurações"
           aria-label="Configurações"
-          onClick={() => setSettingsModalOpen(true)}
-          className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] hover:text-amber-300 transition"
+          onClick={() => {
+            setSettingsModalOpen(true);
+            if (compactMode) setMobileToolsOpen(false);
+          }}
+          className="flex h-8 w-7 lg:w-8 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-[#444444] hover:text-amber-300 transition"
         >
           <Settings className="h-4 w-4" />
         </button>
-        <UpdateCheckButton variant="toolbar" />
+        {!compactMode && <UpdateCheckButton variant="toolbar" />}
       </div>
     </header>
   );

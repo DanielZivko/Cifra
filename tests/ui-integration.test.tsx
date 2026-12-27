@@ -12,6 +12,10 @@ import {
   getLibrarySongIndex,
   partitionSetlistsForDisplay,
 } from '../src/core/library/libraryUtils';
+import {
+  isCompactViewportSize,
+  isLandscapePhoneSize,
+} from '../src/ui/hooks/useCompactViewport';
 import { layoutSongScene } from '../src/core/render/layoutEngine';
 import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
 import { Capacitor } from '@capacitor/core';
@@ -4007,10 +4011,10 @@ describe('Cifra App UI & KeyEngine integration', () => {
 
       render(<App />);
 
-      // Verify StageViewBar uses clean 2-row mobile grid with fluid title slot (zero flex-1 + w-full collision!)
+      // Verify StageViewBar uses clean 2-row mobile/tablet-portrait grid (switches to 1-row at 820px to prevent 768px overlap!)
       const topBarGrid = screen.getByTestId('stage-top-bar-grid');
       expect(topBarGrid.className).toContain('grid-cols-[auto_minmax(0,1fr)_auto]');
-      expect(topBarGrid.className).toContain('md:flex');
+      expect(topBarGrid.className).toContain('min-[820px]:flex');
 
       const navZone = screen.getByTestId('stage-nav-zone');
       expect(navZone.className).toContain('col-start-2');
@@ -4024,7 +4028,7 @@ describe('Cifra App UI & KeyEngine integration', () => {
       const toolsRow = screen.getByTestId('stage-mobile-tools-row');
       expect(toolsRow.className).toContain('col-span-3');
       expect(toolsRow.className).toContain('row-start-2');
-      expect(toolsRow.className).toContain('md:contents');
+      expect(toolsRow.className).toContain('min-[820px]:contents');
 
       // Frame 1: Sidebar mounts at most 24 song cards synchronously (instant open, zero freeze!)
       const frame1Cards = document.querySelectorAll('[data-setlist-card="true"]');
@@ -4044,6 +4048,99 @@ describe('Cifra App UI & KeyEngine integration', () => {
     } finally {
       rafSpy.mockRestore();
       cancelSpy.mockRestore();
+    }
+  });
+
+  it('Android fixes: clicking SVG inside Stage UpdateCheckButton never triggers fullscreen, portrait toolbar includes Update button, and landscape phone uses compact layout', () => {
+    // 1. Viewport classifier keeps portrait & landscape phones compact, while preserving tablets & desktop
+    expect(isCompactViewportSize(360, 800)).toBe(true);
+    expect(isCompactViewportSize(850, 390)).toBe(true);
+    expect(isLandscapePhoneSize(850, 390)).toBe(true);
+    expect(isCompactViewportSize(768, 1024)).toBe(false);
+    expect(isCompactViewportSize(1024, 768)).toBe(false);
+    expect(isCompactViewportSize(1280, 800)).toBe(false);
+
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    try {
+      // 2. Landscape phone (850x390): Editor uses compact single-row toolbar, no docked sidebar/inspector, collapsed chord bar + shared audio pill
+      Object.defineProperty(window, 'innerWidth', { value: 850, configurable: true });
+      Object.defineProperty(window, 'innerHeight', { value: 390, configurable: true });
+
+      render(<App />);
+
+      expect(screen.getByTestId('editor-toolbar').getAttribute('data-compact-mode')).toBe('true');
+      expect(screen.queryByTestId('editor-sidebar-panel')).toBeNull();
+      expect(screen.queryByTestId('editor-inspector-panel')).toBeNull();
+      expect(screen.getByTestId('mobile-chord-bar-collapsed')).toBeTruthy();
+      expect(screen.getByTestId('mobile-player-toggle')).toBeTruthy();
+
+      // Portrait phone (360x800): Update button is present inside the compact mobile toolbar row
+      Object.defineProperty(window, 'innerWidth', { value: 360, configurable: true });
+      Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true });
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      const mobileRow = screen.getByTestId('mobile-toolbar-row');
+      expect(within(mobileRow).getByTestId('update-check-btn-toolbar')).toBeTruthy();
+
+      // 3. Visualization Mode: clicking directly on the inner <svg> icon of UpdateCheckButton opens popover WITHOUT triggering fullscreen!
+      act(() => {
+        useCifraStore.getState().toggleFocusMode();
+      });
+      expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+      const floatingUpdateBtn = screen.getByTestId('update-check-btn-floating');
+      const innerSvg = floatingUpdateBtn.querySelector('svg');
+      expect(innerSvg).toBeTruthy();
+      fireEvent.click(innerSvg!);
+      expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+      expect(screen.getByTestId('update-check-popover')).toBeTruthy();
+
+      // Clicking inside the popover also does NOT trigger fullscreen
+      fireEvent.click(screen.getByTestId('update-check-popover'));
+      expect(screen.getByTestId('stage-root').getAttribute('data-fullscreen')).toBe('false');
+
+      // 4. Pass 1-3 visual fixes: StageViewBar z-40 paints popovers cleanly above floating z-20 buttons,
+      //    dark paper applies filter to inner SVG (no white halo on outer box),
+      //    tablet portrait gets tablet-sidebar-toggle, and compact Ferramentas auto-closes on StaffDock open
+      expect(screen.getByTestId('stage-top-bar').className).toContain('z-40');
+      fireEvent.click(screen.getByTestId('stage-page-layout-btn'));
+      fireEvent.click(screen.getByTestId('stage-paper-theme-dark'));
+      const darkPage = screen.getAllByTestId('sheet-page')[0];
+      expect(darkPage.className).not.toContain('invert(');
+      expect(darkPage.querySelector('svg')?.getAttribute('class') ?? '').toContain('invert(');
+      // Reset back to white paper
+      fireEvent.click(screen.getByTestId('stage-paper-theme-white'));
+
+      // Return to Editor on 850x390 landscape phone: open Ferramentas -> open StaffDock -> Ferramentas auto-collapses!
+      Object.defineProperty(window, 'innerWidth', { value: 850, configurable: true });
+      Object.defineProperty(window, 'innerHeight', { value: 390, configurable: true });
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+        useCifraStore.getState().toggleFocusMode();
+      });
+      const toolsBtn = screen.getByTestId('mobile-tools-toggle');
+      fireEvent.click(toolsBtn);
+      expect(toolsBtn.getAttribute('aria-expanded')).toBe('true');
+      fireEvent.click(screen.getByTestId('staff-toolbar-btn'));
+      expect(toolsBtn.getAttribute('aria-expanded')).toBe('false');
+      fireEvent.click(screen.getByTestId('staff-close-btn'));
+
+      // Tablet portrait (768x1024): tablet-sidebar-toggle is present & toggles sidebarOpen
+      Object.defineProperty(window, 'innerWidth', { value: 768, configurable: true });
+      Object.defineProperty(window, 'innerHeight', { value: 1024, configurable: true });
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      const tabletSidebarBtn = screen.getByTestId('tablet-sidebar-toggle');
+      expect(useCifraStore.getState().sidebarOpen).toBe(true);
+      fireEvent.click(tabletSidebarBtn);
+      expect(useCifraStore.getState().sidebarOpen).toBe(false);
+      fireEvent.click(tabletSidebarBtn);
+      expect(useCifraStore.getState().sidebarOpen).toBe(true);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: origW, configurable: true });
+      Object.defineProperty(window, 'innerHeight', { value: origH, configurable: true });
     }
   });
 });

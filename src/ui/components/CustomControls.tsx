@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
+import { useViewportClamp } from '../hooks/useViewportClamp';
 
 function normalizeSearch(raw: string): string {
   return (raw || '')
@@ -76,7 +77,9 @@ export const AppSelect: React.FC<AppSelectProps> = ({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const listboxRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  useViewportClamp(listboxRef, open);
 
   useEffect(() => {
     if (!open) {
@@ -197,6 +200,7 @@ export const AppSelect: React.FC<AppSelectProps> = ({
 
       {open && (
         <div
+          ref={listboxRef}
           role="listbox"
           aria-label={ariaLabel}
           className={`absolute z-50 ${menuWidthClass} max-w-[calc(100vw-24px)] ${

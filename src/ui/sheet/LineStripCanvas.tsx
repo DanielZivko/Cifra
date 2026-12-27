@@ -1000,17 +1000,23 @@ export const LineStripCanvas: React.FC<LineStripCanvasProps> = React.memo(({
             ref={stripPaperRef}
             data-testid="sheet-page"
             data-paper-theme={stagePaperTheme}
-            className={`relative h-full w-full rounded-[6px] bg-white shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden transition-[filter] duration-200 ${
+            className={`relative h-full w-full rounded-[6px] ${
               stagePaperTheme === 'dark'
-                ? '[filter:invert(0.91)_hue-rotate(180deg)_contrast(1.06)]'
+                ? 'bg-[#171717] ring-1 ring-white/10'
                 : stagePaperTheme === 'warm'
-                  ? '[filter:sepia(0.22)_brightness(0.96)_contrast(1.02)]'
-                  : ''
-            }`}
+                  ? 'bg-[#f4efe2]'
+                  : 'bg-white'
+            } shadow-[0_12px_36px_rgba(0,0,0,0.45)] overflow-hidden`}
           >
             <svg
               viewBox={`0 0 ${page.width} ${page.height}`}
-              className="h-full w-full block select-none"
+              className={`h-full w-full block select-none transition-[filter] duration-200 ${
+                stagePaperTheme === 'dark'
+                  ? '[filter:invert(0.91)_hue-rotate(180deg)_contrast(1.06)]'
+                  : stagePaperTheme === 'warm'
+                    ? '[filter:sepia(0.22)_brightness(0.96)_contrast(1.02)]'
+                    : ''
+              }`}
               xmlns="http://www.w3.org/2000/svg"
             >
               <g pointerEvents="none">
