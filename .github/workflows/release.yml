@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (ex: v1.0.1)'
+        description: 'Release tag (ex: v1.5.4)'
         required: false
-        default: 'v1.0.1'
+        default: 'v1.5.4'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -21,8 +25,8 @@ env:
   VITE_GOOGLE_ANDROID_CLIENT_ID: ${{ secrets.VITE_GOOGLE_ANDROID_CLIENT_ID }}
 
 jobs:
-  build-macos:
-    name: Build macOS (.app / .zip)
+  build-apple:
+    name: Build macOS (.zip) & iOS (.ipa)
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -43,7 +47,7 @@ jobs:
           curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" -o "$HOME/.local/share/youtube-mp3/yt-dlp"
           chmod +x "$HOME/.local/share/youtube-mp3/yt-dlp"
 
-      - name: Build Cifra.app
+      - name: Build Cifra.app (macOS)
         env:
           CIFRA_SKIP_INSTALL: '1'
         run: bash scripts/build-macos-app.sh
@@ -53,11 +57,29 @@ jobs:
           mkdir -p release-assets
           ditto -c -k --sequesterRsrc --keepParent build-macos/Cifra.app release-assets/Cifra-macOS.zip
 
-      - name: Upload macOS artifact
+      - name: Sync Capacitor iOS (reusing built dist/)
+        run: npx cap sync ios
+
+      - name: Build unsigned iOS .ipa
+        run: |
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath ios/build \
+            build
+          mkdir -p ios/ipa/Payload release-assets
+          cp -R ios/build/Build/Products/Release-iphoneos/App.app ios/ipa/Payload/Cifra.app
+          cd ios/ipa && zip -qry ../../release-assets/Cifra-iOS.ipa Payload
+
+      - name: Upload Apple artifacts (macOS & iOS)
         uses: actions/upload-artifact@v4
         with:
-          name: macos-build
-          path: release-assets/Cifra-macOS.zip
+          name: apple-build
+          path: release-assets/*
 
   build-windows:
     name: Build Windows (Tauri .exe / .msi)
@@ -130,7 +152,7 @@ jobs:
             mkdir -p "$HOME/.android"
             printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
           fi
-          
+
       - name: Build Android APK
         run: |
           cd android
@@ -146,49 +168,9 @@ jobs:
           name: android-build
           path: release-assets/Cifra-Android.apk
 
-  build-ios:
-    name: Build iOS (Capacitor SPM .ipa)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: Install dependencies & sync Capacitor iOS
-        run: |
-          npm ci
-          npm run build
-          npx cap sync ios
-
-      - name: Build unsigned iOS .ipa
-        run: |
-          xcodebuild \
-            -project ios/App/App.xcodeproj \
-            -scheme App \
-            -configuration Release \
-            -sdk iphoneos \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            -derivedDataPath ios/build \
-            build
-          mkdir -p ios/ipa/Payload release-assets
-          cp -R ios/build/Build/Products/Release-iphoneos/App.app ios/ipa/Payload/Cifra.app
-          cd ios/ipa && zip -qry ../../release-assets/Cifra-iOS.ipa Payload
-
-      - name: Upload iOS artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-build
-          path: release-assets/Cifra-iOS.ipa
-
   release:
     name: Publish GitHub Release
-    needs: [build-macos, build-windows, build-android, build-ios]
+    needs: [build-apple, build-windows, build-android]
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform builds
