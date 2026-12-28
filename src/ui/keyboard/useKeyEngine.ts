@@ -30,7 +30,12 @@ const VOLTA_CODE_MAP: Record<string, 1 | 2 | 3 | 4 | 5 | 6> = {
   Numpad6: 6,
 };
 
-const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+const PLAYBACK_RATE_STEP = 0.05;
+
+function stepPlaybackRate(current: number, delta: number): number {
+  const next = Math.round((current + delta) * 20) / 20;
+  return Number(Math.max(0.25, Math.min(2.0, next)).toFixed(2));
+}
 
 function isInputFocused(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -280,7 +285,14 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
             store.closeStaffEdit();
           }
         } else if (store.rhythmEdit) {
-          store.closeRhythmEdit();
+          if (
+            store.rhythmEdit.selectedEventIndex !== null ||
+            store.rhythmEdit.selection !== null
+          ) {
+            store.clearRhythmSelection();
+          } else {
+            store.closeRhythmEdit();
+          }
         } else if (store.pickingAnchor) {
           store.setPickingAnchor(false);
         } else if (store.ghostSectionPaste) {
@@ -438,43 +450,89 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         }
       }
 
-      // When editing tablature rhythmic notation, ↑/↓ moves above/below, ←/→ switches measure while keeping menu open,
-      // Backspace pops last figure, Delete removes it
-      if (store.rhythmEdit && !mod && !e.altKey) {
-        if (e.key === 'ArrowUp') {
+      // MODO ESCRITA RÍTMICA (RhythmDock — MuseScore / StaffDock-inspired fast entry & in-place editing!)
+      if (store.rhythmEdit && !e.altKey) {
+        // Ctrl/Cmd + A selects all rhythmic figures in the active block (and contiguous bars on 2nd press)
+        if (mod && e.code === 'KeyA') {
           e.preventDefault();
-          store.setRhythmPosition('above');
+          store.selectAllRhythmEvents();
           return;
         }
-        if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          store.setRhythmPosition('below');
-          return;
-        }
-        if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          store.stepRhythmCell(-1);
-          return;
-        }
-        if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          store.stepRhythmCell(1);
-          return;
-        }
-        if (e.key === 'Backspace') {
-          e.preventDefault();
-          store.backspaceRhythmEvent();
-          return;
-        }
-        if (e.key === 'Delete') {
-          e.preventDefault();
-          store.deleteRhythmAnnotation();
-          return;
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          store.closeRhythmEdit();
-          return;
+        // Let Ctrl/Cmd shortcuts (Undo/Redo, Ctrl+R close, Ctrl+T inline text, etc.) fall through cleanly
+        if (!mod) {
+          const RHYTHM_DUR_MAP: Record<string, RhythmDuration> = {
+            Digit1: 'whole',
+            Digit2: 'half',
+            Digit3: 'quarter',
+            Digit4: 'eighth',
+            Digit5: 'sixteenth',
+            Numpad1: 'whole',
+            Numpad2: 'half',
+            Numpad3: 'quarter',
+            Numpad4: 'eighth',
+            Numpad5: 'sixteenth',
+          };
+          if (RHYTHM_DUR_MAP[e.code]) {
+            e.preventDefault();
+            store.inputRhythmFigure(RHYTHM_DUR_MAP[e.code], { insertBefore: e.shiftKey });
+            return;
+          }
+          if (e.key === '.') {
+            e.preventDefault();
+            store.toggleSelectedRhythmDot();
+            return;
+          }
+          if (e.code === 'KeyT') {
+            e.preventDefault();
+            store.toggleSelectedRhythmTie();
+            return;
+          }
+          if (e.code === 'Digit0' || e.code === 'Numpad0' || e.code === 'KeyR') {
+            e.preventDefault();
+            store.toggleSelectedRhythmRest();
+            return;
+          }
+          if (e.code === 'KeyI') {
+            e.preventDefault();
+            store.toggleRhythmInsertMode();
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            store.setRhythmPosition('above');
+            return;
+          }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            store.setRhythmPosition('below');
+            return;
+          }
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            store.stepRhythmCursor(-1, e.shiftKey);
+            return;
+          }
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            store.stepRhythmCursor(1, e.shiftKey);
+            return;
+          }
+          if (e.key === 'Backspace') {
+            e.preventDefault();
+            store.backspaceRhythmEvent();
+            return;
+          }
+          if (e.key === 'Delete') {
+            e.preventDefault();
+            if (e.shiftKey) store.deleteRhythmAnnotation();
+            else store.backspaceRhythmEvent();
+            return;
+          }
+          // Block printable keys from accidentally mutating chords while RhythmDock is open
+          if (e.key.length === 1) {
+            e.preventDefault();
+            return;
+          }
         }
       }
 
@@ -540,8 +598,7 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         }
         if (e.key === '[') {
           e.preventDefault();
-          const idx = PLAYBACK_RATES.indexOf(store.audioRuntime.playbackRate);
-          const nextRate = PLAYBACK_RATES[Math.max(0, (idx === -1 ? 3 : idx) - 1)];
+          const nextRate = stepPlaybackRate(store.audioRuntime.playbackRate, -PLAYBACK_RATE_STEP);
           audioController?.setPlaybackRate(nextRate);
           store.updateAudioRuntime({ playbackRate: nextRate });
           store.showToast(`Velocidade: ${nextRate}x`);
@@ -549,8 +606,7 @@ export function useKeyEngine(audioController: CifraAudioController | null): void
         }
         if (e.key === ']') {
           e.preventDefault();
-          const idx = PLAYBACK_RATES.indexOf(store.audioRuntime.playbackRate);
-          const nextRate = PLAYBACK_RATES[Math.min(PLAYBACK_RATES.length - 1, (idx === -1 ? 3 : idx) + 1)];
+          const nextRate = stepPlaybackRate(store.audioRuntime.playbackRate, PLAYBACK_RATE_STEP);
           audioController?.setPlaybackRate(nextRate);
           store.updateAudioRuntime({ playbackRate: nextRate });
           store.showToast(`Velocidade: ${nextRate}x`);

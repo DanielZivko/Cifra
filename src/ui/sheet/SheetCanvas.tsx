@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Sparkles, X } from 'lucide-react';
-import { resolveStaffSelection, useCifraStore } from '../../store/useCifraStore';
+import {
+  resolveRhythmSelection,
+  resolveStaffSelection,
+  useCifraStore,
+} from '../../store/useCifraStore';
 import { useSettingsStore } from '../../store/useSettingsStore';
 import {
   buildHighlighterStrokePath,
@@ -13,6 +17,7 @@ import {
 import { measureCapacityInQuarterBeats } from '../../core/render/rhythmRenderer';
 import {
   computeFullPageMeasureCapacity,
+  computeTrimmedPageHeight,
   layoutSongScene,
 } from '../../core/render/layoutEngine';
 import { transposeSongForView } from '../../core/chord/chordEngine';
@@ -392,6 +397,8 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = React.memo(({
   const rhythmEdit = useCifraStore((s) => s.rhythmEdit);
   const startRhythmEdit = useCifraStore((s) => s.startRhythmEdit);
   const retargetRhythmEdit = useCifraStore((s) => s.retargetRhythmEdit);
+  const selectRhythmEvent = useCifraStore((s) => s.selectRhythmEvent);
+  const selectAllRhythmEvents = useCifraStore((s) => s.selectAllRhythmEvents);
   const staffEdit = useCifraStore((s) => s.staffEdit);
   const startStaffEdit = useCifraStore((s) => s.startStaffEdit);
   const selectStaffEvent = useCifraStore((s) => s.selectStaffEvent);
@@ -433,6 +440,28 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = React.memo(({
     [resolvedStaffSel],
   );
 
+  const resolvedRhythmSel = useMemo(
+    () => resolveRhythmSelection(song, rhythmEdit),
+    [song, rhythmEdit],
+  );
+  const selectedRhythmEventKeys = useMemo(
+    () =>
+      new Set(
+        resolvedRhythmSel.kind === 'events'
+          ? resolvedRhythmSel.events.map(
+              (e) => `${e.measureIndex}:${e.rhythmId}:${e.eventIndex}`,
+            )
+          : [],
+      ),
+    [resolvedRhythmSel],
+  );
+
+  const rhythmDragRef = useRef<{
+    anchorMeasure: number;
+    anchorRhythmId: string;
+    anchorEventIndex: number;
+  } | null>(null);
+
   const staffDragRef = useRef<{
     mode: 'event' | 'measure';
     anchorMeasure: number;
@@ -440,14 +469,15 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = React.memo(({
   } | null>(null);
 
   useEffect(() => {
-    const clearStaffDrag = () => {
+    const clearMusicalDrags = () => {
       staffDragRef.current = null;
+      rhythmDragRef.current = null;
     };
-    window.addEventListener('pointerup', clearStaffDrag);
-    window.addEventListener('pointercancel', clearStaffDrag);
+    window.addEventListener('pointerup', clearMusicalDrags);
+    window.addEventListener('pointercancel', clearMusicalDrags);
     return () => {
-      window.removeEventListener('pointerup', clearStaffDrag);
-      window.removeEventListener('pointercancel', clearStaffDrag);
+      window.removeEventListener('pointerup', clearMusicalDrags);
+      window.removeEventListener('pointercancel', clearMusicalDrags);
     };
   }, []);
 
@@ -1295,28 +1325,10 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = React.memo(({
     }
 
     // In Visualization Mode (readOnly), trim unused bottom whitespace below the lowest musical content
-    // so short charts fill the screen instead of wasting space on empty paper!
-    const computeEffectiveHeight = (p: RenderPage): number => {
-      if (!readOnly || p.measureBoxes.length === 0) return p.height;
-      let maxBottomY = 0;
-      for (const mb of p.measureBoxes) {
-        maxBottomY = Math.max(maxBottomY, mb.y + mb.height);
-        for (const ab of mb.annotations) {
-          maxBottomY = Math.max(maxBottomY, ab.y + ab.height);
-        }
-        for (const rb of mb.rhythmBoxes ?? []) {
-          maxBottomY = Math.max(maxBottomY, rb.y + rb.height);
-        }
-        if (mb.navJumpBox) {
-          maxBottomY = Math.max(maxBottomY, mb.navJumpBox.y + mb.navJumpBox.height);
-        }
-      }
-      if (maxBottomY <= 0) return p.height;
-      const bottomPad = scene.pages.length > 1 ? 30 : 24;
-      return Math.min(p.height, Math.max(220, Math.ceil(maxBottomY + bottomPad)));
-    };
-
-    const effectivePageHeight = computeEffectiveHeight(page);
+    // using the exact same shared helper as PDF export so screen and PDF match 1:1!
+    const effectivePageHeight = readOnly
+      ? computeTrimmedPageHeight(page, scene.pages.length)
+      : page.height;
     const basePageWidthPx = 840;
     const scaledPageWidthPx = Math.round(basePageWidthPx * sheetZoom);
 
@@ -1883,37 +1895,167 @@ export const SheetCanvas: React.FC<SheetCanvasProps> = React.memo(({
                       );
                     })}
 
-                  {/* Clickable tablature rhythmic annotations (disabled during Anchor Picking) */}
+                  {/* Interactive tablature rhythmic annotations: click any figure to edit in-place, Shift+click/drag for multi-select, click background to append at end */}
                   {!linearView &&
                     !pickingAnchor &&
                     (mbox.rhythmBoxes ?? []).map((rbox) => {
                       const isSelectedRhythm =
                         rhythmEdit?.rhythmId === rbox.rhythmId &&
                         rhythmEdit.measureIndex === rbox.measureIndex;
+                      const showAppendCaret =
+                        isSelectedRhythm &&
+                        rhythmEdit?.selectedEventIndex === null &&
+                        !rhythmEdit?.selection;
                       return (
-                        <g
-                          key={rbox.rhythmId}
-                          data-testid={`rhythm-hit-${rbox.measureIndex}`}
-                          className="cursor-pointer"
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            startRhythmEdit(rbox.measureIndex, rbox.rhythmId);
-                          }}
-                        >
-                          <title>
-                            Escrita rítmica · Clique para editar · ↑/↓ mover acima/abaixo · Backspace/Del apagar
-                          </title>
+                        <g key={rbox.rhythmId}>
+                          {/* Block background target: click = focus & append at end; double-click = select all figures in this block */}
                           <rect
+                            data-testid={`rhythm-hit-${rbox.measureIndex}`}
                             x={rbox.x}
                             y={rbox.y}
-                            width={rbox.width}
+                            width={Math.max(rbox.width, rbox.nextCaretX - rbox.x + 8)}
                             height={rbox.height}
                             rx={2.5}
-                            fill={isSelectedRhythm ? 'rgba(245, 158, 11, 0.20)' : 'transparent'}
-                            stroke={isSelectedRhythm ? '#d97706' : 'transparent'}
-                            strokeWidth={1.1}
-                            className="hover:fill-amber-400/20"
-                          />
+                            fill={isSelectedRhythm ? 'rgba(245, 158, 11, 0.09)' : 'transparent'}
+                            stroke={isSelectedRhythm ? 'rgba(217, 119, 6, 0.55)' : 'transparent'}
+                            strokeWidth={0.95}
+                            className="cursor-pointer hover:fill-amber-400/15"
+                            onPointerDown={(e) => {
+                              if (e.button !== 0) return;
+                              e.stopPropagation();
+                              e.preventDefault();
+                              if (rhythmEdit) {
+                                selectRhythmEvent(rbox.measureIndex, rbox.rhythmId, null, false);
+                              } else {
+                                startRhythmEdit(rbox.measureIndex, rbox.rhythmId, undefined, null);
+                              }
+                            }}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              if (!rhythmEdit || rhythmEdit.rhythmId !== rbox.rhythmId) {
+                                startRhythmEdit(rbox.measureIndex, rbox.rhythmId, undefined, 0);
+                              }
+                              selectAllRhythmEvents();
+                            }}
+                          >
+                            <title>
+                              Escrita rítmica · Clique numa figura para editar · Clique no espaço vazio para continuar ao fim · Duplo clique seleciona tudo
+                            </title>
+                          </rect>
+
+                          {/* Individual rhythmic figure hit targets (mirroring Ossia staff interaction!) */}
+                          {rbox.events.map((evBox) => {
+                            const isSelectedEv = selectedRhythmEventKeys.has(
+                              `${rbox.measureIndex}:${rbox.rhythmId}:${evBox.eventIndex}`,
+                            );
+                            const showInsertBeforeCaret =
+                              isSelectedRhythm &&
+                              rhythmEdit?.insertMode &&
+                              !rhythmEdit?.selection &&
+                              rhythmEdit.selectedEventIndex === evBox.eventIndex;
+                            return (
+                              <g key={evBox.eventId}>
+                                <rect
+                                  data-testid={`rhythm-event-${rbox.measureIndex}-${evBox.eventIndex}`}
+                                  data-rhythm-id={rbox.rhythmId}
+                                  data-selected={isSelectedEv ? 'true' : 'false'}
+                                  x={evBox.x}
+                                  y={evBox.y}
+                                  width={evBox.width}
+                                  height={evBox.height}
+                                  rx={2.5}
+                                  fill={
+                                    isSelectedEv
+                                      ? showInsertBeforeCaret
+                                        ? 'rgba(245, 158, 11, 0.14)'
+                                        : 'rgba(245, 158, 11, 0.30)'
+                                      : 'transparent'
+                                  }
+                                  stroke={isSelectedEv ? '#d97706' : 'transparent'}
+                                  strokeWidth={isSelectedEv ? 1.15 : 0}
+                                  className="cursor-pointer hover:fill-amber-400/20"
+                                  onPointerDown={(e) => {
+                                    if (e.button !== 0) return;
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    if (e.shiftKey) {
+                                      selectRhythmEvent(
+                                        rbox.measureIndex,
+                                        rbox.rhythmId,
+                                        evBox.eventIndex,
+                                        true,
+                                      );
+                                      return;
+                                    }
+                                    if (rhythmEdit) {
+                                      selectRhythmEvent(
+                                        rbox.measureIndex,
+                                        rbox.rhythmId,
+                                        evBox.eventIndex,
+                                        false,
+                                      );
+                                    } else {
+                                      startRhythmEdit(
+                                        rbox.measureIndex,
+                                        rbox.rhythmId,
+                                        undefined,
+                                        evBox.eventIndex,
+                                      );
+                                    }
+                                    rhythmDragRef.current = {
+                                      anchorMeasure: rbox.measureIndex,
+                                      anchorRhythmId: rbox.rhythmId,
+                                      anchorEventIndex: evBox.eventIndex,
+                                    };
+                                  }}
+                                  onPointerEnter={() => {
+                                    const drag = rhythmDragRef.current;
+                                    if (!drag) return;
+                                    if (
+                                      drag.anchorMeasure !== rbox.measureIndex ||
+                                      drag.anchorRhythmId !== rbox.rhythmId ||
+                                      drag.anchorEventIndex !== evBox.eventIndex
+                                    ) {
+                                      selectRhythmEvent(
+                                        rbox.measureIndex,
+                                        rbox.rhythmId,
+                                        evBox.eventIndex,
+                                        true,
+                                      );
+                                    }
+                                  }}
+                                />
+                                {showInsertBeforeCaret && (
+                                  <rect
+                                    pointerEvents="none"
+                                    data-testid="rhythm-insert-before-caret"
+                                    x={evBox.x - 1.2}
+                                    y={evBox.y}
+                                    width={2.2}
+                                    height={evBox.height}
+                                    rx={1}
+                                    fill="#d97706"
+                                    className="cifra-caret"
+                                  />
+                                )}
+                              </g>
+                            );
+                          })}
+
+                          {/* Live blinking amber insertion caret when appending at end of the active rhythm block */}
+                          {showAppendCaret && (
+                            <rect
+                              pointerEvents="none"
+                              data-testid="rhythm-append-caret"
+                              x={rbox.nextCaretX - 1.1}
+                              y={rbox.y}
+                              width={2.2}
+                              height={rbox.height}
+                              rx={1}
+                              fill="#d97706"
+                              className="cifra-caret"
+                            />
+                          )}
                         </g>
                       );
                     })}

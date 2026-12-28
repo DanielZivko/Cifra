@@ -4,7 +4,7 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { useCifraStore } from './store/useCifraStore';
 import { useSettingsStore } from './store/useSettingsStore';
-import { cifraDb, flushPendingDbWrites } from './store/db';
+import { cifraDb, flushPendingDbWrites, recordAudioPlayedAt } from './store/db';
 import type { IrealPlaylistInput } from './core/library/libraryUtils';
 import { isNativeMacApp } from './platform/tauriBridge';
 import { useScreenWakeLock } from './platform/screenWakeLock';
@@ -21,6 +21,7 @@ import { Sidebar } from './ui/components/Sidebar';
 import { Toolbar } from './ui/components/Toolbar';
 import { Inspector } from './ui/components/Inspector';
 import { PlayerDock } from './ui/components/PlayerDock';
+import { RhythmDock } from './ui/components/RhythmDock';
 import { StaffDock } from './ui/components/StaffDock';
 import { StageViewBar } from './ui/components/StageViewBar';
 import { StageMiniPlayer } from './ui/components/StageMiniPlayer';
@@ -70,6 +71,7 @@ export const App: React.FC = () => {
   const songs = useCifraStore((s) => s.songs);
   const setlists = useCifraStore((s) => s.setlists);
   const audioIsPlaying = useCifraStore((s) => s.audioRuntime.isPlaying);
+  const audioBackend = useCifraStore((s) => s.audioRuntime.backend);
   const activeStageZoom = stagePageLayout === 'line' ? stageLineZoom : stageZoom;
   const sidebarOpen = useCifraStore((s) => s.sidebarOpen);
   const sidebarExpanded = useCifraStore((s) => s.sidebarExpanded);
@@ -77,6 +79,9 @@ export const App: React.FC = () => {
   const toastMessage = useCifraStore((s) => s.toastMessage);
 
   const audioRef = useRef<CifraAudioController | null>(null);
+  const attachYouTubeContainer = useCallback((el: HTMLDivElement | null) => {
+    audioRef.current?.attachYouTubeContainer(el);
+  }, []);
   const dragDepthRef = useRef(0);
   const stageGestureRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const suppressStageClickUntilRef = useRef<number>(0);
@@ -247,7 +252,11 @@ export const App: React.FC = () => {
         return;
       }
       if (st.rhythmEdit) {
-        st.closeRhythmEdit();
+        if (st.rhythmEdit.selectedEventIndex !== null || st.rhythmEdit.selection !== null) {
+          st.clearRhythmSelection();
+        } else {
+          st.closeRhythmEdit();
+        }
         return;
       }
       if (ui.mobilePlayerOpen) {
@@ -287,6 +296,9 @@ export const App: React.FC = () => {
       onPlayStateChange: (isPlaying) => {
         const st = useCifraStore.getState();
         st.updateAudioRuntime({ isPlaying });
+        if (isPlaying) {
+          recordAudioPlayedAt(st.activeSongId);
+        }
         if (isPlaying && audioRef.current) {
           const nowMs = audioRef.current.getCurrentTimeMs();
           st.updateAudioRuntime({ currentTimeMs: nowMs });
@@ -298,6 +310,9 @@ export const App: React.FC = () => {
       },
       onError: (error) => {
         useCifraStore.getState().updateAudioRuntime({ error, isPlaying: false });
+      },
+      onBackendChange: (backend) => {
+        useCifraStore.getState().updateAudioRuntime({ backend });
       },
     });
     audioRef.current.setVolume(useSettingsStore.getState().audioVolume);
@@ -396,10 +411,13 @@ export const App: React.FC = () => {
   // Keep saved song audio loaded across BOTH Visualization Mode & Editor Mode
   useSongAudioLoader(audioRef.current);
 
-  // Automatic real-time audio pitch transposition in Visualization Mode matching the visual key!
+  // Automatic real-time audio pitch transposition in Visualization Mode matching the visual key
+  // (only for local/decoded Web Audio files — YouTube IFrame audio always stays at original pitch!)
   useEffect(() => {
-    audioRef.current?.setPitchSemitones(focusMode ? stageTransposeSemitones : 0);
-  }, [focusMode, stageTransposeSemitones]);
+    const effectivePitch =
+      focusMode && audioBackend === 'local' ? stageTransposeSemitones : 0;
+    audioRef.current?.setPitchSemitones(effectivePitch);
+  }, [focusMode, audioBackend, stageTransposeSemitones]);
 
   // Keep master playback volume synced with persisted user setting across Editor & Visualization modes
   useEffect(() => {
@@ -605,10 +623,32 @@ export const App: React.FC = () => {
     setStageSidebarOpen((v) => !v);
   }, []);
 
+  // Persistent subtle YouTube IFrame audio host (mounted ONCE across Editor & Visualization modes
+  // so toggling modes or fullscreen never interrupts YouTube playback).
+  // Kept at 200x112 so YouTube ABR selects lowest quality (144p/240p) for fast startup, and
+  // positioned off-viewport (-9999px) so cross-origin GPU video compositor surfaces never paint
+  // over any part of the UI.
+  const youtubeAudioHost = (
+    <div
+      ref={attachYouTubeContainer}
+      data-testid="youtube-audio-host"
+      aria-hidden="true"
+      style={{
+        position: 'fixed',
+        left: -9999,
+        top: -9999,
+        width: 200,
+        height: 112,
+        opacity: 0.001,
+        pointerEvents: 'none',
+        overflow: 'hidden',
+      }}
+    />
+  );
+
   // Read-Only Visualization / Stage Mode: top stage bar + fit-to-screen cropped chord sheet + toggleable left songs/setlists drawer + compact bottom mini player!
   // 1 tap/click on sheet toggles full-bleed distraction-free fullscreen; horizontal swipe changes songs!
-  if (focusMode) {
-    return (
+  const activeView = focusMode ? (
       <div
         data-testid="stage-root"
         data-fullscreen={stageFullscreen ? 'true' : 'false'}
@@ -838,10 +878,7 @@ export const App: React.FC = () => {
           </div>
         )}
       </div>
-    );
-  }
-
-  return (
+    ) : (
     <div className="flex h-[100dvh] w-screen flex-col gap-2 sm:gap-3 bg-[#545454] safe-area-screen overflow-hidden select-none">
       {/* Main 3-column workspace (desktop) / collapsible slide-over drawers (mobile/Android) */}
       <div className="flex min-h-0 flex-1 gap-3">
@@ -926,6 +963,9 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Tablature Rhythmic Notation Bottom Editor Dock */}
+      <RhythmDock />
+
       {/* Occasional Staff (Ossia) Bottom Editor Dock with 2-octave Virtual Piano */}
       <StaffDock />
 
@@ -1002,6 +1042,13 @@ export const App: React.FC = () => {
         </div>
       )}
     </div>
+  );
+
+  return (
+    <>
+      {youtubeAudioHost}
+      {activeView}
+    </>
   );
 };
 

@@ -11,10 +11,22 @@ import {
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import type { SongDocument } from '../model/types';
-import { layoutSongScene } from '../render/layoutEngine';
-import type { FontKey, RenderPage, RenderPrimitive } from '../render/sceneTypes';
+import { computeTrimmedPageHeight, layoutSongScene } from '../render/layoutEngine';
+import {
+  buildHighlighterStrokePath,
+  getFormHighlightSwatch,
+} from '../render/formHighlight';
+import type { FontKey, FormHighlightGroup, RenderPage, RenderPrimitive } from '../render/sceneTypes';
+import type { FormHighlightColor } from '../../store/useSettingsStore';
 import { Capacitor } from '@capacitor/core';
 import { invokeSaveExportFile, isNativeMacApp, isTauriDesktop } from '../../platform/tauriBridge';
+
+export interface ExportPdfOptions {
+  /** Optional Visualization Mode form highlighter color to render behind musical ink on white paper. */
+  formHighlightColor?: FormHighlightColor | null;
+  /** Optional category toggles matching Visualization Mode's form highlighter groups. */
+  formHighlightGroups?: Record<FormHighlightGroup, boolean>;
+}
 
 export interface FontBytesMap {
   chordBold: Uint8Array;
@@ -87,6 +99,8 @@ function drawPrimitivesIntoPdf(
   primitives: RenderPrimitive[],
   H: number,
   fonts: Record<FontKey, PDFFont>,
+  sourcePageWidth?: number,
+  sourcePageHeight?: number,
 ): void {
   for (const prim of primitives) {
     if (prim.type === 'scaleX') {
@@ -97,8 +111,16 @@ function drawPrimitivesIntoPdf(
       drawPrimitivesIntoPdf(pdfPage, prim.children, H, fonts);
       pdfPage.pushOperators(popGraphicsState());
     } else if (prim.type === 'rect') {
+      const isFullPageBg =
+        sourcePageWidth !== undefined &&
+        sourcePageHeight !== undefined &&
+        prim.x === 0 &&
+        prim.y === 0 &&
+        prim.width === sourcePageWidth &&
+        prim.height === sourcePageHeight;
+      const rectHeight = isFullPageBg ? H : prim.height;
       if (prim.rx && prim.rx > 0) {
-        const d = drawRoundedRectPath(prim.x, prim.y, prim.width, prim.height, prim.rx);
+        const d = drawRoundedRectPath(prim.x, prim.y, prim.width, rectHeight, prim.rx);
         pdfPage.drawSvgPath(d, {
           x: 0,
           y: H,
@@ -109,9 +131,9 @@ function drawPrimitivesIntoPdf(
       } else {
         pdfPage.drawRectangle({
           x: prim.x,
-          y: H - prim.y - prim.height,
+          y: H - prim.y - rectHeight,
           width: prim.width,
-          height: prim.height,
+          height: rectHeight,
           color: prim.fill ? parseHexColor(prim.fill) : undefined,
           borderColor: prim.stroke ? parseHexColor(prim.stroke) : undefined,
           borderWidth: prim.strokeWidth,
@@ -178,9 +200,10 @@ function drawPrimitivesIntoPdf(
         if (prim.align === 'center') drawX -= textWidth / 2;
         else if (prim.align === 'right') drawX -= textWidth;
       }
+      const effectiveY = prim.isPageFooter ? H - 10 : prim.y;
       pdfPage.drawText(safeText, {
         x: drawX,
-        y: H - prim.y,
+        y: H - effectiveY,
         size: prim.fontSize,
         font,
         color: parseHexColor(prim.color),
@@ -192,9 +215,65 @@ function drawPrimitivesIntoPdf(
 function renderPageIntoPdf(
   pdfPage: PDFPage,
   scenePage: RenderPage,
+  effectiveHeight: number,
   fonts: Record<FontKey, PDFFont>,
+  options?: ExportPdfOptions,
 ): void {
-  drawPrimitivesIntoPdf(pdfPage, scenePage.primitives, scenePage.height, fonts);
+  const swatch = options?.formHighlightColor
+    ? getFormHighlightSwatch(options.formHighlightColor)
+    : null;
+  const visibleHighlights =
+    swatch && scenePage.formHighlights && scenePage.formHighlights.length > 0
+      ? scenePage.formHighlights.filter((box) =>
+          options?.formHighlightGroups ? Boolean(options.formHighlightGroups[box.category]) : true,
+        )
+      : [];
+
+  if (visibleHighlights.length === 0) {
+    drawPrimitivesIntoPdf(
+      pdfPage,
+      scenePage.primitives,
+      effectiveHeight,
+      fonts,
+      scenePage.width,
+      scenePage.height,
+    );
+    return;
+  }
+
+  // Layer 1: Pure white paper background rect (always white for clean printing)
+  if (scenePage.primitives[0]) {
+    drawPrimitivesIntoPdf(
+      pdfPage,
+      [scenePage.primitives[0]],
+      effectiveHeight,
+      fonts,
+      scenePage.width,
+      scenePage.height,
+    );
+  }
+
+  // Layer 2: Organic chisel-tip form highlighter strokes BEHIND black musical ink
+  const highlightColor = parseHexColor(swatch!.fill);
+  for (const box of visibleHighlights) {
+    const d = buildHighlighterStrokePath(box);
+    pdfPage.drawSvgPath(d, {
+      x: 0,
+      y: effectiveHeight,
+      color: highlightColor,
+      opacity: swatch!.opacity,
+    });
+  }
+
+  // Layer 3: Razor-sharp black chords, barlines, repeat signs, nav symbols, header & footer
+  drawPrimitivesIntoPdf(
+    pdfPage,
+    scenePage.primitives.slice(1),
+    effectiveHeight,
+    fonts,
+    scenePage.width,
+    scenePage.height,
+  );
 }
 
 /**
@@ -204,6 +283,7 @@ function renderPageIntoPdf(
 export async function exportSongsToPdfBytes(
   songs: SongDocument[],
   customFontBytes?: FontBytesMap,
+  options?: ExportPdfOptions,
 ): Promise<Uint8Array> {
   const fontBytes = customFontBytes ?? (await loadBrowserFonts());
   const pdfDoc = await PDFDocument.create();
@@ -229,8 +309,9 @@ export async function exportSongsToPdfBytes(
   for (const song of songs) {
     const scene = layoutSongScene(song);
     for (const scenePage of scene.pages) {
-      const pdfPage = pdfDoc.addPage([scenePage.width, scenePage.height]);
-      renderPageIntoPdf(pdfPage, scenePage, embeddedFonts);
+      const effectiveHeight = computeTrimmedPageHeight(scenePage, scene.pages.length);
+      const pdfPage = pdfDoc.addPage([scenePage.width, effectiveHeight]);
+      renderPageIntoPdf(pdfPage, scenePage, effectiveHeight, embeddedFonts, options);
     }
   }
 

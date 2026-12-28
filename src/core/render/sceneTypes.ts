@@ -119,6 +119,8 @@ export interface RhythmHitBox {
   width: number;
   height: number;
   position: 'above' | 'below';
+  /** X coordinate where the next appended rhythmic figure will appear */
+  nextCaretX: number;
   events: RhythmEventHitBox[];
 }
 

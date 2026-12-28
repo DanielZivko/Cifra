@@ -246,6 +246,7 @@ export interface RenderedRhythmBox {
   firstEventX: number;
   firstEventTieY: number;
   firstEventIsRest: boolean;
+  nextCaretX: number;
   trailingTie?: TrailingRhythmTie;
   events: RhythmEventHitBox[];
 }
@@ -582,6 +583,14 @@ export function renderRhythmAnnotationPrimitives(
     };
   });
 
+  const nextCaretX =
+    totalBeats < totalSpanQ - 1e-4
+      ? Math.min(
+          startX + padLeft + usableW - 1,
+          startX + padLeft + (totalBeats / totalSpanQ) * usableW,
+        )
+      : Math.min(startX + maxWidth - 2, (xs[xs.length - 1] ?? startX + padLeft) + 8);
+
   return {
     x: boxX,
     y: yTop,
@@ -590,6 +599,7 @@ export function renderRhythmAnnotationPrimitives(
     firstEventX: xs[0] ?? startX + padLeft,
     firstEventTieY: tieBaseY,
     firstEventIsRest: Boolean(events[0]?.isRest),
+    nextCaretX,
     trailingTie,
     events: eventHitBoxes,
   };

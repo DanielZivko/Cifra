@@ -27,6 +27,39 @@ export const SIDEBAR_DEFAULT_WIDTH = 240;
 export const SIDEBAR_MIN_WIDTH = 190;
 export const SIDEBAR_MAX_WIDTH = 480;
 
+export const LOCAL_AUDIO_LIMIT_MIN_MB = 20;
+export const LOCAL_AUDIO_LIMIT_MAX_MB = 2048; // 2 GB
+export const DEFAULT_LOCAL_AUDIO_LIMIT_MB = 500;
+export const LOCAL_AUDIO_LIMIT_STOPS_MB = [
+  20, 30, 40, 50, 75, 100, 150, 200, 250, 300, 400, 500, 750, 1024, 1280, 1536, 1792, 2048,
+] as const;
+
+export function clampLocalAudioLimitMb(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_LOCAL_AUDIO_LIMIT_MB;
+  return Math.max(LOCAL_AUDIO_LIMIT_MIN_MB, Math.min(LOCAL_AUDIO_LIMIT_MAX_MB, Math.round(raw)));
+}
+
+export function localAudioLimitMbToStopIndex(mb: number): number {
+  const clamped = clampLocalAudioLimitMb(mb);
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < LOCAL_AUDIO_LIMIT_STOPS_MB.length; i += 1) {
+    const dist = Math.abs(LOCAL_AUDIO_LIMIT_STOPS_MB[i] - clamped);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+export function formatAudioLimitMb(mb: number): string {
+  const clamped = clampLocalAudioLimitMb(mb);
+  if (clamped < 1024) return `${clamped} MB`;
+  const gb = clamped / 1024;
+  return `${Number.isInteger(gb) ? gb : gb.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')} GB`;
+}
+
 export function clampSidebarWidth(raw: number): number {
   if (!Number.isFinite(raw)) return SIDEBAR_DEFAULT_WIDTH;
   const maxByViewport =
@@ -43,6 +76,8 @@ export interface UserSettingsData {
   syncAudioWithDrive: boolean;
   /** Opt-in: auto-download Drive-backed MP3s when opening a chart instead of waiting for Play (default: false) */
   autoDownloadDriveAudio: boolean;
+  /** Maximum local device storage reserved for audio files in MB (20 MB .. 2048 MB = 2 GB, default 500 MB) */
+  localAudioLimitMb: number;
   /** Visualization Mode highlighter color for form symbols (null = off) */
   formHighlightColor: FormHighlightColor | null;
   /** Toggleable form-symbol groups for Visualization Mode highlighter */
@@ -102,6 +137,7 @@ export const DEFAULT_USER_SETTINGS: UserSettingsData = {
   audioVolume: 1.0,
   syncAudioWithDrive: false,
   autoDownloadDriveAudio: false,
+  localAudioLimitMb: DEFAULT_LOCAL_AUDIO_LIMIT_MB,
   formHighlightColor: null,
   formHighlightGroups: { ...DEFAULT_FORM_HIGHLIGHT_GROUPS },
   stagePageLayout: 'all',
@@ -168,6 +204,10 @@ function loadPersistedSettings(): UserSettingsData {
           : 1.0,
       syncAudioWithDrive: Boolean(parsed.syncAudioWithDrive),
       autoDownloadDriveAudio: Boolean(parsed.autoDownloadDriveAudio),
+      localAudioLimitMb:
+        typeof parsed.localAudioLimitMb === 'number'
+          ? clampLocalAudioLimitMb(parsed.localAudioLimitMb)
+          : DEFAULT_LOCAL_AUDIO_LIMIT_MB,
       formHighlightColor: validColors.includes(parsed.formHighlightColor ?? null)
         ? (parsed.formHighlightColor ?? null)
         : null,
@@ -295,6 +335,7 @@ interface SettingsStoreState extends UserSettingsData {
   setAudioVolume: (volume: number) => void;
   setSyncAudioWithDrive: (enabled: boolean) => void;
   setAutoDownloadDriveAudio: (enabled: boolean) => void;
+  setLocalAudioLimitMb: (mb: number) => void;
   setFormHighlightColor: (color: FormHighlightColor | null) => void;
   toggleFormHighlightGroup: (group: FormHighlightGroup) => void;
   setStagePageLayout: (layout: StagePageLayout) => void;
@@ -343,6 +384,7 @@ function extractData(s: SettingsStoreState): UserSettingsData {
     audioVolume: s.audioVolume,
     syncAudioWithDrive: s.syncAudioWithDrive,
     autoDownloadDriveAudio: s.autoDownloadDriveAudio,
+    localAudioLimitMb: s.localAudioLimitMb,
     formHighlightColor: s.formHighlightColor,
     formHighlightGroups: s.formHighlightGroups,
     stagePageLayout: s.stagePageLayout,
@@ -398,6 +440,13 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
 
   setAutoDownloadDriveAudio: (enabled) => {
     set({ autoDownloadDriveAudio: enabled });
+    persistSettings(extractData(get()));
+  },
+
+  setLocalAudioLimitMb: (mb) => {
+    const clamped = clampLocalAudioLimitMb(mb);
+    if (clamped === get().localAudioLimitMb) return;
+    set({ localAudioLimitMb: clamped });
     persistSettings(extractData(get()));
   },
 

@@ -7,6 +7,7 @@ import { getDefaultStagePageLayout, useSettingsStore } from '../src/store/useSet
 import { useGoogleSyncStore } from '../src/sync/useGoogleSyncStore';
 import * as googleConfig from '../src/sync/googleConfig';
 import { createDemoLibrary } from '../src/core/model/defaults';
+import { getSongWrittenKey } from '../src/core/chord/chordEngine';
 import {
   buildSongSetlistMap,
   getLibrarySongIndex,
@@ -19,16 +20,149 @@ import {
 import { layoutSongScene } from '../src/core/render/layoutEngine';
 import { obfuscateIrealProgression } from '../src/core/import/irealObfuscate';
 import { Capacitor } from '@capacitor/core';
-import { triggerDownload } from '../src/core/pdf/pdfExporter';
-import { CifraAudioController } from '../src/audio/audioController';
+import * as pdfExporter from '../src/core/pdf/pdfExporter';
+const { triggerDownload } = pdfExporter;
+import { CifraAudioController, resetYouTubeApiForTests } from '../src/audio/audioController';
 import {
   ensureYouTubeMp3Cached,
   isYouTubeMp3DownloadSupported,
   resetYtCacheManagerForTests,
 } from '../src/audio/ytCacheManager';
 
+interface StubYTPlayerInstance {
+  videoId: string;
+  width?: number;
+  height?: number;
+  playerVars?: Record<string, number | string>;
+  currentTimeSec: number;
+  durationSec: number;
+  playerState: number;
+  playbackRate: number;
+  volume: number;
+  cueCalls: unknown[];
+  loadCalls: unknown[];
+  seekCalls: number[];
+  emitReady: (durationSec?: number) => void;
+  emitState: (state: number) => void;
+  emitError: (code: number) => void;
+}
+
+let createdStubYtPlayers: StubYTPlayerInstance[] = [];
+
+function installStubYouTubeApi(): void {
+  resetYouTubeApiForTests();
+  createdStubYtPlayers = [];
+  class StubYTPlayer implements StubYTPlayerInstance {
+    public videoId: string;
+    public width?: number;
+    public height?: number;
+    public playerVars?: Record<string, number | string>;
+    public currentTimeSec = 0;
+    public durationSec = 180;
+    public playerState = 5;
+    public playbackRate = 1;
+    public volume = 100;
+    public cueCalls: unknown[] = [];
+    public loadCalls: unknown[] = [];
+    public seekCalls: number[] = [];
+    private events: {
+      onReady?: (e: { target: StubYTPlayer }) => void;
+      onStateChange?: (e: { data: number; target: StubYTPlayer }) => void;
+      onError?: (e: { data: number }) => void;
+    };
+
+    constructor(
+      _el: HTMLElement | string,
+      opts: {
+        videoId: string;
+        width?: number;
+        height?: number;
+        playerVars?: Record<string, number | string>;
+        events?: {
+          onReady?: (e: { target: StubYTPlayer }) => void;
+          onStateChange?: (e: { data: number; target: StubYTPlayer }) => void;
+          onError?: (e: { data: number }) => void;
+        };
+      },
+    ) {
+      this.videoId = opts.videoId;
+      this.width = opts.width;
+      this.height = opts.height;
+      this.playerVars = opts.playerVars;
+      this.events = opts.events ?? {};
+      createdStubYtPlayers.push(this);
+    }
+    emitReady(durationSec = 180): void {
+      this.durationSec = durationSec;
+      this.events.onReady?.({ target: this });
+    }
+    emitState(state: number): void {
+      this.playerState = state;
+      this.events.onStateChange?.({ data: state, target: this });
+    }
+    emitError(code: number): void {
+      this.events.onError?.({ data: code });
+    }
+    playVideo(): void {
+      this.playerState = 1;
+    }
+    pauseVideo(): void {
+      this.playerState = 2;
+    }
+    stopVideo(): void {
+      this.playerState = 5;
+    }
+    seekTo(sec: number): void {
+      this.seekCalls.push(sec);
+      this.currentTimeSec = sec;
+    }
+    setPlaybackRate(rate: number): void {
+      this.playbackRate = rate;
+    }
+    setPlaybackQuality(): void {}
+    setVolume(vol: number): void {
+      this.volume = vol;
+    }
+    getCurrentTime(): number {
+      return this.currentTimeSec;
+    }
+    getDuration(): number {
+      return this.durationSec;
+    }
+    getPlayerState(): number {
+      return this.playerState;
+    }
+    loadVideoById(arg: string | { videoId: string }): void {
+      this.loadCalls.push(arg);
+      this.videoId = typeof arg === 'string' ? arg : arg.videoId;
+      this.currentTimeSec = 0;
+      this.playerState = 1;
+    }
+    cueVideoById(arg: string | { videoId: string }): void {
+      this.cueCalls.push(arg);
+      this.videoId = typeof arg === 'string' ? arg : arg.videoId;
+      this.currentTimeSec = 0;
+      this.playerState = 5;
+    }
+    destroy(): void {}
+  }
+
+  window.YT = {
+    Player: StubYTPlayer as unknown as NonNullable<Window['YT']>['Player'],
+    PlayerState: {
+      UNSTARTED: -1,
+      ENDED: 0,
+      PLAYING: 1,
+      PAUSED: 2,
+      BUFFERING: 3,
+      CUED: 5,
+    },
+  };
+}
+
 describe('Cifra App UI & KeyEngine integration', () => {
   beforeEach(() => {
+    installStubYouTubeApi();
     useSettingsStore.getState().resetSettingsForTests();
     const demo = createDemoLibrary();
     useCifraStore.setState({
@@ -61,6 +195,7 @@ describe('Cifra App UI & KeyEngine integration', () => {
       commandPaletteOpen: false,
       audioRuntime: {
         ...useCifraStore.getState().audioRuntime,
+        backend: 'none',
         isPlaying: false,
         currentTimeMs: 0,
         durationMs: 0,
@@ -324,7 +459,7 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(useCifraStore.getState().getActiveSong().dismissedSuggestionIds).toBeUndefined();
   });
 
-  it('opens playback speed slider popover snapping in 0.25x steps from 0.25x to 2x', () => {
+  it('opens playback speed slider popover snapping gradually in 0.05x steps (slider, +/- buttons, Ctrl+[ / ], and quick marks)', () => {
     render(<App />);
 
     const speedBtn = screen.getByLabelText('Velocidade de reprodução');
@@ -336,18 +471,34 @@ describe('Cifra App UI & KeyEngine integration', () => {
     const slider = screen.getByLabelText('Slider de velocidade') as HTMLInputElement;
     expect(slider.min).toBe('0.25');
     expect(slider.max).toBe('2');
-    expect(slider.step).toBe('0.25');
+    expect(slider.step).toBe('0.05');
 
-    // Drag to 1.75x and 0.25x (and verify non-multiple snaps to nearest 0.25)
-    fireEvent.change(slider, { target: { value: '1.75' } });
-    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(1.75);
-    expect(speedBtn.textContent).toBe('1.75x');
+    // Drag to fine 0.05x values (0.95x, 1.35x, and verify non-multiple snaps to nearest 0.05)
+    fireEvent.change(slider, { target: { value: '0.95' } });
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(0.95);
+    expect(speedBtn.textContent).toBe('0.95x');
 
-    fireEvent.change(slider, { target: { value: '0.25' } });
-    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(0.25);
-    expect(speedBtn.textContent).toBe('0.25x');
+    fireEvent.change(slider, { target: { value: '1.35' } });
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(1.35);
+    expect(speedBtn.textContent).toBe('1.35x');
 
-    // Click 2x detent directly
+    // Fine -0.05x and +0.05x buttons adjust smoothly by 0.05
+    const minusBtns = screen.getAllByLabelText('Diminuir velocidade em 0.05x');
+    const plusBtns = screen.getAllByLabelText('Aumentar velocidade em 0.05x');
+    fireEvent.click(minusBtns[0]);
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(1.3);
+    expect(speedBtn.textContent).toBe('1.3x');
+
+    fireEvent.click(plusBtns[0]);
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(1.35);
+
+    // Keyboard Ctrl+[ and Ctrl+] step gradually by 0.05x
+    fireEvent.keyDown(window, { key: '[', ctrlKey: true });
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(1.3);
+    fireEvent.keyDown(window, { key: ']', ctrlKey: true });
+    expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(1.35);
+
+    // Click 2x quick mark directly
     fireEvent.click(screen.getByTitle('2x'));
     expect(useCifraStore.getState().audioRuntime.playbackRate).toBe(2);
     expect(speedBtn.textContent).toBe('2x');
@@ -768,14 +919,14 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(useCifraStore.getState().focusMode).toBe(true);
   });
 
-  it('supports tablature rhythmic notation via Ctrl+R and 8-button toolbar popover (above/below inversion, rest conversion, backspace & delete)', () => {
+  it('supports tablature rhythmic notation via Ctrl+R and bottom RhythmDock with direct figure selection, in-place editing, insert mode, keyboard shortcuts & auto-flow', () => {
     render(<App />);
 
-    // Open rhythm menu with Ctrl+R
+    // Open RhythmDock with Ctrl+R
     fireEvent.keyDown(window, { key: 'r', code: 'KeyR', ctrlKey: true });
-    expect(screen.getByTestId('rhythm-popover')).toBeTruthy();
+    expect(screen.getByTestId('rhythm-dock')).toBeTruthy();
 
-    // Verify all 8 buttons exist inside the expanded menu
+    // Verify all 8 core figure & modifier buttons exist inside RhythmDock
     for (const id of [
       'rhythm-btn-whole',
       'rhythm-btn-half',
@@ -789,7 +940,7 @@ describe('Cifra App UI & KeyEngine integration', () => {
       expect(screen.getByTestId(id)).toBeTruthy();
     }
 
-    // Add 4 sixteenths + 1 quarter, convert the last quarter into an equivalent rest, and dot+tie test
+    // Add 4 sixteenths + 1 quarter, convert the last quarter into an equivalent rest
     fireEvent.click(screen.getByTestId('rhythm-btn-sixteenth'));
     fireEvent.click(screen.getByTestId('rhythm-btn-sixteenth'));
     fireEvent.click(screen.getByTestId('rhythm-btn-sixteenth'));
@@ -803,33 +954,70 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(rhy?.events.length).toBe(5);
     expect(rhy?.events[4]).toMatchObject({ duration: 'quarter', isRest: true });
 
+    // --- NEW WORKFLOW: click an earlier figure (index 1) and edit it IN-PLACE without restarting! ---
+    fireEvent.pointerDown(screen.getByTestId('rhythm-event-0-1'), { button: 0 });
+    expect(useCifraStore.getState().rhythmEdit?.selectedEventIndex).toBe(1);
+    expect(screen.getByTestId('rhythm-selection-badge').textContent).toContain('Editando fig. 2/5');
+
+    // Change figure #2 from sixteenth -> eighth in-place using keyboard key '4', and dot it with '.'
+    fireEvent.keyDown(window, { key: '4', code: 'Digit4' });
+    fireEvent.keyDown(window, { key: '.', code: 'Period' });
+    rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
+    expect(rhy?.events.length).toBe(5);
+    expect(rhy?.events[1]).toMatchObject({ duration: 'eighth', dotted: true });
+    // Earlier and later figures remain completely untouched!
+    expect(rhy?.events[0].duration).toBe('sixteenth');
+    expect(rhy?.events[4]).toMatchObject({ duration: 'quarter', isRest: true });
+
+    // Insert a missing quarter note BEFORE figure #2 using Insert Mode (toggle 'I' + press '3')
+    fireEvent.click(screen.getByTestId('rhythm-insert-mode-btn'));
+    expect(useCifraStore.getState().rhythmEdit?.insertMode).toBe(true);
+    expect(screen.getByTestId('rhythm-insert-before-caret')).toBeTruthy();
+    fireEvent.keyDown(window, { key: '3', code: 'Digit3' });
+    rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
+    expect(rhy?.events.length).toBe(6);
+    expect(rhy?.events[1].duration).toBe('quarter');
+    expect(rhy?.events[2]).toMatchObject({ duration: 'eighth', dotted: true });
+
+    // Delete ONLY the selected figure (now index 2) with Backspace -> leaves 5 figures intact!
+    fireEvent.keyDown(window, { key: 'Backspace' });
+    rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
+    expect(rhy?.events.length).toBe(5);
+    expect(rhy?.events[1].duration).toBe('quarter');
+
+    // First Esc clears figure selection back to live append caret; second Esc closes RhythmDock
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(useCifraStore.getState().rhythmEdit?.selectedEventIndex).toBeNull();
+    expect(screen.getByTestId('rhythm-dock')).toBeTruthy();
+    expect(screen.getByTestId('rhythm-append-caret')).toBeTruthy();
+
     // Move below measure using ArrowDown -> position flips to 'below'
     fireEvent.keyDown(window, { key: 'ArrowDown' });
     rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
     expect(rhy?.position).toBe('below');
 
-    // Backspace pops last event (the quarter rest), leaving 4 sixteenths
+    // Backspace at append caret pops last event (the quarter rest), leaving 4 figures
     fireEvent.keyDown(window, { key: 'Backspace' });
     rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
     expect(rhy?.events.length).toBe(4);
 
-    // Toggle dot & tie on the last sixteenth
+    // Toggle dot & tie on the last figure
     fireEvent.click(screen.getByTestId('rhythm-btn-dot'));
     fireEvent.click(screen.getByTestId('rhythm-btn-tie'));
     rhy = useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.[0];
     expect(rhy?.events[3]).toMatchObject({ duration: 'sixteenth', dotted: true, tieToNext: true });
 
-    // Close with Escape, then click rendered rhythm hitbox on sheet to re-select and delete with Delete key
+    // Close with Escape, then click rendered rhythm hitbox on sheet to re-open and delete whole bar with Shift+Delete
     fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByTestId('rhythm-popover')).toBeNull();
+    expect(screen.queryByTestId('rhythm-dock')).toBeNull();
 
-    fireEvent.pointerDown(screen.getByTestId('rhythm-hit-0'));
-    expect(screen.getByTestId('rhythm-popover')).toBeTruthy();
+    fireEvent.pointerDown(screen.getByTestId('rhythm-hit-0'), { button: 0 });
+    expect(screen.getByTestId('rhythm-dock')).toBeTruthy();
 
-    fireEvent.keyDown(window, { key: 'Delete' });
+    fireEvent.keyDown(window, { key: 'Delete', shiftKey: true });
     expect(useCifraStore.getState().getActiveSong().measures[0].rhythmAnnotations?.length ?? 0).toBe(0);
-    // Menu stays open after deleting so the user can keep writing rhythms!
-    expect(screen.getByTestId('rhythm-popover')).toBeTruthy();
+    // Dock stays open after deleting so the user can keep writing rhythms!
+    expect(screen.getByTestId('rhythm-dock')).toBeTruthy();
 
     // Auto-advance across measures by real rhythmic value (O Mar Serenou is 2/4 = 2 quarter beats per bar!)
     fireEvent.click(screen.getByTestId('rhythm-btn-quarter')); // bar 0: 1/2t
@@ -844,9 +1032,17 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(m1Rhy?.events[0].duration).toBe('quarter');
     expect(useCifraStore.getState().rhythmEdit?.measureIndex).toBe(1);
 
-    // Inserting another element (e.g. Ctrl+T inline text) automatically closes the rhythm menu
+    // ArrowLeft navigates figure-by-figure back across the barline into measure 0!
+    fireEvent.keyDown(window, { key: 'ArrowLeft' }); // bar 1 fig 0
+    expect(useCifraStore.getState().rhythmEdit?.measureIndex).toBe(1);
+    expect(useCifraStore.getState().rhythmEdit?.selectedEventIndex).toBe(0);
+    fireEvent.keyDown(window, { key: 'ArrowLeft' }); // bar 0 fig 2
+    expect(useCifraStore.getState().rhythmEdit?.measureIndex).toBe(0);
+    expect(useCifraStore.getState().rhythmEdit?.selectedEventIndex).toBe(2);
+
+    // Inserting another element (e.g. Ctrl+T inline text) automatically closes RhythmDock
     fireEvent.keyDown(window, { key: 't', code: 'KeyT', ctrlKey: true });
-    expect(screen.queryByTestId('rhythm-popover')).toBeNull();
+    expect(screen.queryByTestId('rhythm-dock')).toBeNull();
   });
 
   it('allows renaming setlists inline and picking playlist song keys via custom popover (no native select)', () => {
@@ -1324,21 +1520,14 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(screen.getByTestId(`setlist-song-pos-setlist_1-${id1}`).textContent).toBe('3');
   });
 
-  it('persists YouTube links immediately when switching songs mid-download, downloads in background, and never falls back to YouTube IFrame', async () => {
-    resetYtCacheManagerForTests();
-
-    const resolvers: Record<string, (val: Response) => void> = {};
-    const requestedVideoIds: string[] = [];
+  it('loads pasted YouTube links directly via subtle YouTube IFrame API (no yt-dlp), preserves links across song switches, reuses 1 iframe, and offers local fallback on embed errors', async () => {
+    const ytCacheDownloadUrls: string[] = [];
     const origFetch = globalThis.fetch;
 
-    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/api/yt-cache/download')) {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { videoId: string };
-        requestedVideoIds.push(body.videoId);
-        return new Promise<Response>((resolve) => {
-          resolvers[body.videoId] = resolve;
-        });
+        ytCacheDownloadUrls.push(url);
       }
       // oEmbed metadata stub
       return Promise.resolve(
@@ -1358,74 +1547,198 @@ describe('Cifra App UI & KeyEngine integration', () => {
         st.selectSong(st.songs[0].id, 'setlist_1');
       });
 
+      // Subtle persistent hidden YouTube host is mounted with 200x112 low-quality ABR footprint
+      const ytHost = screen.getByTestId('youtube-audio-host');
+      expect(ytHost.style.width).toBe('200px');
+      expect(ytHost.style.height).toBe('112px');
+      expect(ytHost.style.pointerEvents).toBe('none');
+
       const songAId = useCifraStore.getState().songs[0].id;
       const songBId = useCifraStore.getState().songs.find((s) => s.meta.title === 'Música B')!.id;
 
-      // Paste YouTube link #1 on Song A while download is pending
+      // Paste YouTube link #1 on Song A
       const urlInput = screen.getByPlaceholderText('Colar link YouTube ou Spotify...');
       fireEvent.change(urlInput, { target: { value: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' } });
       fireEvent.click(screen.getByRole('button', { name: 'Abrir' }));
 
-      // Link #1 is IMMEDIATELY saved on Song A even BEFORE the download resolves!
+      // Wait for IndexedDB check microtasks to finish and trigger loadYouTube
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
       expect(useCifraStore.getState().songs.find((s) => s.id === songAId)?.audio?.videoId).toBe(
         'dQw4w9WgXcQ',
       );
+      expect(ytCacheDownloadUrls).toHaveLength(0);
+      expect(createdStubYtPlayers).toHaveLength(1);
+      expect(createdStubYtPlayers[0].videoId).toBe('dQw4w9WgXcQ');
+      expect(createdStubYtPlayers[0].width).toBe(200);
+      expect(createdStubYtPlayers[0].height).toBe(112);
 
-      // Immediately switch to Song B while link #1 is STILL downloading!
+      act(() => {
+        createdStubYtPlayers[0].emitReady(212);
+      });
+      expect(useCifraStore.getState().audioRuntime.backend).toBe('youtube');
+      expect(useCifraStore.getState().audioRuntime.durationMs).toBe(212000);
+      expect(screen.getByTestId('yt-iframe-badge')).toBeTruthy();
+
+      // Switch to Song B and paste YouTube link #2 -> reuses the SAME YT.Player instance!
       act(() => {
         useCifraStore.getState().selectSong(songBId, 'setlist_1');
       });
-
-      // Paste YouTube link #2 on Song B
       fireEvent.change(screen.getByPlaceholderText('Colar link YouTube ou Spotify...'), {
         target: { value: 'https://www.youtube.com/watch?v=9bZkp7q19f0' },
       });
       fireEvent.click(screen.getByRole('button', { name: 'Abrir' }));
 
-      // BOTH songs have their own distinct YouTube links saved, and BOTH downloads started without canceling #1!
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      // Switching Song A (YouTube) -> Song B (no audio yet) cleanly unloads the iframe to free RAM,
+      // then pasting link #2 creates the player for Song B, and subsequent YT <-> YT song switches REUSE 1 iframe!
       expect(useCifraStore.getState().songs.find((s) => s.id === songAId)?.audio?.videoId).toBe(
         'dQw4w9WgXcQ',
       );
       expect(useCifraStore.getState().songs.find((s) => s.id === songBId)?.audio?.videoId).toBe(
         '9bZkp7q19f0',
       );
-      expect(requestedVideoIds).toContain('dQw4w9WgXcQ');
-      expect(requestedVideoIds).toContain('9bZkp7q19f0');
-      // Deduplicated: each videoId requested exactly once despite PlayerDock + useSongAudioLoader!
-      expect(requestedVideoIds.filter((id) => id === 'dQw4w9WgXcQ')).toHaveLength(1);
-      expect(requestedVideoIds.filter((id) => id === '9bZkp7q19f0')).toHaveLength(1);
-
-      // Resolve #1 successfully in background, and fail #2 -> verify NO YouTube IFrame script is ever injected!
-      await act(async () => {
-        resolvers['dQw4w9WgXcQ'](
-          new Response(
-            JSON.stringify({
-              ok: true,
-              cached: false,
-              audioUrl: '/api/yt-cache/file/dQw4w9WgXcQ.mp3',
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          ),
-        );
-        resolvers['9bZkp7q19f0'](
-          new Response(JSON.stringify({ ok: false, error: 'Erro simulado MP3' }), {
-            status: 500,
-            headers: { 'Content-Type': 'application/json' },
-          }),
-        );
-        await Promise.resolve();
+      expect(ytCacheDownloadUrls).toHaveLength(0);
+      expect(createdStubYtPlayers).toHaveLength(2);
+      const warmPlayer = createdStubYtPlayers[1];
+      expect(warmPlayer.videoId).toBe('9bZkp7q19f0');
+      act(() => {
+        warmPlayer.emitReady(252);
       });
 
-      expect(
-        document.querySelector('script[src*="youtube.com/iframe_api"]'),
-      ).toBeNull();
-      expect(useCifraStore.getState().audioRuntime.error).toContain('Erro simulado MP3');
-      expect(useCifraStore.getState().songs.find((s) => s.id === songAId)?.audio?.videoId).toBe(
-        'dQw4w9WgXcQ',
-      );
+      // Now switch Song B (YouTube) -> Song A (YouTube) -> Song B (YouTube): MUST reuse warmPlayer (NO 3rd iframe!)
+      act(() => {
+        useCifraStore.getState().selectSong(songAId, 'setlist_1');
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(createdStubYtPlayers).toHaveLength(2);
+      expect(warmPlayer.videoId).toBe('dQw4w9WgXcQ');
+
+      act(() => {
+        useCifraStore.getState().selectSong(songBId, 'setlist_1');
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(createdStubYtPlayers).toHaveLength(2);
+      expect(warmPlayer.videoId).toBe('9bZkp7q19f0');
+
+      // Embed-blocked error (150) displays friendly Portuguese notice + 1-click "Abrir arquivo local" button
+      act(() => {
+        warmPlayer.emitError(150);
+      });
+      expect(useCifraStore.getState().audioRuntime.error).toMatch(/bloqueou reprodução incorporada/i);
+      expect(screen.getByRole('button', { name: 'Abrir arquivo local' })).toBeTruthy();
     } finally {
       globalThis.fetch = origFetch;
-      resetYtCacheManagerForTests();
+    }
+  });
+
+  it('keeps YouTube IFrame playing seamlessly across Editor <-> Visualization switches, syncs measures, and never pitch-shifts YouTube audio while preserving visual transposition (Option 2A)', async () => {
+    const setPitchSpy = vi.spyOn(CifraAudioController.prototype, 'setPitchSemitones');
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    ) as typeof fetch;
+
+    try {
+      render(<App />);
+      const hostBeforeStage = screen.getByTestId('youtube-audio-host');
+
+      // Link a YouTube track on the active song
+      const urlInput = screen.getByPlaceholderText('Colar link YouTube ou Spotify...');
+      fireEvent.change(urlInput, { target: { value: 'https://youtu.be/TnlPtaPxXfc' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Abrir' }));
+
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      expect(createdStubYtPlayers).toHaveLength(1);
+      const ytPlayer = createdStubYtPlayers[0];
+      act(() => {
+        ytPlayer.emitReady(180);
+        ytPlayer.currentTimeSec = 1.0;
+        ytPlayer.emitState(1); // PLAYING
+      });
+
+      expect(useCifraStore.getState().audioRuntime.isPlaying).toBe(true);
+      expect(useCifraStore.getState().audioRuntime.backend).toBe('youtube');
+
+      // Attach a syncMap and enable Active Sync -> advances activeSyncPosition cleanly
+      act(() => {
+        const st = useCifraStore.getState();
+        const active = st.getActiveSong();
+        st.setAudioConfig({
+          ...active.audio!,
+          syncMap: {
+            mode: 'per-beat',
+            anchorUnrolledIndex: 0,
+            anchorBeat: 1,
+            latencyOffsetMs: 0,
+            timestampsMs: [0, 500, 1000, 1500, 2000, 2500, 3000, 3500],
+          },
+        });
+        st.setSyncMode('active');
+        ytPlayer.currentTimeSec = 2.05;
+        st.syncFollowTime(2050, true);
+      });
+      // O Mar Serenou is 2/4 (2 beats/measure): 0-999ms = m0, 1000-1999ms = m1, 2000-2999ms = m2
+      expect(useCifraStore.getState().activeSyncPosition?.measureIndex).toBe(2);
+
+      // Switch to Visualization Mode WHILE playing -> persistent host node is IDENTICAL & playback never stops!
+      act(() => {
+        useCifraStore.getState().toggleFocusMode();
+      });
+      expect(useCifraStore.getState().focusMode).toBe(true);
+      expect(screen.getByTestId('youtube-audio-host')).toBe(hostBeforeStage);
+      expect(createdStubYtPlayers).toHaveLength(1);
+      expect(useCifraStore.getState().audioRuntime.isPlaying).toBe(true);
+      expect(screen.getByTestId('stage-yt-badge')).toBeTruthy();
+
+      // Transpose chart visually +2 semitones in Visualization Mode:
+      // Visual transpose works, pitch badge (+2 st) stays HIDDEN, discreet "YT · tom orig." shows, and setPitchSemitones is NEVER called with non-zero!
+      setPitchSpy.mockClear();
+      act(() => {
+        useCifraStore.getState().setStageTranspose(2, false);
+      });
+      expect(useCifraStore.getState().stageTransposeSemitones).toBe(2);
+      expect(screen.queryByTestId('stage-audio-pitch-badge')).toBeNull();
+      expect(screen.getByTestId('stage-yt-original-pitch-badge').textContent).toContain('YT · tom orig.');
+      for (const [arg] of setPitchSpy.mock.calls) {
+        expect(arg).toBe(0);
+      }
+
+      // Switch Visualization Mode to "Em linha" (LineStripCanvas) while YouTube plays -> renders cleanly without crash!
+      act(() => {
+        useSettingsStore.getState().setStagePageLayout('line');
+      });
+      expect(screen.getByTestId('stage-mini-player')).toBeTruthy();
+      expect(screen.getByTestId('stage-yt-original-pitch-badge')).toBeTruthy();
+
+      // Regression check: when backend is 'local' (local file or Drive MP3), "+2 st" pitch badge DOES appear & setPitchSemitones(2) IS called!
+      setPitchSpy.mockClear();
+      act(() => {
+        useCifraStore.getState().updateAudioRuntime({ backend: 'local' });
+      });
+      expect(screen.getByTestId('stage-audio-pitch-badge').textContent).toBe('+2 st');
+      expect(screen.queryByTestId('stage-yt-original-pitch-badge')).toBeNull();
+      expect(setPitchSpy).toHaveBeenCalledWith(2);
+    } finally {
+      setPitchSpy.mockRestore();
+      globalThis.fetch = origFetch;
     }
   });
 
@@ -4364,5 +4677,189 @@ describe('Cifra App UI & KeyEngine integration', () => {
     fireEvent.click(within(stagePopover).getByTestId('stage-volume-reset-btn'));
     expect(useSettingsStore.getState().audioVolume).toBe(1);
     expect(within(stagePopover).getByTestId('stage-volume-value').textContent).toBe('100%');
+  });
+
+  it('shows local storage usage (cifras & audios), 20 MB–2 GB audio cache slider (default 500 MB), and omits form highlighter controls in SettingsModal', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByTestId('toolbar-settings-btn'));
+
+    const modal = screen.getByTestId('settings-modal');
+    expect(within(modal).getByTestId('settings-local-storage-section')).toBeTruthy();
+
+    // Displays count and byte size for both Cifras and Áudios
+    const songsUsage = within(modal).getByTestId('settings-local-songs-usage');
+    const audioUsage = within(modal).getByTestId('settings-local-audio-usage');
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const totalSongs = useCifraStore.getState().songs.length;
+    expect(songsUsage.textContent).toContain(`${totalSongs}`);
+    expect(songsUsage.textContent).toMatch(/KB|MB/);
+    expect(audioUsage.textContent).toContain('0 áudios');
+
+    // Default local audio limiter is 500 MB, slider spans 20 MB .. 2 GB
+    expect(within(modal).getByTestId('settings-audio-limit-value').textContent).toBe('500 MB');
+    const slider = within(modal).getByLabelText(
+      'Limite de armazenamento local para áudios',
+    ) as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: '0' } });
+    expect(useSettingsStore.getState().localAudioLimitMb).toBe(20);
+    expect(within(modal).getByTestId('settings-audio-limit-value').textContent).toBe('20 MB');
+
+    fireEvent.change(slider, { target: { value: slider.max } });
+    expect(useSettingsStore.getState().localAudioLimitMb).toBe(2048);
+    expect(within(modal).getByTestId('settings-audio-limit-value').textContent).toBe('2 GB');
+
+    // Form highlighter controls are removed from SettingsModal (they live solely in Visualization Mode toolbar)
+    expect(within(modal).queryByText(/Destaque de Símbolos de Forma/i)).toBeNull();
+    expect(within(modal).queryByText('Amarelo')).toBeNull();
+  });
+
+  it('steps songs in Visualization Mode swipe & arrows using the exact active filters and sort order of "Todas as músicas" (including stable lastViewed navigation)', () => {
+    render(<App />);
+
+    // Add 3 Bossa Nova songs with distinct BPMs and 1 Samba song (excluded by genre filter)
+    let idSlow = '';
+    let idMid = '';
+    let idFast = '';
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong(null, 'Zebra Lenta', 'Bossa Nova');
+      st.updateMeta({ composer: 'Tom Jobim', genre: 'Bossa Nova', bpm: 80 });
+      idSlow = useCifraStore.getState().activeSongId;
+
+      st.addSong(null, 'Água Rápida', 'Bossa Nova');
+      st.updateMeta({ composer: 'Tom Jobim', genre: 'Bossa Nova', bpm: 150 });
+      idFast = useCifraStore.getState().activeSongId;
+
+      st.addSong(null, 'Meio Termo', 'Bossa Nova');
+      st.updateMeta({ composer: 'Tom Jobim', genre: 'Bossa Nova', bpm: 115 });
+      idMid = useCifraStore.getState().activeSongId;
+
+      st.addSong(null, 'Fora do Filtro', 'Forró');
+      st.updateMeta({ composer: 'Dominguinhos', genre: 'Forró', bpm: 120 });
+
+      // Apply filter (artist = Tom Jobim) and sort by BPM descending -> expected order: [idFast (150), idMid (115), idSlow (80)]
+      const settings = useSettingsStore.getState();
+      settings.setSidebarTab('all');
+      settings.setAllSongsFilterArtist('tom jobim');
+      settings.setAllSongsSortBy('bpm');
+      settings.setAllSongsSortDir('desc');
+
+      // Open the first song from "Todas as músicas" (activeSetlistId = null) and enter Visualization Mode
+      st.selectSong(idFast, null);
+      st.toggleFocusMode();
+    });
+
+    // StageViewBar counter must show "1 / 3" (only the 3 filtered songs, NOT all songs in DB!)
+    expect(screen.getByTestId('stage-title-slot').textContent).toContain('1 / 3');
+
+    // Horizontal drag swipe left (next song) -> moves to idMid (115 BPM), NOT alphabetical!
+    const stageArea = screen.getByTestId('stage-sheet-area');
+    fireEvent.pointerDown(stageArea, { button: 0, pointerType: 'mouse', clientX: 300, clientY: 200 });
+    fireEvent.pointerUp(stageArea, { button: 0, pointerType: 'mouse', clientX: 180, clientY: 202 });
+    expect(useCifraStore.getState().activeSongId).toBe(idMid);
+    expect(screen.getByTestId('stage-title-slot').textContent).toContain('2 / 3');
+
+    // Swipe next again -> moves to idSlow (80 BPM)
+    fireEvent.pointerDown(stageArea, { button: 0, pointerType: 'mouse', clientX: 300, clientY: 200 });
+    fireEvent.pointerUp(stageArea, { button: 0, pointerType: 'mouse', clientX: 180, clientY: 202 });
+    expect(useCifraStore.getState().activeSongId).toBe(idSlow);
+    expect(screen.getByTestId('stage-title-slot').textContent).toContain('3 / 3');
+
+    // Swipe previous -> returns to idMid
+    fireEvent.pointerDown(stageArea, { button: 0, pointerType: 'mouse', clientX: 180, clientY: 200 });
+    fireEvent.pointerUp(stageArea, { button: 0, pointerType: 'mouse', clientX: 300, clientY: 202 });
+    expect(useCifraStore.getState().activeSongId).toBe(idMid);
+
+    // Now test sortBy = 'lastViewed' (desc): swiping forward MUST walk [idSlow, idMid, idFast] without A <-> B ping-pong!
+    act(() => {
+      const settings = useSettingsStore.getState();
+      settings.recordSongViewed(idFast, 1000);
+      settings.recordSongViewed(idMid, 2000);
+      settings.recordSongViewed(idSlow, 3000);
+      settings.setAllSongsSortBy('lastViewed');
+      settings.setAllSongsSortDir('desc');
+      useCifraStore.getState().selectSong(idSlow, null);
+    });
+
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(useCifraStore.getState().activeSongId).toBe(idMid);
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(useCifraStore.getState().activeSongId).toBe(idFast);
+  });
+
+  it('provides Export menu in StageViewBar exporting single & setlist PDFs (and .cifra) with Visualization Mode key and form highlighter on white paper', async () => {
+    const exportPdfSpy = vi
+      .spyOn(pdfExporter, 'exportSongsToPdfBytes')
+      .mockResolvedValue(new Uint8Array([37, 80, 68, 70]));
+    const downloadSpy = vi.spyOn(pdfExporter, 'triggerDownload').mockImplementation(() => {});
+
+    try {
+      render(<App />);
+      const initialSong = useCifraStore.getState().songs[0]; // "O Mar Serenou" in D
+      const secondSong = useCifraStore.getState().songs[1];
+
+      // Put Song 2 in setlist_1 with a setlist targetKey override, enter Visualization Mode,
+      // transpose Song 1 +2 semitones (D -> E), and turn on orange form highlighter!
+      act(() => {
+        const st = useCifraStore.getState();
+        st.setPlaylistEntryKey('setlist_1', secondSong.id, 'F');
+        st.selectSong(initialSong.id, 'setlist_1');
+        if (!st.focusMode) st.toggleFocusMode();
+        st.setStageTranspose(2, false);
+        useSettingsStore.getState().setFormHighlightColor('orange');
+        useSettingsStore.getState().setStagePaperTheme('dark'); // PDF must stay white paper!
+      });
+
+      // Open Export popover in StageViewBar
+      fireEvent.click(screen.getByTestId('stage-export-btn'));
+      expect(screen.getByTestId('stage-export-popover')).toBeTruthy();
+
+      // 1. Export single song PDF -> transposed to E + orange form highlighter!
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('stage-export-pdf-btn'));
+        await Promise.resolve();
+      });
+      expect(exportPdfSpy).toHaveBeenCalledTimes(1);
+      const [singleSongs, , singleOpts] = exportPdfSpy.mock.calls[0];
+      expect(singleSongs).toHaveLength(1);
+      expect(getSongWrittenKey(singleSongs[0]).label).toBe('E');
+      expect(singleSongs[0].measures[0].slots[0].rawText).toBe('E');
+      expect(singleOpts?.formHighlightColor).toBe('orange');
+      expect(singleOpts?.formHighlightGroups).toEqual({
+        repeats: true,
+        nav: true,
+        voltasAndCounts: true,
+      });
+      // Original library song remains untouched in D!
+      expect(getSongWrittenKey(useCifraStore.getState().songs[0]).label).toBe('D');
+
+      // 2. Export Setlist PDF -> Song 1 in live Stage key (E), Song 2 in setlist targetKey (F), BOTH with orange highlighter!
+      exportPdfSpy.mockClear();
+      fireEvent.click(screen.getByTestId('stage-export-btn'));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('stage-export-setlist-pdf-btn'));
+        await Promise.resolve();
+      });
+      expect(exportPdfSpy).toHaveBeenCalledTimes(1);
+      const [setlistSongs, , setlistOpts] = exportPdfSpy.mock.calls[0];
+      expect(setlistSongs.length).toBeGreaterThanOrEqual(2);
+      expect(getSongWrittenKey(setlistSongs[0]).label).toBe('E');
+      expect(getSongWrittenKey(setlistSongs[1]).label).toBe('F');
+      expect(setlistOpts?.formHighlightColor).toBe('orange');
+
+      // 3. Export single .cifra from StageViewBar -> carries live visualized key (E)
+      downloadSpy.mockClear();
+      fireEvent.click(screen.getByTestId('stage-export-btn'));
+      fireEvent.click(screen.getByTestId('stage-export-cifra-btn'));
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      const [cifraJson] = downloadSpy.mock.calls[0];
+      expect(String(cifraJson)).toContain('"rawText": "E"');
+    } finally {
+      exportPdfSpy.mockRestore();
+      downloadSpy.mockRestore();
+    }
   });
 });

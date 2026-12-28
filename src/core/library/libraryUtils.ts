@@ -1,6 +1,12 @@
 import type { Setlist, SetlistEntry, SongDocument } from '../model/types';
 import { genId, getSetlistEntries } from '../model/defaults';
 import { getSongWrittenKey, parseKeyLabel } from '../chord/chordEngine';
+import { getEffectiveSongBpm } from '../sync/beatSyncEngine';
+import type {
+  AllSongsAudioFilter,
+  AllSongsSortBy,
+  SortDirection,
+} from '../../store/useSettingsStore';
 import { normalizeSongTitleKey } from '../../store/useCifraStore';
 import { computeMusicalContentHashIgnoringVersion } from '../../sync/syncEngine';
 
@@ -189,6 +195,190 @@ export function buildSongSetlistMap(setlists: Setlist[]): Map<string, Setlist[]>
   }
   songSetlistMapCache.set(setlists, map);
   return map;
+}
+
+export interface AllSongsListCriteria {
+  query?: string;
+  artist?: string;
+  genre?: string;
+  key?: string;
+  audio?: AllSongsAudioFilter;
+  orphan?: boolean;
+  multiVersion?: boolean;
+  sortBy: AllSongsSortBy;
+  sortDir: SortDirection;
+  lastViewedBySongId?: Record<string, number>;
+}
+
+export interface AllSongsGroup {
+  key: string;
+  title: string;
+  items: SongDocument[];
+}
+
+export interface FilteredAndSortedAllSongsResult {
+  filteredSongs: SongDocument[];
+  groups: AllSongsGroup[];
+  orderedSongs: SongDocument[];
+  orderedSongIds: string[];
+}
+
+/**
+ * Single source of truth for filtering, sorting, and title-grouping the "Todas as músicas" list.
+ * Shared across `Sidebar`, `StageViewBar`, and Visualization Mode swipe/keyboard song stepping
+ * so swiping next/previous ALWAYS follows the exact order and filters shown to the user.
+ */
+export function computeFilteredAndSortedAllSongs(
+  songs: SongDocument[],
+  setlists: Setlist[],
+  criteria: AllSongsListCriteria,
+): FilteredAndSortedAllSongsResult {
+  const normalizedQ = (criteria.query ?? '').trim().toLowerCase();
+  const dir = criteria.sortDir === 'desc' ? -1 : 1;
+  const { multiVersionTitleKeys } = getLibrarySongIndex(songs);
+  const songSetlistMap = criteria.orphan ? buildSongSetlistMap(setlists) : null;
+
+  // Validate persisted artist/genre/key filters against current library so deleted/stale values never hide everything
+  const activeArtist =
+    criteria.artist &&
+    songs.some((s) => {
+      const k = getSongIndexMeta(s).artistKey;
+      return criteria.artist === '__none__' ? k === '' : k === criteria.artist;
+    })
+      ? criteria.artist
+      : '';
+
+  const activeGenre =
+    criteria.genre &&
+    songs.some((s) => {
+      const k = getSongIndexMeta(s).genreKey;
+      return criteria.genre === '__none__' ? k === '' : k === criteria.genre;
+    })
+      ? criteria.genre
+      : '';
+
+  const activeKey =
+    criteria.key && songs.some((s) => getSongWrittenKey(s).label === criteria.key)
+      ? criteria.key
+      : '';
+
+  const filtered = songs.filter((s) => {
+    const idx = getSongIndexMeta(s);
+    if (normalizedQ) {
+      if (
+        !idx.lowerTitle.includes(normalizedQ) &&
+        !idx.lowerComposer.includes(normalizedQ) &&
+        !idx.lowerGenre.includes(normalizedQ) &&
+        !idx.lowerVersion.includes(normalizedQ)
+      ) {
+        return false;
+      }
+    }
+    if (activeArtist) {
+      if (activeArtist === '__none__') {
+        if (idx.artistKey !== '') return false;
+      } else if (idx.artistKey !== activeArtist) {
+        return false;
+      }
+    }
+    if (activeGenre) {
+      if (activeGenre === '__none__') {
+        if (idx.genreKey !== '') return false;
+      } else if (idx.genreKey !== activeGenre) {
+        return false;
+      }
+    }
+    if (activeKey) {
+      if (getSongWrittenKey(s).label !== activeKey) return false;
+    }
+    if (criteria.audio) {
+      const st = idx.audioStatus;
+      if (criteria.audio === 'has-audio' && st === 'none') return false;
+      if (criteria.audio === 'synced' && st !== 'synced') return false;
+      if (criteria.audio === 'no-audio' && st !== 'none') return false;
+    }
+    if (criteria.orphan) {
+      if ((songSetlistMap?.get(s.id)?.length ?? 0) > 0) return false;
+    }
+    if (criteria.multiVersion) {
+      if (!idx.normTitle || !multiVersionTitleKeys.has(idx.normTitle)) return false;
+    }
+    return true;
+  });
+
+  const bpmById =
+    criteria.sortBy === 'bpm'
+      ? new Map<string, number | null>(
+          filtered.map((s) => [s.id, getEffectiveSongBpm(s).bpm ?? null]),
+        )
+      : null;
+
+  const lastViewed = criteria.lastViewedBySongId ?? {};
+
+  const sorted = [...filtered].sort((a, b) => {
+    const titleCmp = PT_BR_COLLATOR.compare(a.meta.title || '', b.meta.title || '');
+
+    if (criteria.sortBy === 'alpha') {
+      return titleCmp * dir;
+    }
+
+    if (criteria.sortBy === 'bpm') {
+      const ba = bpmById?.get(a.id) ?? null;
+      const bb = bpmById?.get(b.id) ?? null;
+      const hasA = ba !== null && ba > 0;
+      const hasB = bb !== null && bb > 0;
+      if (!hasA && !hasB) return titleCmp;
+      if (!hasA) return 1;
+      if (!hasB) return -1;
+      if (ba !== bb) return (ba - bb) * dir;
+      return titleCmp;
+    }
+
+    if (criteria.sortBy === 'lastViewed') {
+      const va = lastViewed[a.id] ?? 0;
+      const vb = lastViewed[b.id] ?? 0;
+      const hasA = va > 0;
+      const hasB = vb > 0;
+      if (!hasA && !hasB) return titleCmp;
+      if (!hasA) return 1;
+      if (!hasB) return -1;
+      if (va !== vb) return (va - vb) * dir;
+      return titleCmp;
+    }
+
+    // 'lastEdited'
+    const ea = a.updatedAt ?? 0;
+    const eb = b.updatedAt ?? 0;
+    if (ea === 0 && eb === 0) return titleCmp;
+    if (ea === 0) return 1;
+    if (eb === 0) return -1;
+    if (ea !== eb) return (ea - eb) * dir;
+    return titleCmp;
+  });
+
+  // Group by normalized title preserving sort order (matching Sidebar "Todas as músicas" display)
+  const groups: AllSongsGroup[] = [];
+  const byKey = new Map<string, AllSongsGroup>();
+  for (const song of sorted) {
+    const k = getSongIndexMeta(song).normTitle || `__id_${song.id}`;
+    let grp = byKey.get(k);
+    if (!grp) {
+      grp = { key: k, title: song.meta.title || 'Sem Título', items: [] };
+      byKey.set(k, grp);
+      groups.push(grp);
+    }
+    grp.items.push(song);
+  }
+
+  const orderedSongs = groups.flatMap((g) => g.items);
+  const orderedSongIds = orderedSongs.map((s) => s.id);
+
+  return {
+    filteredSongs: sorted,
+    groups,
+    orderedSongs,
+    orderedSongIds,
+  };
 }
 
 export interface DuplicateVersionItemInfo {

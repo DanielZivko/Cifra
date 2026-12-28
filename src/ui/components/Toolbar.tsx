@@ -34,11 +34,7 @@ import {
   getSongWrittenKey,
   transposeSongForView,
 } from '../../core/chord/chordEngine';
-import { getEffectiveTimeSignature, getSetlistEntries } from '../../core/model/defaults';
-import {
-  effectiveEventQuarterBeats,
-  measureCapacityInQuarterBeats,
-} from '../../core/render/rhythmRenderer';
+import { getSetlistEntries } from '../../core/model/defaults';
 import {
   serializeLibraryBundle,
   serializeSetlistBundle,
@@ -200,14 +196,6 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const staffEdit = useCifraStore((s) => s.staffEdit);
   const startStaffEdit = useCifraStore((s) => s.startStaffEdit);
   const closeStaffEdit = useCifraStore((s) => s.closeStaffEdit);
-  const appendRhythmFigure = useCifraStore((s) => s.appendRhythmFigure);
-  const toggleLastRhythmDot = useCifraStore((s) => s.toggleLastRhythmDot);
-  const toggleLastRhythmTie = useCifraStore((s) => s.toggleLastRhythmTie);
-  const toggleLastRhythmRest = useCifraStore((s) => s.toggleLastRhythmRest);
-  const backspaceRhythmEvent = useCifraStore((s) => s.backspaceRhythmEvent);
-  const setRhythmPosition = useCifraStore((s) => s.setRhythmPosition);
-  const setRhythmStartOffset = useCifraStore((s) => s.setRhythmStartOffset);
-  const deleteRhythmAnnotation = useCifraStore((s) => s.deleteRhythmAnnotation);
   const copySelection = useCifraStore((s) => s.copySelection);
   const selectAllMeasures = useCifraStore((s) => s.selectAllMeasures);
   const pasteAtCursor = useCifraStore((s) => s.pasteAtCursor);
@@ -247,11 +235,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const [exportingPdf, setExportingPdf] = useState(false);
   const xmlInputRef = useRef<HTMLInputElement | null>(null);
   const toolbarRef = useRef<HTMLElement | null>(null);
-  const rhythmPopoverRef = useRef<HTMLDivElement | null>(null);
   const transposePopoverRef = useRef<HTMLDivElement | null>(null);
   const exportPopoverRef = useRef<HTMLDivElement | null>(null);
 
-  useViewportClamp(rhythmPopoverRef, Boolean(rhythmEdit));
   useViewportClamp(transposePopoverRef, openMenu === 'transpose');
   useViewportClamp(exportPopoverRef, openMenu === 'export');
 
@@ -523,330 +509,45 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           ]}
         />
 
-        {/* Tablature Rhythm Notation (Ctrl+R) */}
+        {/* Tablature Rhythm Notation Dock Toggle (Ctrl+R) */}
         {(() => {
-          const activeRhythmAnn = rhythmEdit?.rhythmId
-            ? activeSong.measures[rhythmEdit.measureIndex]?.rhythmAnnotations?.find(
-                (r) => r.id === rhythmEdit.rhythmId,
-              )
-            : undefined;
-          const lastEv = activeRhythmAnn?.events[activeRhythmAnn.events.length - 1];
           const rhythmOpen = Boolean(rhythmEdit);
-          const rhythmTs = rhythmEdit
-            ? getEffectiveTimeSignature(
-                activeSong.measures,
-                activeSong.meta.timeSignature,
-                rhythmEdit.measureIndex,
-              )
-            : activeSong.meta.timeSignature;
-          const rhythmCapQ = measureCapacityInQuarterBeats(rhythmTs);
-          const rhythmStartOffsetQ = activeRhythmAnn
-            ? Math.max(0, activeRhythmAnn.startBeatOffset ?? 0)
-            : Math.max(0, rhythmEdit?.startBeatOffset ?? 0);
-          const rhythmStartBeatDisplay =
-            1 + rhythmStartOffsetQ * (Math.max(1, rhythmTs.beatType || 4) / 4);
-          const rhythmUsedQ = activeRhythmAnn
-            ? activeRhythmAnn.events.reduce(
-                (acc, ev) => acc + effectiveEventQuarterBeats(ev.duration, ev.dotted, rhythmCapQ),
-                0,
-              )
-            : 0;
-          const rhythmEndQ = rhythmStartOffsetQ + rhythmUsedQ;
-          const rhythmStepQ = 0.5 * (4 / Math.max(1, rhythmTs.beatType || 4));
-          const formatQ = (v: number) =>
-            Number.isInteger(v) ? String(v) : v.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
-          const figBtnCls =
-            'flex flex-col items-center justify-center gap-0.5 rounded-lg px-1.5 py-1.5 text-[10px] font-medium transition ring-1 ring-white/5';
-
+          const hasRhythmOnCursor = Boolean(
+            activeSong.measures[cursor.measureIndex]?.rhythmAnnotations?.length,
+          );
           return (
-            <div className="sm:relative">
-              <button
-                type="button"
-                data-testid="rhythm-toolbar-btn"
-                title="Escrita rítmica tipo tablatura (Ctrl + R)"
-                aria-label="Escrita rítmica"
-                aria-expanded={rhythmOpen}
-                onClick={() => {
-                  setOpenMenu(null);
-                  if (rhythmOpen) closeRhythmEdit();
-                  else startRhythmEdit();
-                }}
-                className={`${btnCls} ${
-                  rhythmOpen
-                    ? '!bg-amber-500 !text-neutral-950 !ring-amber-300/80 shadow-[0_0_10px_rgba(245,158,11,0.35)]'
+            <button
+              type="button"
+              data-testid="rhythm-toolbar-btn"
+              title="Escrita rítmica tipo tablatura (Ctrl + R · seleção direta, atalhos 1–5 e edição in-place)"
+              aria-label="Escrita rítmica"
+              aria-pressed={rhythmOpen}
+              onClick={() => {
+                setOpenMenu(null);
+                if (rhythmOpen) {
+                  closeRhythmEdit();
+                } else {
+                  startRhythmEdit();
+                  if (compactMode) setMobileToolsOpen(false);
+                }
+              }}
+              className={`${btnCls} ${
+                rhythmOpen
+                  ? '!bg-amber-500 !text-neutral-950 !ring-amber-300/80 shadow-[0_0_10px_rgba(245,158,11,0.35)]'
+                  : hasRhythmOnCursor
+                    ? 'text-amber-300'
                     : ''
-                }`}
-              >
-                {/* Tablature beamed-stems icon (no noteheads) */}
-                <svg viewBox="0 0 20 20" className="h-[16px] w-[16px]" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-                  <line x1="4" y1="4.5" x2="16" y2="4.5" strokeWidth="2.3" />
-                  <line x1="4" y1="8" x2="10" y2="8" strokeWidth="1.8" />
-                  <line x1="4" y1="4.5" x2="4" y2="16" />
-                  <line x1="10" y1="4.5" x2="10" y2="16" />
-                  <line x1="16" y1="4.5" x2="16" y2="16" />
-                </svg>
-              </button>
-
-              {rhythmOpen && rhythmEdit && (
-                <div
-                  ref={rhythmPopoverRef}
-                  data-testid="rhythm-popover"
-                  className="absolute inset-x-1 top-[calc(100%+6px)] z-50 mx-auto max-w-[310px] max-h-[70dvh] overflow-y-auto sm:inset-x-auto sm:left-0 sm:top-10 sm:w-[276px] rounded-xl bg-[#2b2b2b] p-2.5 shadow-2xl ring-1 ring-white/15"
-                  onPointerDown={(e) => e.stopPropagation()}
-                >
-                  <div className="mb-2 flex items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[10.5px] font-semibold uppercase tracking-wider text-neutral-300">
-                        Ritmo · C.{rhythmEdit.measureIndex + 1} · T.{formatQ(rhythmStartBeatDisplay)}
-                      </span>
-                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-300">
-                        {formatQ(rhythmEndQ)}/{formatQ(rhythmCapQ)}t
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="rhythm-close-btn"
-                      title="Fechar menu de ritmo (Esc)"
-                      aria-label="Fechar menu de ritmo"
-                      onClick={closeRhythmEdit}
-                      className="flex h-5 w-5 items-center justify-center rounded-md text-xs text-neutral-400 hover:bg-white/10 hover:text-white transition"
-                    >
-                      ×
-                    </button>
-                  </div>
-
-                  {/* Start position stepper (works on any beat or subdivision inside the measure) */}
-                  <div className="mb-2 flex items-center justify-between gap-1.5 rounded-lg bg-[#232323] px-2 py-1 ring-1 ring-white/5">
-                    <span className="text-[10px] font-medium text-neutral-400">
-                      Início no compasso
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        data-testid="rhythm-start-prev-btn"
-                        title="Recuar início (-0.5 tempo · Shift para -0.25)"
-                        aria-label="Recuar início do ritmo no compasso"
-                        disabled={rhythmStartOffsetQ <= 1e-4}
-                        onClick={(e) =>
-                          setRhythmStartOffset(
-                            rhythmStartOffsetQ - (e.shiftKey ? rhythmStepQ / 2 : rhythmStepQ),
-                          )
-                        }
-                        className="flex h-5 w-6 items-center justify-center rounded bg-[#343434] text-xs font-bold text-neutral-200 hover:bg-amber-500 hover:text-neutral-950 disabled:opacity-35 transition"
-                      >
-                        −
-                      </button>
-                      <span
-                        data-testid="rhythm-start-beat-label"
-                        className="min-w-[38px] text-center font-mono text-[10.5px] font-semibold text-amber-300"
-                      >
-                        T.{formatQ(rhythmStartBeatDisplay)}
-                      </span>
-                      <button
-                        type="button"
-                        data-testid="rhythm-start-next-btn"
-                        title="Avançar início (+0.5 tempo · Shift para +0.25)"
-                        aria-label="Avançar início do ritmo no compasso"
-                        disabled={rhythmStartOffsetQ >= Math.max(0, rhythmCapQ - 0.25) - 1e-4}
-                        onClick={(e) =>
-                          setRhythmStartOffset(
-                            rhythmStartOffsetQ + (e.shiftKey ? rhythmStepQ / 2 : rhythmStepQ),
-                          )
-                        }
-                        className="flex h-5 w-6 items-center justify-center rounded bg-[#343434] text-xs font-bold text-neutral-200 hover:bg-amber-500 hover:text-neutral-950 disabled:opacity-35 transition"
-                      >
-                        +
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* 8 rhythmic figure & modifier buttons */}
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {/* 1. Breve / Semibreve */}
-                    <button
-                      type="button"
-                      data-testid="rhythm-btn-whole"
-                      title="Breve / Semibreve (4 tempos)"
-                      onClick={() => appendRhythmFigure('whole')}
-                      className={`${figBtnCls} bg-[#383838] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950`}
-                    >
-                      <svg viewBox="0 0 22 20" className="h-4 w-5" fill="none" stroke="currentColor" strokeWidth="1.8">
-                        <ellipse cx="11" cy="10" rx="5.2" ry="3.4" />
-                      </svg>
-                      <span>Breve</span>
-                    </button>
-
-                    {/* 2. Mínima */}
-                    <button
-                      type="button"
-                      data-testid="rhythm-btn-half"
-                      title="Mínima (2 tempos — haste curta)"
-                      onClick={() => appendRhythmFigure('half')}
-                      className={`${figBtnCls} bg-[#383838] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950`}
-                    >
-                      <svg viewBox="0 0 22 20" className="h-4 w-5" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                        <line x1="11" y1="8.5" x2="11" y2="17" />
-                      </svg>
-                      <span>Mínima</span>
-                    </button>
-
-                    {/* 3. Semínima */}
-                    <button
-                      type="button"
-                      data-testid="rhythm-btn-quarter"
-                      title="Semínima (1 tempo — haste inteira)"
-                      onClick={() => appendRhythmFigure('quarter')}
-                      className={`${figBtnCls} bg-[#383838] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950`}
-                    >
-                      <svg viewBox="0 0 22 20" className="h-4 w-5" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                        <line x1="11" y1="3" x2="11" y2="17" />
-                      </svg>
-                      <span>Semín.</span>
-                    </button>
-
-                    {/* 4. Colcheia */}
-                    <button
-                      type="button"
-                      data-testid="rhythm-btn-eighth"
-                      title="Colcheia (1/2 tempo — 1 colchete)"
-                      onClick={() => appendRhythmFigure('eighth')}
-                      className={`${figBtnCls} bg-[#383838] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950`}
-                    >
-                      <svg viewBox="0 0 22 20" className="h-4 w-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                        <line x1="9" y1="3.5" x2="9" y2="17" />
-                        <path d="M 9 3.5 Q 14.5 5 15.5 9.5" />
-                      </svg>
-                      <span>Colch.</span>
-                    </button>
-
-                    {/* 5. Semicolcheia */}
-                    <button
-                      type="button"
-                      data-testid="rhythm-btn-sixteenth"
-                      title="Semicolcheia (1/4 tempo — 2 colchetes)"
-                      onClick={() => appendRhythmFigure('sixteenth')}
-                      className={`${figBtnCls} bg-[#383838] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950`}
-                    >
-                      <svg viewBox="0 0 22 20" className="h-4 w-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                        <line x1="9" y1="3" x2="9" y2="17" />
-                        <path d="M 9 3 Q 14.5 4.5 15.5 8.5" />
-                        <path d="M 9 7.2 Q 14.5 8.7 15.5 12.7" />
-                      </svg>
-                      <span>Semic.</span>
-                    </button>
-
-                    {/* 6. Ponto de aumento */}
-                    <button
-                      type="button"
-                      data-testid="rhythm-btn-dot"
-                      title="Ponto de aumento (na última figura)"
-                      disabled={!lastEv}
-                      onClick={toggleLastRhythmDot}
-                      className={`${figBtnCls} ${
-                        lastEv?.dotted
-                          ? 'bg-amber-500 text-neutral-950'
-                          : 'bg-[#383838] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950'
-                      } disabled:opacity-40`}
-                    >
-                      <svg viewBox="0 0 22 20" className="h-4 w-5" fill="currentColor">
-                        <circle cx="11" cy="10" r="2.6" />
-                      </svg>
-                      <span>Ponto</span>
-                    </button>
-
-                    {/* 7. Ligadura */}
-                    <button
-                      type="button"
-                      data-testid="rhythm-btn-tie"
-                      title="Ligadura (liga última figura à próxima)"
-                      disabled={!lastEv || Boolean(lastEv.isRest)}
-                      onClick={toggleLastRhythmTie}
-                      className={`${figBtnCls} ${
-                        lastEv?.tieToNext
-                          ? 'bg-amber-500 text-neutral-950'
-                          : 'bg-[#383838] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950'
-                      } disabled:opacity-40`}
-                    >
-                      <svg viewBox="0 0 22 20" className="h-4 w-5" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
-                        <path d="M 4 13 Q 11 4.5 18 13" />
-                      </svg>
-                      <span>Ligad.</span>
-                    </button>
-
-                    {/* 8. Pausa */}
-                    <button
-                      type="button"
-                      data-testid="rhythm-btn-rest"
-                      title="Pausa (transforma a última figura em pausa equivalente)"
-                      disabled={!lastEv}
-                      onClick={toggleLastRhythmRest}
-                      className={`${figBtnCls} ${
-                        lastEv?.isRest
-                          ? 'bg-amber-500 text-neutral-950'
-                          : 'bg-[#383838] text-neutral-100 hover:bg-amber-500 hover:text-neutral-950'
-                      } disabled:opacity-40`}
-                    >
-                      <svg viewBox="0 0 22 20" className="h-4 w-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M 9.5 3.5 L 13 7.5 L 9.2 10.8 L 12.8 14.2 Q 9.2 13.6 9.5 16 Q 9.8 17.5 11.8 17.8" />
-                      </svg>
-                      <span>Pausa</span>
-                    </button>
-                  </div>
-
-                  {/* Position (Above / Below) + Backspace + Delete */}
-                  <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-white/10 pt-2">
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        data-testid="rhythm-pos-above"
-                        onClick={() => setRhythmPosition('above')}
-                        className={`rounded-md px-2 py-1 text-[10.5px] font-medium transition ${
-                          rhythmEdit.position === 'above'
-                            ? 'bg-amber-500 text-neutral-950'
-                            : 'bg-[#383838] text-neutral-300 hover:bg-white/15'
-                        }`}
-                      >
-                        ↑ Acima
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="rhythm-pos-below"
-                        onClick={() => setRhythmPosition('below')}
-                        className={`rounded-md px-2 py-1 text-[10.5px] font-medium transition ${
-                          rhythmEdit.position === 'below'
-                            ? 'bg-amber-500 text-neutral-950'
-                            : 'bg-[#383838] text-neutral-300 hover:bg-white/15'
-                        }`}
-                      >
-                        ↓ Abaixo
-                      </button>
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        title="Remover última figura (Backspace)"
-                        disabled={!lastEv}
-                        onClick={backspaceRhythmEvent}
-                        className="rounded-md bg-[#383838] px-2 py-1 text-[10.5px] font-medium text-neutral-200 hover:bg-white/15 disabled:opacity-40"
-                      >
-                        ⌫
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="rhythm-delete-btn"
-                        title="Apagar escrita rítmica deste compasso (Delete)"
-                        disabled={!activeRhythmAnn}
-                        onClick={() => deleteRhythmAnnotation()}
-                        className="rounded-md bg-[#383838] px-2 py-1 text-[10.5px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
-                      >
-                        Excluir
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+              }`}
+            >
+              {/* Tablature beamed-stems icon (no noteheads) */}
+              <svg viewBox="0 0 20 20" className="h-[16px] w-[16px]" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+                <line x1="4" y1="4.5" x2="16" y2="4.5" strokeWidth="2.3" />
+                <line x1="4" y1="8" x2="10" y2="8" strokeWidth="1.8" />
+                <line x1="4" y1="4.5" x2="4" y2="16" />
+                <line x1="10" y1="4.5" x2="10" y2="16" />
+                <line x1="16" y1="4.5" x2="16" y2="16" />
+              </svg>
+            </button>
           );
         })()}
 

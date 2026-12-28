@@ -33,25 +33,38 @@ declare global {
 interface YTPlayerInstance {
   playVideo(): void;
   pauseVideo(): void;
+  stopVideo?(): void;
   seekTo(seconds: number, allowSeekAhead?: boolean): void;
   setPlaybackRate(rate: number): void;
+  setPlaybackQuality?(suggestedQuality: string): void;
   setVolume?(volume: number): void;
   getCurrentTime(): number;
   getDuration(): number;
   getPlayerState(): number;
-  loadVideoById(videoId: string): void;
-  cueVideoById(videoId: string): void;
+  loadVideoById(
+    videoId: string | { videoId: string; startSeconds?: number; suggestedQuality?: string },
+  ): void;
+  cueVideoById(
+    videoId: string | { videoId: string; startSeconds?: number; suggestedQuality?: string },
+  ): void;
   destroy(): void;
 }
+
+export type AudioPlaybackBackend = 'none' | 'local' | 'youtube';
 
 export interface AudioCallbacks {
   onTimeUpdate: (timeMs: number, durationMs: number) => void;
   onPlayStateChange: (isPlaying: boolean) => void;
   onReady: (durationMs: number) => void;
   onError: (message: string) => void;
+  onBackendChange?: (backend: AudioPlaybackBackend) => void;
 }
 
 let ytApiPromise: Promise<void> | null = null;
+
+export function resetYouTubeApiForTests(): void {
+  ytApiPromise = null;
+}
 
 function ensureYouTubeApi(): Promise<void> {
   if (typeof window === 'undefined') return Promise.resolve();
@@ -64,10 +77,18 @@ function ensureYouTubeApi(): Promise<void> {
       prev?.();
       resolve();
     };
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://www.youtube.com/iframe_api"]',
+    );
+    if (existing) return;
     const script = document.createElement('script');
     script.src = 'https://www.youtube.com/iframe_api';
     script.async = true;
-    script.onerror = () => reject(new Error('Não foi possível carregar YouTube IFrame API.'));
+    script.onerror = () => {
+      ytApiPromise = null;
+      script.remove();
+      reject(new Error('Não foi possível carregar a YouTube IFrame API (verifique sua conexão).'));
+    };
     document.head.appendChild(script);
   });
 
@@ -161,9 +182,13 @@ async function decodeBytesToAudioBuffer(
  * cutting RAM in half (no redundant 50MB WAV Blob copy).
  */
 export class CifraAudioController {
-  private mode: 'none' | 'youtube' | 'local' = 'none';
+  private mode: AudioPlaybackBackend = 'none';
   private ytPlayer: YTPlayerInstance | null = null;
   private ytContainer: HTMLElement | null = null;
+  private ytReady = false;
+  private ytLoading = false;
+  private ytBuffering = false;
+  private ytPendingVideoId: string | null = null;
   private localAudio: HTMLAudioElement | null = null;
   private standbyAudio: HTMLAudioElement | null = null;
   private localObjectUrl: string | null = null;
@@ -220,6 +245,20 @@ export class CifraAudioController {
     this.callbacks = callbacks;
   }
 
+  private setMode(next: AudioPlaybackBackend): void {
+    if (this.mode === next) return;
+    this.mode = next;
+    this.callbacks.onBackendChange?.(next);
+  }
+
+  public getPlaybackBackend(): AudioPlaybackBackend {
+    return this.mode;
+  }
+
+  public supportsPitchTransposition(): boolean {
+    return this.mode === 'local';
+  }
+
   public attachYouTubeContainer(el: HTMLElement | null): void {
     this.ytContainer = el;
   }
@@ -229,7 +268,13 @@ export class CifraAudioController {
   }
 
   public hasMediaLoaded(): boolean {
-    return Boolean(this.decodedBuffer || this.localAudio || this.ytPlayer || this.decodingInProgress);
+    return Boolean(
+      this.decodedBuffer ||
+        this.localAudio ||
+        this.ytPlayer ||
+        this.ytLoading ||
+        this.decodingInProgress,
+    );
   }
 
   public setLoop(loopA: number | null, loopB: number | null): void {
@@ -266,7 +311,7 @@ export class CifraAudioController {
         // ignore if not loaded yet
       }
     }
-    if (this.mode === 'local' && this.isCurrentlyPlaying()) {
+    if ((this.mode === 'local' || this.mode === 'youtube') && this.isCurrentlyPlaying()) {
       this.syncLoopTimer();
     } else if (!nextActive) {
       this.stopLoopTimer();
@@ -492,7 +537,7 @@ export class CifraAudioController {
     if (this.standbyAudio) {
       this.standbyAudio.volume = clamped;
     }
-    if (this.ytPlayer) {
+    if (this.ytPlayer && this.ytReady) {
       try {
         this.ytPlayer.setVolume?.(Math.round(clamped * 100));
       } catch {
@@ -597,96 +642,273 @@ export class CifraAudioController {
     this.autoRewindMs = ms;
   }
 
-  public async loadYouTube(videoId: string): Promise<void> {
-    this.loadGeneration += 1;
+  private applyYouTubeLowQualityHint(player: YTPlayerInstance | null): void {
+    if (!player) return;
+    try {
+      player.setPlaybackQuality?.('small');
+    } catch {
+      // Deprecated in modern YouTube ABR; safe no-op
+    }
+  }
+
+  public async loadYouTube(videoId: string, autoPlay = false): Promise<void> {
+    const gen = ++this.loadGeneration;
     this.decodingInProgress = false;
-    this.pendingPlayOnLoad = false;
+    this.pendingPlayOnLoad = autoPlay;
+    this.stopClockLoop();
     this.stopLocal();
-    this.mode = 'youtube';
+    this.setMode('youtube');
+    this.isPlaying = false;
+    this.ytBuffering = false;
+    this.durationMs = 0;
     this.lastEmittedMs = 0;
     this.lastPolledYtMs = 0;
+    this.lastPollPerfMs = performance.now();
+    this.pendingSeekTargetMs = null;
+    this.ytLoading = true;
 
     try {
       await ensureYouTubeApi();
     } catch (err) {
+      if (gen !== this.loadGeneration) return;
+      this.ytLoading = false;
+      this.pendingPlayOnLoad = false;
       this.callbacks.onError(err instanceof Error ? err.message : 'Erro ao carregar YouTube.');
       return;
     }
 
+    if (gen !== this.loadGeneration) return;
+
     if (!window.YT || !this.ytContainer) {
+      this.ytLoading = false;
+      this.pendingPlayOnLoad = false;
       this.callbacks.onError('Container do player YouTube não encontrado.');
       return;
     }
 
+    // Reuse existing YouTube iframe instance across track switches (avoids iframe recreation overhead!)
     if (this.ytPlayer) {
+      if (!this.ytReady) {
+        // Initial iframe is still booting: queue latest videoId for onReady
+        this.ytPendingVideoId = videoId;
+        this.pendingPlayOnLoad = autoPlay;
+        return;
+      }
       try {
-        this.ytPlayer.cueVideoById(videoId);
+        this.ytPendingVideoId = null;
+        this.ytLoading = false;
+        if (autoPlay) {
+          this.pendingPlayOnLoad = false;
+          this.ytPlayer.loadVideoById({ videoId, suggestedQuality: 'small' });
+          this.isPlaying = true;
+          this.ytBuffering = true;
+          this.startClockLoop();
+          this.callbacks.onPlayStateChange(true);
+        } else {
+          this.ytPlayer.cueVideoById({ videoId, suggestedQuality: 'small' });
+          this.callbacks.onPlayStateChange(false);
+          this.callbacks.onTimeUpdate(0, 0);
+          this.callbacks.onReady(0);
+        }
+        this.applyYouTubeLowQualityHint(this.ytPlayer);
         this.ytPlayer.setPlaybackRate(this.playbackRate);
-        this.startClockLoop();
+        this.ytPlayer.setVolume?.(Math.round(this.volume * 100));
         return;
       } catch {
         this.destroyYouTube();
       }
     }
 
+    this.ytReady = false;
+    this.ytPendingVideoId = null;
     this.ytContainer.innerHTML = '';
     const hostDiv = document.createElement('div');
     this.ytContainer.appendChild(hostDiv);
 
-    this.ytPlayer = new window.YT.Player(hostDiv, {
+    const playerVars: Record<string, number | string> = {
+      autoplay: 0,
+      controls: 0,
+      disablekb: 1,
+      fs: 0,
+      iv_load_policy: 3,
+      modestbranding: 1,
+      rel: 0,
+      playsinline: 1,
+    };
+    if (
+      typeof window !== 'undefined' &&
+      (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+      window.location.origin &&
+      window.location.origin !== 'null'
+    ) {
+      playerVars.origin = window.location.origin;
+    }
+
+    const player = new window.YT.Player(hostDiv, {
       videoId,
-      width: 240,
-      height: 135,
-      playerVars: {
-        autoplay: 0,
-        controls: 1,
-        modestbranding: 1,
-        rel: 0,
-        playsinline: 1,
-        origin: window.location.origin,
-      },
+      // Small 16:9 viewport instructs YouTube ABR to stream lowest resolution (144p/240p) for fastest startup
+      width: 200,
+      height: 112,
+      playerVars,
       events: {
         onReady: (e) => {
-          const dur = (e.target.getDuration() || 0) * 1000;
-          this.durationMs = dur;
+          if (this.mode !== 'youtube' || (this.ytPlayer !== null && e.target !== this.ytPlayer)) {
+            return;
+          }
+          this.ytReady = true;
+          this.ytLoading = false;
           e.target.setPlaybackRate(this.playbackRate);
           e.target.setVolume?.(Math.round(this.volume * 100));
+          this.applyYouTubeLowQualityHint(e.target);
+
+          if (this.ytPendingVideoId) {
+            const nextId = this.ytPendingVideoId;
+            const shouldPlay = this.pendingPlayOnLoad;
+            this.ytPendingVideoId = null;
+            this.pendingPlayOnLoad = false;
+            try {
+              if (shouldPlay) {
+                e.target.loadVideoById({ videoId: nextId, suggestedQuality: 'small' });
+                this.isPlaying = true;
+                this.ytBuffering = true;
+                this.startClockLoop();
+                this.callbacks.onPlayStateChange(true);
+              } else {
+                e.target.cueVideoById({ videoId: nextId, suggestedQuality: 'small' });
+                this.callbacks.onReady(0);
+              }
+              this.applyYouTubeLowQualityHint(e.target);
+            } catch {
+              // ignore transient cue error
+            }
+            return;
+          }
+
+          const dur = (e.target.getDuration() || 0) * 1000;
+          this.durationMs = dur;
           this.callbacks.onReady(dur);
-          this.startClockLoop();
+
+          if (this.pendingPlayOnLoad) {
+            this.pendingPlayOnLoad = false;
+            this.play();
+          }
         },
         onStateChange: (e) => {
-          const playing = e.data === 1;
-          this.isPlaying = playing;
-          const polled = (e.target.getCurrentTime() || 0) * 1000;
-          this.lastPolledYtMs = polled;
-          this.lastPollPerfMs = performance.now();
-          if (playing) {
-            const dur = (e.target.getDuration() || 0) * 1000;
-            if (dur > 0) this.durationMs = dur;
+          if (this.mode !== 'youtube' || (this.ytPlayer !== null && e.target !== this.ytPlayer)) {
+            return;
           }
-          this.lastEmittedMs = polled;
-          this.callbacks.onTimeUpdate(polled, this.durationMs);
-          this.callbacks.onPlayStateChange(playing);
+          const state = e.data;
+          const dur = (e.target.getDuration() || 0) * 1000;
+          if (dur > 0 && Math.abs(dur - this.durationMs) > 200) {
+            this.durationMs = dur;
+          }
+
+          if (state === 1) {
+            // PLAYING
+            this.ytBuffering = false;
+            this.isPlaying = true;
+            try {
+              e.target.setPlaybackRate(this.playbackRate);
+              e.target.setVolume?.(Math.round(this.volume * 100));
+              this.applyYouTubeLowQualityHint(e.target);
+            } catch {
+              // ignore
+            }
+            const polled = (e.target.getCurrentTime() || 0) * 1000;
+            const now = performance.now();
+            if (
+              this.pendingSeekTargetMs !== null &&
+              Math.abs(polled - this.pendingSeekTargetMs) <= 450
+            ) {
+              this.pendingSeekTargetMs = null;
+            }
+            const effectiveMs =
+              this.pendingSeekTargetMs !== null && now < this.pendingSeekDeadlineMs
+                ? this.pendingSeekTargetMs
+                : polled;
+            this.lastPolledYtMs = effectiveMs;
+            this.lastPollPerfMs = now;
+            this.lastEmittedMs = effectiveMs;
+            this.callbacks.onTimeUpdate(effectiveMs, this.durationMs);
+            this.callbacks.onPlayStateChange(true);
+            this.startClockLoop();
+            return;
+          }
+
+          if (state === 3) {
+            // BUFFERING: pause clock extrapolation briefly without dropping play state
+            this.ytBuffering = true;
+            if (this.durationMs > 0) {
+              this.callbacks.onTimeUpdate(this.lastEmittedMs, this.durationMs);
+            }
+            return;
+          }
+
+          if (state === 5) {
+            // CUED
+            this.ytBuffering = false;
+            if (this.durationMs > 0) {
+              this.callbacks.onReady(this.durationMs);
+            }
+            if (this.isPlaying) {
+              this.isPlaying = false;
+              this.stopClockLoop();
+              this.callbacks.onPlayStateChange(false);
+            }
+            return;
+          }
+
+          if (state === 2 || state === 0) {
+            // PAUSED or ENDED
+            this.ytBuffering = false;
+            this.isPlaying = false;
+            this.stopClockLoop();
+            const polled =
+              state === 0 && this.durationMs > 0
+                ? this.durationMs
+                : (e.target.getCurrentTime() || 0) * 1000;
+            if (state === 0) {
+              this.pendingSeekTargetMs = null;
+            }
+            const now = performance.now();
+            const effectiveMs =
+              this.pendingSeekTargetMs !== null && now < this.pendingSeekDeadlineMs
+                ? this.pendingSeekTargetMs
+                : polled;
+            this.lastPolledYtMs = effectiveMs;
+            this.lastPollPerfMs = now;
+            this.lastEmittedMs = effectiveMs;
+            this.callbacks.onTimeUpdate(effectiveMs, this.durationMs);
+            this.callbacks.onPlayStateChange(false);
+          }
         },
         onError: (e) => {
+          if (this.mode !== 'youtube') return;
+          this.ytLoading = false;
+          this.ytBuffering = false;
+          this.isPlaying = false;
+          this.pendingPlayOnLoad = false;
+          this.stopClockLoop();
           const codeMap: Record<number, string> = {
-            2: 'ID de vídeo YouTube inválido.',
+            2: 'ID de vídeo do YouTube inválido.',
             5: 'Erro no player HTML5 do YouTube.',
-            100: 'Vídeo não encontrado ou privado.',
-            101: 'O autor desabilitou reprodução incorporada deste vídeo.',
-            150: 'O autor desabilitou reprodução incorporada deste vídeo.',
+            100: 'Vídeo não encontrado ou privado no YouTube.',
+            101: 'O autor deste vídeo bloqueou reprodução incorporada fora do YouTube. Tente outro link (ex.: lyric video) ou abra um áudio local.',
+            150: 'O autor deste vídeo bloqueou reprodução incorporada fora do YouTube. Tente outro link (ex.: lyric video) ou abra um áudio local.',
+            153: 'Restrição de origem ao carregar o player do YouTube neste dispositivo.',
           };
-          this.callbacks.onError(codeMap[e.data] ?? `Erro YouTube (${e.data}).`);
+          this.callbacks.onError(codeMap[e.data] ?? `Erro ao reproduzir no YouTube (${e.data}).`);
         },
       },
     });
+    this.ytPlayer = player;
   }
 
   private attachDecodedAudioBuffer(buffer: AudioBuffer): void {
     this.destroyYouTube();
     this.stopLocal();
     this.decodedBuffer = buffer;
-    this.mode = 'local';
+    this.setMode('local');
     this.durationMs = (buffer.duration || 0) * 1000;
     this.bufferPosMs = 0;
     this.lastEmittedMs = 0;
@@ -698,7 +920,7 @@ export class CifraAudioController {
     const gen = ++this.loadGeneration;
     this.destroyYouTube();
     this.stopLocal();
-    this.mode = 'local';
+    this.setMode('local');
     this.decodingInProgress = true;
     this.pendingPlayOnLoad = autoPlay;
 
@@ -735,7 +957,7 @@ export class CifraAudioController {
     const gen = ++this.loadGeneration;
     this.destroyYouTube();
     this.stopLocal();
-    this.mode = 'local';
+    this.setMode('local');
     this.decodingInProgress = true;
     this.pendingPlayOnLoad = autoPlay;
 
@@ -891,7 +1113,7 @@ export class CifraAudioController {
     this.destroyYouTube();
     this.stopLocal();
     this.decodedBuffer = keepDecoded;
-    this.mode = 'local';
+    this.setMode('local');
     this.lastEmittedMs = 0;
     this.pendingSeekTargetMs = null;
 
@@ -905,7 +1127,11 @@ export class CifraAudioController {
   }
 
   public play(): void {
-    if (this.decodingInProgress) {
+    if (
+      this.decodingInProgress ||
+      this.ytLoading ||
+      (this.mode === 'youtube' && this.ytPlayer && !this.ytReady)
+    ) {
       this.pendingPlayOnLoad = true;
       return;
     }
@@ -921,14 +1147,20 @@ export class CifraAudioController {
     this.lastPollPerfMs = performance.now();
     if (this.mode === 'youtube' && this.ytPlayer) {
       try {
-        this.lastPolledYtMs = (this.ytPlayer.getCurrentTime() || 0) * 1000;
+        if (this.pendingSeekTargetMs === null) {
+          this.lastPolledYtMs = (this.ytPlayer.getCurrentTime() || 0) * 1000;
+        }
       } catch {
         // ignore
       }
+      this.isPlaying = true;
+      this.ytBuffering = false;
       this.ytPlayer.setPlaybackRate(this.playbackRate);
       this.ytPlayer.setVolume?.(Math.round(this.volume * 100));
+      this.applyYouTubeLowQualityHint(this.ytPlayer);
       this.ytPlayer.playVideo();
       this.startClockLoop();
+      this.callbacks.onPlayStateChange(true);
     } else if (this.shouldUseWsolaEngine()) {
       this.startPitchShiftedPlayback(this.getCurrentTimeMs());
     } else if (this.shouldUseWebAudioBuffer()) {
@@ -980,11 +1212,16 @@ export class CifraAudioController {
       return;
     }
     if (this.mode === 'youtube' && this.ytPlayer) {
-      this.ytPlayer.pauseVideo();
-      try {
-        this.lastPolledYtMs = (this.ytPlayer.getCurrentTime() || 0) * 1000;
-      } catch {
-        // ignore
+      this.ytBuffering = false;
+      if (this.ytReady) {
+        try {
+          this.ytPlayer.pauseVideo();
+          if (this.pendingSeekTargetMs === null) {
+            this.lastPolledYtMs = (this.ytPlayer.getCurrentTime() || 0) * 1000;
+          }
+        } catch {
+          // ignore
+        }
       }
     } else if (this.mode === 'local' && this.localAudio) {
       this.localAudio.pause();
@@ -1033,7 +1270,15 @@ export class CifraAudioController {
     }
 
     if (this.mode === 'youtube' && this.ytPlayer) {
-      this.ytPlayer.seekTo(clamped / 1000, true);
+      this.pendingSeekTargetMs = clamped;
+      this.pendingSeekDeadlineMs = performance.now() + 650;
+      if (this.ytReady) {
+        try {
+          this.ytPlayer.seekTo(clamped / 1000, true);
+        } catch {
+          // ignore transient seek error
+        }
+      }
     } else if (this.mode === 'local' && this.localAudio) {
       this.pendingSeekTargetMs = clamped;
       this.pendingSeekDeadlineMs = performance.now() + 450;
@@ -1054,10 +1299,12 @@ export class CifraAudioController {
     this.playbackRate = nextRate;
 
     if (this.mode === 'youtube' && this.ytPlayer) {
-      try {
-        this.ytPlayer.setPlaybackRate(this.playbackRate);
-      } catch {
-        // ignore unsupported rate
+      if (this.ytReady) {
+        try {
+          this.ytPlayer.setPlaybackRate(this.playbackRate);
+        } catch {
+          // ignore unsupported rate
+        }
       }
     } else if (this.mode === 'local' && this.decodedBuffer) {
       if (!wasPlaying) return;
@@ -1114,13 +1361,39 @@ export class CifraAudioController {
       return (this.localAudio.currentTime || 0) * 1000;
     }
     if (this.mode === 'youtube' && this.ytPlayer) {
+      if (!this.ytReady) {
+        return this.pendingSeekTargetMs ?? this.lastEmittedMs;
+      }
       try {
         const polled = (this.ytPlayer.getCurrentTime() || 0) * 1000;
         const now = performance.now();
+
+        if (this.pendingSeekTargetMs !== null) {
+          if (now < this.pendingSeekDeadlineMs) {
+            if (Math.abs(polled - this.pendingSeekTargetMs) <= 450) {
+              this.pendingSeekTargetMs = null;
+              this.lastPolledYtMs = polled;
+              this.lastPollPerfMs = now;
+              return polled;
+            }
+            if (!this.isPlaying || this.ytBuffering) {
+              return this.pendingSeekTargetMs;
+            }
+            const dtPending = Math.min(350, Math.max(0, now - this.lastPollPerfMs));
+            const interpPending = this.pendingSeekTargetMs + dtPending * this.playbackRate;
+            return Math.min(this.durationMs || interpPending, interpPending);
+          }
+          this.pendingSeekTargetMs = null;
+        }
+
         if (!this.isPlaying) {
           this.lastPolledYtMs = polled;
           this.lastPollPerfMs = now;
           return polled;
+        }
+        if (this.ytBuffering) {
+          this.lastPollPerfMs = now;
+          return this.lastPolledYtMs;
         }
         if (Math.abs(polled - this.lastPolledYtMs) > 5) {
           this.lastPolledYtMs = polled;
@@ -1141,7 +1414,8 @@ export class CifraAudioController {
   private triggerSeamlessLoopWrap(): void {
     if (this.loopA === null || this.loopB === null) return;
     const nowPerf = performance.now();
-    if (nowPerf - this.lastLoopTriggerPerfMs < 140) return;
+    const cooldownMs = this.mode === 'youtube' ? 450 : 140;
+    if (nowPerf - this.lastLoopTriggerPerfMs < cooldownMs) return;
     this.lastLoopTriggerPerfMs = nowPerf;
 
     // Dual-deck pre-cued swap for variable-speed local audio (zero seek stutter!)
@@ -1183,7 +1457,8 @@ export class CifraAudioController {
     if (this.waSource || this.pitchActive || !this.hasActiveLoop() || this.loopB === null) {
       return;
     }
-    // High-frequency 8ms boundary watcher ONLY while a variable-speed A-B loop is actively playing
+    // High-frequency boundary watcher while an A-B loop is actively playing (8ms for local dual-deck, 25ms for YouTube)
+    const intervalMs = this.mode === 'youtube' ? 25 : 8;
     this.loopTimerId = setInterval(() => {
       if (this.waSource || this.pitchActive || !this.hasActiveLoop() || this.loopB === null) {
         this.stopLoopTimer();
@@ -1200,7 +1475,7 @@ export class CifraAudioController {
       if (t >= this.loopB - leadMs) {
         this.triggerSeamlessLoopWrap();
       }
-    }, 8);
+    }, intervalMs);
   }
 
   private stopClockLoop(): void {
@@ -1218,7 +1493,7 @@ export class CifraAudioController {
     const tick = () => {
       const t = this.getCurrentTimeMs();
       const activePlaying = this.isCurrentlyPlaying();
-      if (this.mode === 'youtube' && this.ytPlayer) {
+      if (this.mode === 'youtube' && this.ytPlayer && this.ytReady) {
         try {
           const d = (this.ytPlayer.getDuration() || 0) * 1000;
           if (d > 0) this.durationMs = d;
@@ -1276,13 +1551,21 @@ export class CifraAudioController {
   }
 
   private destroyYouTube(): void {
+    this.ytReady = false;
+    this.ytLoading = false;
+    this.ytBuffering = false;
+    this.ytPendingVideoId = null;
     if (this.ytPlayer) {
       try {
+        this.ytPlayer.stopVideo?.();
         this.ytPlayer.destroy();
       } catch {
         // ignore
       }
       this.ytPlayer = null;
+    }
+    if (this.ytContainer) {
+      this.ytContainer.innerHTML = '';
     }
   }
 
@@ -1294,10 +1577,37 @@ export class CifraAudioController {
     this.loadedSourceKey = key;
   }
 
+  /**
+   * Stops playback immediately while switching songs without tearing down a warm YouTube iframe
+   * (so YouTube -> YouTube song switches reuse the same lightweight player instance in ~150ms).
+   */
+  public pauseForTrackSwitchPreserveYouTube(): void {
+    this.loadGeneration += 1;
+    this.decodingInProgress = false;
+    this.pendingPlayOnLoad = false;
+    this.pendingSeekTargetMs = null;
+    this.loadedSourceKey = null;
+    this.isPlaying = false;
+    this.ytBuffering = false;
+    this.durationMs = 0;
+    this.lastEmittedMs = 0;
+    this.lastPolledYtMs = 0;
+    this.stopClockLoop();
+    this.stopLocal();
+    if (this.ytPlayer && this.ytReady) {
+      try {
+        this.ytPlayer.pauseVideo();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   public unload(): void {
     this.loadGeneration += 1;
     this.decodingInProgress = false;
     this.pendingPlayOnLoad = false;
+    this.pendingSeekTargetMs = null;
     this.loadedSourceKey = null;
     this.isPlaying = false;
     this.durationMs = 0;
@@ -1306,6 +1616,7 @@ export class CifraAudioController {
     this.stopClockLoop();
     this.stopLocal();
     this.destroyYouTube();
+    this.setMode('none');
   }
 
   public dispose(): void {

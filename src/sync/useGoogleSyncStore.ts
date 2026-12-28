@@ -580,7 +580,15 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
       };
 
       const driveClient = new GoogleDriveClient(getToken);
-      return await downloadDriveAudioForSong(driveClient, song);
+      const allSongs = useCifraStore.getState().songs;
+      const limitMb = useSettingsStore.getState().localAudioLimitMb;
+      return await downloadDriveAudioForSong(driveClient, song, {
+        maxLocalAudioBytes: limitMb * 1024 * 1024,
+        driveBackedSongIds: new Set(
+          allSongs.filter((s) => Boolean(s.audio?.driveAudioFileId)).map((s) => s.id),
+        ),
+        existingSongIds: new Set(allSongs.map((s) => s.id)),
+      });
     } catch {
       return null;
     }
@@ -609,18 +617,29 @@ export const useGoogleSyncStore = create<GoogleSyncStoreState>((set, get) => ({
       };
 
       const driveClient = new GoogleDriveClient(getToken);
-      const { downloadedCount } = await downloadAllDriveAudiosOffline(
+      const allSongs = useCifraStore.getState().songs;
+      const limitMb = useSettingsStore.getState().localAudioLimitMb;
+      const { downloadedCount, stoppedByLimit } = await downloadAllDriveAudiosOffline(
         driveClient,
-        useCifraStore.getState().songs,
+        allSongs,
         (p) => set({ audioSyncProgress: p }),
+        {
+          maxLocalAudioBytes: limitMb * 1024 * 1024,
+          driveBackedSongIds: new Set(
+            allSongs.filter((s) => Boolean(s.audio?.driveAudioFileId)).map((s) => s.id),
+          ),
+          existingSongIds: new Set(allSongs.map((s) => s.id)),
+        },
       );
       set({ audioSyncProgress: null, audioSyncError: null });
       useCifraStore
         .getState()
         .showToast(
-          downloadedCount > 0
-            ? `${downloadedCount} áudio(s) baixado(s) para uso offline.`
-            : 'Todos os áudios do Drive já estão disponíveis offline.',
+          stoppedByLimit
+            ? `Limite local de áudio atingido (${downloadedCount} baixado(s)). Aumente o limite nas Configurações para baixar mais.`
+            : downloadedCount > 0
+              ? `${downloadedCount} áudio(s) baixado(s) para uso offline.`
+              : 'Todos os áudios do Drive já estão disponíveis offline.',
         );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao baixar áudios do Google Drive.';

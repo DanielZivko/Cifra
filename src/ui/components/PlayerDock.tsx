@@ -6,9 +6,11 @@ import {
   ExternalLink,
   FolderOpen,
   Link2,
+  Minus,
   MoreHorizontal,
   Pause,
   Play,
+  Plus,
   Radio,
   Repeat,
   RotateCcw,
@@ -31,12 +33,6 @@ import { AppSlider } from './CustomControls';
 import { VolumePopoverButton } from './VolumePopoverButton';
 import { useViewportClamp } from '../hooks/useViewportClamp';
 import { attachLocalAudioFileToActiveSong } from '../../audio/localAudioPersistence';
-import {
-  ensureYouTubeMp3Cached,
-  getYtCacheEntry,
-  isYouTubeMp3DownloadSupported,
-  useYtCacheStatus,
-} from '../../audio/ytCacheManager';
 import { triggerHaptic } from '../../platform/haptics';
 
 interface PlayerDockProps {
@@ -45,13 +41,14 @@ interface PlayerDockProps {
   onCollapseMobile?: () => void;
 }
 
-const SPEED_STEPS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+const SPEED_STEP = 0.05;
+const SPEED_MARKS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 const AUTO_COMPLETE_WARNING =
   'Essa ferramenta só funcionará adequadamente em músicas gravadas com metrônomo';
 
 function snapPlaybackRate(raw: number): number {
-  const snapped = Math.round(raw * 4) / 4;
-  return Math.max(0.25, Math.min(2.0, snapped));
+  const snapped = Math.round(raw * 20) / 20;
+  return Number(Math.max(0.25, Math.min(2.0, snapped)).toFixed(2));
 }
 
 function formatRate(rate: number): string {
@@ -173,8 +170,11 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
     triggerHaptic(18);
   };
 
-  const activeYtId = song.audio?.videoId || song.audio?.resolvedYoutubeId;
-  const { entry: ytCacheEntry, activeDownloadCount } = useYtCacheStatus(activeYtId);
+  const isYouTubeIframe = audioRuntime.backend === 'youtube';
+  const isCachedDriveMp3 =
+    audioRuntime.backend === 'local' &&
+    song.audio?.sourceType !== 'local' &&
+    Boolean(song.audio?.videoId || song.audio?.resolvedYoutubeId);
 
   useEffect(() => {
     setUrlInput(song.audio?.url ?? song.audio?.localFileName ?? '');
@@ -190,9 +190,9 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
 
     if (parsed.sourceType === 'youtube' && parsed.videoId) {
       const videoId = parsed.videoId;
-      const alreadyCached = getYtCacheEntry(videoId).status === 'cached';
 
-      // 1. Immediately persist the YouTube link on THIS song so switching songs NEVER loses it!
+      // 1. Immediately persist the YouTube link on THIS song; useSongAudioLoader loads via YouTube IFrame API
+      // (or reuses an existing offline/Drive MP3 if one was previously synced).
       updateAudioRuntime({ error: null });
       setAudioConfig(
         {
@@ -203,15 +203,7 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
         undefined,
         targetSongId,
       );
-
-      const ytSupported = isYouTubeMp3DownloadSupported();
-      if (!alreadyCached && ytSupported) {
-        showToast(`Link salvo em "${targetSongTitle}" — baixando MP3 em segundo plano...`);
-      } else if (!alreadyCached && !ytSupported) {
-        showToast(
-          `Link salvo em "${targetSongTitle}" — download direto do YouTube não disponível no celular.`,
-        );
-      }
+      showToast(`Áudio do YouTube vinculado em "${targetSongTitle}" — aperte Espaço para tocar.`);
 
       // 2. Fetch metadata in background scoped strictly to targetSongId
       void fetchLinkMetadata(parsed).then((meta) => {
@@ -225,29 +217,6 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
           meta,
           targetSongId,
         );
-      });
-
-      // 3. Kick off (or join) detached background MP3 cache download (never falls back to YouTube IFrame!)
-      void ensureYouTubeMp3Cached(videoId).then((res) => {
-        const latestSong = useCifraStore
-          .getState()
-          .songs.find((s) => s.id === targetSongId);
-        const label = latestSong?.meta.title.trim() || targetSongTitle;
-        if (res.ok && res.audioUrl) {
-          if (!alreadyCached) {
-            useCifraStore
-              .getState()
-              .showToast(
-                res.cached
-                  ? `MP3 recuperado do cache: "${label}"`
-                  : `MP3 baixado em cache: "${label}"`,
-              );
-          }
-        } else if (useCifraStore.getState().activeSongId === targetSongId) {
-          useCifraStore.getState().updateAudioRuntime({
-            error: res.error ?? 'Não foi possível baixar o MP3 do YouTube.',
-          });
-        }
       });
       return;
     }
@@ -732,34 +701,22 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
               Áudio Local
             </span>
           )}
-          {ytCacheEntry.status === 'downloading' && (
-            <span
-              data-testid="yt-downloading-badge"
-              className="shrink-0 rounded-lg bg-amber-500/20 px-2 py-1 text-[10px] font-medium text-amber-300 animate-pulse"
-            >
-              {activeDownloadCount > 1
-                ? `Baixando MP3 (${activeDownloadCount})...`
-                : 'Baixando MP3...'}
-            </span>
-          )}
-          {ytCacheEntry.status !== 'downloading' && activeDownloadCount > 0 && (
-            <span
-              data-testid="yt-bg-downloading-badge"
-              title={`${activeDownloadCount} download(s) de MP3 em andamento em segundo plano`}
-              className="shrink-0 rounded-lg bg-amber-500/15 px-2 py-1 text-[10px] font-medium text-amber-300/90 animate-pulse"
-            >
-              {activeDownloadCount === 1
-                ? '1 MP3 em 2º plano...'
-                : `${activeDownloadCount} MP3s em 2º plano...`}
-            </span>
-          )}
-          {ytCacheEntry.status === 'cached' && (
+          {isCachedDriveMp3 && !audioRuntime.error && (
             <span
               data-testid="yt-cached-badge"
-              title="Áudio MP3 salvo em cache temporário local (funciona mesmo em vídeos bloqueados!)"
+              title="Áudio MP3 salvo em cache local/Google Drive (funciona offline e com transposição)"
               className="shrink-0 rounded-lg bg-emerald-500/20 px-2 py-1 text-[10px] font-semibold text-emerald-300"
             >
               MP3 Cache
+            </span>
+          )}
+          {isYouTubeIframe && !audioRuntime.error && (
+            <span
+              data-testid="yt-iframe-badge"
+              title="Áudio via YouTube IFrame (menor qualidade para abrir rápido · sem transposição de áudio)"
+              className="shrink-0 rounded-lg bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-400/30"
+            >
+              YouTube
             </span>
           )}
         </div>
@@ -885,21 +842,45 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
                   </div>
                 </div>
 
-                {/* Snapping range slider locked to 0.25x steps (0.25x -> 2x) */}
-                <AppSlider
-                  min={0.25}
-                  max={2}
-                  step={0.25}
-                  value={snapPlaybackRate(audioRuntime.playbackRate)}
-                  ariaLabel="Slider de velocidade"
-                  onChange={(val) => handleSetSpeed(val)}
-                  className="w-full"
-                />
+                {/* Fine 0.05x step slider (0.25x -> 2x) with -0.05x / +0.05x nudge buttons */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="Diminuir velocidade em 0.05x"
+                    title="-0.05x"
+                    disabled={audioRuntime.playbackRate <= 0.25}
+                    onClick={() => handleSetSpeed(audioRuntime.playbackRate - SPEED_STEP)}
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[#323232] text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition cursor-pointer"
+                  >
+                    <Minus className="h-3 w-3" />
+                  </button>
+                  <div className="flex-1 min-w-0">
+                    <AppSlider
+                      min={0.25}
+                      max={2}
+                      step={SPEED_STEP}
+                      value={snapPlaybackRate(audioRuntime.playbackRate)}
+                      ariaLabel="Slider de velocidade"
+                      onChange={(val) => handleSetSpeed(val)}
+                      className="w-full"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Aumentar velocidade em 0.05x"
+                    title="+0.05x"
+                    disabled={audioRuntime.playbackRate >= 2}
+                    onClick={() => handleSetSpeed(audioRuntime.playbackRate + SPEED_STEP)}
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[#323232] text-neutral-200 hover:bg-white/15 disabled:opacity-35 transition cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                </div>
 
-                {/* Visual 0.25x step detents aligned exactly to slider thumb positions */}
-                <div className="mt-1.5 px-[7px]">
+                {/* Visual quick-jump reference marks aligned to slider track */}
+                <div className="mt-1.5 px-[36px]">
                   <div className="relative h-6 w-full">
-                    {SPEED_STEPS.map((step) => {
+                    {SPEED_MARKS.map((step) => {
                       const pct = ((step - 0.25) / 1.75) * 100;
                       const isActive = Math.abs(audioRuntime.playbackRate - step) < 0.01;
                       const showLabel = step === 0.25 || step === 1 || step === 2;
@@ -1002,10 +983,10 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
               className={`flex h-8 w-8 items-center justify-center rounded-xl transition ${
                 sourcePopoverOpen
                   ? 'bg-amber-400 text-neutral-950'
-                  : ytCacheEntry.status === 'downloading'
-                    ? 'bg-amber-500/25 text-amber-300 ring-1 ring-amber-400/50 animate-pulse'
-                    : song.audio?.sourceType === 'local' || ytCacheEntry.status === 'cached'
-                      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                  : song.audio?.sourceType === 'local' || isCachedDriveMp3
+                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+                    : isYouTubeIframe
+                      ? 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/35'
                       : 'bg-[#2a2a2a] text-neutral-200 hover:bg-[#444444]'
               }`}
             >
@@ -1029,14 +1010,17 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
                       Áudio Local
                     </span>
                   )}
-                  {ytCacheEntry.status === 'cached' && (
+                  {isCachedDriveMp3 && !audioRuntime.error && (
                     <span className="rounded-md bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                       MP3 Cache
                     </span>
                   )}
-                  {ytCacheEntry.status === 'downloading' && (
-                    <span className="rounded-md bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 animate-pulse">
-                      Baixando MP3...
+                  {isYouTubeIframe && !audioRuntime.error && (
+                    <span
+                      data-testid="yt-iframe-badge-mobile"
+                      className="rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-400/30"
+                    >
+                      YouTube
                     </span>
                   )}
                 </div>
@@ -1140,15 +1124,37 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
                       )}
                     </div>
                   </div>
-                  <AppSlider
-                    min={0.25}
-                    max={2}
-                    step={0.25}
-                    value={snapPlaybackRate(audioRuntime.playbackRate)}
-                    ariaLabel="Slider de velocidade mobile"
-                    onChange={(val) => handleSetSpeed(val)}
-                    className="w-full"
-                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="Diminuir velocidade em 0.05x"
+                      disabled={audioRuntime.playbackRate <= 0.25}
+                      onClick={() => handleSetSpeed(audioRuntime.playbackRate - SPEED_STEP)}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#323232] text-neutral-200 active:bg-white/20 disabled:opacity-35 transition"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <div className="flex-1 min-w-0">
+                      <AppSlider
+                        min={0.25}
+                        max={2}
+                        step={SPEED_STEP}
+                        value={snapPlaybackRate(audioRuntime.playbackRate)}
+                        ariaLabel="Slider de velocidade mobile"
+                        onChange={(val) => handleSetSpeed(val)}
+                        className="w-full"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Aumentar velocidade em 0.05x"
+                      disabled={audioRuntime.playbackRate >= 2}
+                      onClick={() => handleSetSpeed(audioRuntime.playbackRate + SPEED_STEP)}
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#323232] text-neutral-200 active:bg-white/20 disabled:opacity-35 transition"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                   <div className="mt-1 flex justify-between text-[9.5px] font-mono text-neutral-400">
                     <span>0.25x</span>
                     <span>1x</span>
@@ -1213,9 +1219,20 @@ export const PlayerDock: React.FC<PlayerDockProps> = ({
         </div>
       </div>
 
-      {/* Error message if any */}
+      {/* Error message if any (with 1-click local file fallback when YouTube embed is blocked) */}
       {audioRuntime.error && (
-        <div className="mt-1.5 text-[11px] text-rose-300">{audioRuntime.error}</div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-rose-300">
+          <span>{audioRuntime.error}</span>
+          {(isYouTubeIframe || /youtube|incorporada/i.test(audioRuntime.error)) && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="rounded-md bg-white/10 px-2 py-0.5 text-[10.5px] font-semibold text-neutral-100 hover:bg-amber-400 hover:text-neutral-950 transition cursor-pointer"
+            >
+              Abrir arquivo local
+            </button>
+          )}
+        </div>
       )}
 
       {/* Wide Bottom Timeline Scrubber with Click+Drag, Beat Tick Marks & Loop A-B */}

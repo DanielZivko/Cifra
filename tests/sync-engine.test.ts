@@ -1,7 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createDemoLibrary, createNewSong } from '../src/core/model/defaults';
 import type { Setlist, SongDocument } from '../src/core/model/types';
-import { createEmptySyncState, type PersistedSyncState } from '../src/store/db';
+import {
+  clearAudioLastPlayedForTests,
+  createEmptySyncState,
+  getLocalStorageUsage,
+  loadAudioLastPlayedMap,
+  recordAudioPlayedAt,
+  selectAudioFilesToEvictForLimit,
+  type PersistedSyncState,
+} from '../src/store/db';
+import {
+  clampLocalAudioLimitMb,
+  DEFAULT_LOCAL_AUDIO_LIMIT_MB,
+  formatAudioLimitMb,
+  LOCAL_AUDIO_LIMIT_MAX_MB,
+  LOCAL_AUDIO_LIMIT_MIN_MB,
+  localAudioLimitMbToStopIndex,
+} from '../src/store/useSettingsStore';
 import {
   DRIVE_MANIFEST_FILENAME,
   GoogleDriveClient,
@@ -1319,5 +1335,72 @@ describe('large library sync resilience', () => {
       globalThis.fetch = origFetch;
       resetYtCacheManagerForTests();
     }
+  });
+
+  it('evicts least-recently-played Drive audios to enforce local cache limit while protecting unbacked-up local-only files', async () => {
+    const MB = 1024 * 1024;
+    const entries = [
+      // Downloaded earliest, but played MOST RECENTLY -> MUST BE KEPT!
+      { songId: 's_played_recent', sizeBytes: 15 * MB, updatedAt: 1000, origin: 'drive' as const },
+      // Downloaded second, never played -> LEAST RECENTLY USED -> EVICTED 1st!
+      { songId: 's_lru_1', sizeBytes: 12 * MB, updatedAt: 2000, origin: 'drive' as const },
+      // Local-only file NEVER synced to Drive -> PROTECTED against data loss!
+      { songId: 's_local_only', sizeBytes: 10 * MB, updatedAt: 500, origin: 'local' as const },
+      // Downloaded third, played moderately old -> EVICTED 2nd!
+      { songId: 's_lru_2', sizeBytes: 14 * MB, updatedAt: 3000, origin: 'drive' as const },
+      // Local file that HAS a Drive backup -> eligible if needed
+      { songId: 's_local_backed', sizeBytes: 8 * MB, updatedAt: 4000, origin: 'local' as const },
+    ];
+
+    // Total existing = 59 MB. Limit = 40 MB. Incoming = 10 MB -> need remaining <= 30 MB -> must free >= 29 MB.
+    // LRU order among evictable: s_lru_1 (2000, 12MB) -> s_lru_2 (3500, 14MB) -> s_local_backed (4000, 8MB) -> s_played_recent (9000, 15MB)
+    const plan = selectAudioFilesToEvictForLimit(entries, {
+      maxBytes: 40 * MB,
+      incomingBytes: 10 * MB,
+      protectSongId: 's_incoming',
+      lastPlayedBySongId: {
+        s_played_recent: 9000,
+        s_lru_2: 3500,
+      },
+      driveBackedSongIds: new Set(['s_played_recent', 's_lru_1', 's_lru_2', 's_local_backed']),
+      existingSongIds: new Set(['s_played_recent', 's_lru_1', 's_local_only', 's_lru_2', 's_local_backed']),
+    });
+
+    // Freed 12 + 14 + 8 = 34 MB -> remaining = 25 MB (+ 10 MB incoming = 35 MB <= 40 MB)
+    expect(plan.evictedSongIds).toEqual(['s_lru_1', 's_lru_2', 's_local_backed']);
+    expect(plan.evictedSongIds).not.toContain('s_local_only');
+    expect(plan.evictedSongIds).not.toContain('s_played_recent');
+    expect(plan.remainingBytes + 10 * MB).toBeLessThanOrEqual(40 * MB);
+
+    // Re-downloading an already-cached song replaces its own bytes and NEVER evicts itself
+    const replacePlan = selectAudioFilesToEvictForLimit(entries, {
+      maxBytes: 60 * MB,
+      incomingBytes: 15 * MB,
+      protectSongId: 's_played_recent',
+      driveBackedSongIds: new Set(['s_played_recent', 's_lru_1', 's_lru_2', 's_local_backed']),
+    });
+    expect(replacePlan.evictedSongIds).toEqual([]);
+
+    // Limit slider clamp & formatting (20 MB .. 2 GB, default 500 MB)
+    expect(DEFAULT_LOCAL_AUDIO_LIMIT_MB).toBe(500);
+    expect(clampLocalAudioLimitMb(5)).toBe(LOCAL_AUDIO_LIMIT_MIN_MB);
+    expect(clampLocalAudioLimitMb(9999)).toBe(LOCAL_AUDIO_LIMIT_MAX_MB);
+    expect(formatAudioLimitMb(20)).toBe('20 MB');
+    expect(formatAudioLimitMb(500)).toBe('500 MB');
+    expect(formatAudioLimitMb(1024)).toBe('1 GB');
+    expect(formatAudioLimitMb(2048)).toBe('2 GB');
+    expect(localAudioLimitMbToStopIndex(20)).toBe(0);
+    expect(localAudioLimitMbToStopIndex(2048)).toBeGreaterThan(10);
+
+    // Local playback timestamp helper + local storage usage fallback
+    clearAudioLastPlayedForTests();
+    recordAudioPlayedAt('song_x', 12345);
+    expect(loadAudioLastPlayedMap().song_x).toBe(12345);
+    clearAudioLastPlayedForTests();
+
+    const demo = createDemoLibrary();
+    const usage = await getLocalStorageUsage({ fallbackSongs: demo.songs });
+    expect(usage.songCount).toBe(demo.songs.length);
+    expect(usage.songsBytes).toBeGreaterThan(0);
   });
 });

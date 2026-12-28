@@ -74,6 +74,7 @@ import {
 } from '../../core/pdf/pdfExporter';
 import {
   buildSongSetlistMap,
+  computeFilteredAndSortedAllSongs,
   EN_COLLATOR,
   formatSetlistAsWhatsAppText,
   getLibrarySongIndex,
@@ -798,135 +799,42 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
   const effectiveLastViewed =
     allSongsSortBy === 'lastViewed' ? lastViewedBySongId : EMPTY_LAST_VIEWED;
 
-  const filteredAllSongs = useMemo(() => {
-    if (!showAllSongsPane) return EMPTY_SONGS;
-    const dir = allSongsSortDir === 'desc' ? -1 : 1;
-
-    const filtered = songs.filter((s) => {
-      const idx = getSongIndexMeta(s);
-      if (normalizedAllQ) {
-        if (
-          !idx.lowerTitle.includes(normalizedAllQ) &&
-          !idx.lowerComposer.includes(normalizedAllQ) &&
-          !idx.lowerGenre.includes(normalizedAllQ) &&
-          !idx.lowerVersion.includes(normalizedAllQ)
-        ) {
-          return false;
-        }
+  const { filteredSongs: filteredAllSongs, groups: allSongsGroups, orderedSongIds: visibleAllSongIds } =
+    useMemo(() => {
+      if (!showAllSongsPane) {
+        return {
+          filteredSongs: EMPTY_SONGS,
+          groups: [],
+          orderedSongIds: [] as string[],
+        };
       }
-      if (activeArtistFilter) {
-        if (activeArtistFilter === '__none__') {
-          if (idx.artistKey !== '') return false;
-        } else if (idx.artistKey !== activeArtistFilter) {
-          return false;
-        }
-      }
-      if (activeGenreFilter) {
-        if (activeGenreFilter === '__none__') {
-          if (idx.genreKey !== '') return false;
-        } else if (idx.genreKey !== activeGenreFilter) {
-          return false;
-        }
-      }
-      if (activeKeyFilter) {
-        if (getSongWrittenKey(s).label !== activeKeyFilter) return false;
-      }
-      if (allSongsFilterAudio) {
-        const st = idx.audioStatus;
-        if (allSongsFilterAudio === 'has-audio' && st === 'none') return false;
-        if (allSongsFilterAudio === 'synced' && st !== 'synced') return false;
-        if (allSongsFilterAudio === 'no-audio' && st !== 'none') return false;
-      }
-      if (allSongsFilterOrphan) {
-        if ((songSetlistMap.get(s.id)?.length ?? 0) > 0) return false;
-      }
-      if (allSongsFilterMultiVersion) {
-        if (!idx.normTitle || !multiVersionTitleKeys.has(idx.normTitle)) return false;
-      }
-      return true;
-    });
-
-    const bpmById =
-      allSongsSortBy === 'bpm'
-        ? new Map<string, number | null>(
-            filtered.map((s) => [s.id, getEffectiveSongBpm(s).bpm ?? null]),
-          )
-        : null;
-
-    return [...filtered].sort((a, b) => {
-      const titleCmp = PT_BR_COLLATOR.compare(a.meta.title || '', b.meta.title || '');
-
-      if (allSongsSortBy === 'alpha') {
-        return titleCmp * dir;
-      }
-
-      if (allSongsSortBy === 'bpm') {
-        const ba = bpmById?.get(a.id) ?? null;
-        const bb = bpmById?.get(b.id) ?? null;
-        const hasA = ba !== null && ba > 0;
-        const hasB = bb !== null && bb > 0;
-        if (!hasA && !hasB) return titleCmp;
-        if (!hasA) return 1;
-        if (!hasB) return -1;
-        if (ba !== bb) return (ba - bb) * dir;
-        return titleCmp;
-      }
-
-      if (allSongsSortBy === 'lastViewed') {
-        const va = effectiveLastViewed[a.id] ?? 0;
-        const vb = effectiveLastViewed[b.id] ?? 0;
-        const hasA = va > 0;
-        const hasB = vb > 0;
-        if (!hasA && !hasB) return titleCmp;
-        if (!hasA) return 1;
-        if (!hasB) return -1;
-        if (va !== vb) return (va - vb) * dir;
-        return titleCmp;
-      }
-
-      // 'lastEdited'
-      const ea = a.updatedAt ?? 0;
-      const eb = b.updatedAt ?? 0;
-      if (ea === 0 && eb === 0) return titleCmp;
-      if (ea === 0) return 1;
-      if (eb === 0) return -1;
-      if (ea !== eb) return (ea - eb) * dir;
-      return titleCmp;
-    });
-  }, [
-    showAllSongsPane,
-    songs,
-    normalizedAllQ,
-    activeArtistFilter,
-    activeGenreFilter,
-    activeKeyFilter,
-    allSongsFilterAudio,
-    allSongsFilterOrphan,
-    allSongsFilterMultiVersion,
-    songSetlistMap,
-    multiVersionTitleKeys,
-    allSongsSortBy,
-    allSongsSortDir,
-    effectiveLastViewed,
-  ]);
-
-  // Group filteredAllSongs by normalized title preserving sort order
-  const allSongsGroups = useMemo(() => {
-    if (!showAllSongsPane) return [];
-    const groups: Array<{ key: string; title: string; items: SongDocument[] }> = [];
-    const byKey = new Map<string, { key: string; title: string; items: SongDocument[] }>();
-    for (const song of filteredAllSongs) {
-      const k = getSongIndexMeta(song).normTitle || `__id_${song.id}`;
-      let grp = byKey.get(k);
-      if (!grp) {
-        grp = { key: k, title: song.meta.title || 'Sem Título', items: [] };
-        byKey.set(k, grp);
-        groups.push(grp);
-      }
-      grp.items.push(song);
-    }
-    return groups;
-  }, [filteredAllSongs, showAllSongsPane]);
+      return computeFilteredAndSortedAllSongs(songs, setlists, {
+        query: normalizedAllQ,
+        artist: activeArtistFilter,
+        genre: activeGenreFilter,
+        key: activeKeyFilter,
+        audio: allSongsFilterAudio,
+        orphan: allSongsFilterOrphan,
+        multiVersion: allSongsFilterMultiVersion,
+        sortBy: allSongsSortBy,
+        sortDir: allSongsSortDir,
+        lastViewedBySongId: effectiveLastViewed,
+      });
+    }, [
+      showAllSongsPane,
+      songs,
+      setlists,
+      normalizedAllQ,
+      activeArtistFilter,
+      activeGenreFilter,
+      activeKeyFilter,
+      allSongsFilterAudio,
+      allSongsFilterOrphan,
+      allSongsFilterMultiVersion,
+      allSongsSortBy,
+      allSongsSortDir,
+      effectiveLastViewed,
+    ]);
 
   // New filter/search result -> restart progressive rendering from the top (skip initial mount to preserve scroll!)
   const prevAllResultSigRef = useRef<string | null>(null);
@@ -941,12 +849,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
     prevAllResultSigRef.current = allResultSig;
     setAllVisibleGroupCount(ALL_SONGS_PAGE_SIZE);
   }, [allResultSig, showAllSongsPane, setAllVisibleGroupCount]);
-
-  // Flat visible order of song IDs in "Todas as músicas" for Shift+Click range selection & Select All
-  const visibleAllSongIds = useMemo(
-    () => allSongsGroups.flatMap((g) => g.items.map((s) => s.id)),
-    [allSongsGroups],
-  );
 
   // Select a song from the Sidebar and hand ArrowUp/ArrowDown focus to the Sidebar song list
   const selectSongFromSidebar = (songId: string, setlistId: string | null) => {

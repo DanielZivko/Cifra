@@ -1,7 +1,13 @@
 import type { SongDocument } from '../core/model/types';
 import { genId } from '../core/model/defaults';
 import { isNativeMacApp } from '../platform/tauriBridge';
-import { deleteAudioFileFromDb, loadAudioFileFromDb, saveAudioFileToDb } from '../store/db';
+import {
+  deleteAudioFileFromDb,
+  evictOldestLocalAudiosForLimit,
+  getLocalStorageUsage,
+  loadAudioFileFromDb,
+  saveAudioFileToDb,
+} from '../store/db';
 import { getYtCacheEntry, isYouTubeMp3DownloadSupported } from '../audio/ytCacheManager';
 import type { DriveBinaryFileInfo, DriveSyncStorage } from './googleDriveClient';
 
@@ -577,12 +583,23 @@ export async function syncLocalAndYouTubeAudiosToDrive(input: {
   };
 }
 
+export interface DownloadDriveAudioOptions {
+  /** Maximum local device audio cache limit in bytes (evicts least-recently-played Drive audios first) */
+  maxLocalAudioBytes?: number;
+  /** Songs known to have Drive backups (eligible for safe re-downloadable eviction) */
+  driveBackedSongIds?: Set<string>;
+  /** All currently existing song IDs (records outside this set are orphaned and safe to evict) */
+  existingSongIds?: Set<string>;
+}
+
 /**
- * Downloads a song's Drive-backed audio on demand and caches it in IndexedDB for instant offline playback.
+ * Downloads a song's Drive-backed audio on demand and caches it in IndexedDB for instant offline playback,
+ * enforcing the user's configured local audio cache limit via LRU eviction.
  */
 export async function downloadDriveAudioForSong(
   storage: DriveSyncStorage,
   song: SongDocument,
+  options: DownloadDriveAudioOptions = {},
 ): Promise<File | null> {
   const fileId = song.audio?.driveAudioFileId;
   if (!fileId || !storage.downloadBinaryFile) return null;
@@ -615,21 +632,60 @@ export async function downloadDriveAudioForSong(
     return new File([bytes], fileName, { type: mimeType });
   }
 
-  await saveAudioFileToDb(song.id, localAudioId, fileName, mimeType, bytes);
+  if (
+    typeof options.maxLocalAudioBytes === 'number' &&
+    Number.isFinite(options.maxLocalAudioBytes) &&
+    options.maxLocalAudioBytes > 0
+  ) {
+    await evictOldestLocalAudiosForLimit({
+      maxBytes: options.maxLocalAudioBytes,
+      incomingBytes: bytes.byteLength,
+      protectSongId: song.id,
+      driveBackedSongIds: options.driveBackedSongIds,
+      existingSongIds: options.existingSongIds,
+    });
+  }
+
+  await saveAudioFileToDb(song.id, localAudioId, fileName, mimeType, bytes, {
+    origin: 'drive',
+  });
   return new File([bytes], fileName, { type: mimeType });
 }
 
 /**
- * Pre-downloads all Drive-synced audios missing from local IndexedDB (great for offline gig prep on Android/iPad).
+ * Pre-downloads all Drive-synced audios missing from local IndexedDB (great for offline gig prep on Android/iPad),
+ * stopping cleanly if the configured local audio storage limit is reached so mobile data is never wasted.
  */
 export async function downloadAllDriveAudiosOffline(
   storage: DriveSyncStorage,
   songs: SongDocument[],
   onProgress?: (progress: AudioSyncProgress) => void,
-): Promise<{ downloadedCount: number; skippedCount: number }> {
+  options: DownloadDriveAudioOptions = {},
+): Promise<{ downloadedCount: number; skippedCount: number; stoppedByLimit: boolean }> {
   const targets = songs.filter((s) => Boolean(s.audio?.driveAudioFileId));
+  const driveBackedSongIds =
+    options.driveBackedSongIds ?? new Set(targets.map((s) => s.id));
+  const existingSongIds = options.existingSongIds ?? new Set(songs.map((s) => s.id));
+  const maxBytes =
+    typeof options.maxLocalAudioBytes === 'number' &&
+    Number.isFinite(options.maxLocalAudioBytes) &&
+    options.maxLocalAudioBytes > 0
+      ? options.maxLocalAudioBytes
+      : null;
+
   let downloadedCount = 0;
   let skippedCount = 0;
+  let stoppedByLimit = false;
+  let batchDownloadedBytes = 0;
+  let baseNonEvictableBytes = 0;
+
+  if (maxBytes !== null) {
+    const usage = await getLocalStorageUsage({
+      driveBackedSongIds,
+      existingSongIds,
+    });
+    baseNonEvictableBytes = Math.max(0, usage.audioBytes - usage.evictableAudioBytes);
+  }
 
   for (let i = 0; i < targets.length; i += 1) {
     const song = targets[i];
@@ -639,25 +695,54 @@ export async function downloadAllDriveAudiosOffline(
       isCachedAudioValidForSong(existing.bytes, song, existing.mimeType, existing.fileName)
     ) {
       skippedCount += 1;
+      if (maxBytes !== null) {
+        batchDownloadedBytes += existing.sizeBytes ?? existing.bytes.byteLength;
+      }
       continue;
     }
+
+    if (maxBytes !== null) {
+      const estSize = song.audio?.driveAudioSizeBytes ?? 0;
+      if (
+        downloadedCount + skippedCount > 0 &&
+        baseNonEvictableBytes + batchDownloadedBytes + estSize > maxBytes
+      ) {
+        stoppedByLimit = true;
+        break;
+      }
+    }
+
     onProgress?.({
       mode: 'download',
       done: i,
       total: targets.length,
       currentFileName: song.meta.title || song.audio?.driveAudioFileName,
     });
-    const file = await downloadDriveAudioForSong(storage, song);
-    if (file) downloadedCount += 1;
+    const file = await downloadDriveAudioForSong(storage, song, {
+      maxLocalAudioBytes: maxBytes ?? undefined,
+      driveBackedSongIds,
+      existingSongIds,
+    });
+    if (file) {
+      downloadedCount += 1;
+      batchDownloadedBytes += file.size;
+    }
     onProgress?.({
       mode: 'download',
       done: i + 1,
       total: targets.length,
       currentFileName: song.meta.title || song.audio?.driveAudioFileName,
     });
+
+    if (maxBytes !== null && baseNonEvictableBytes + batchDownloadedBytes >= maxBytes) {
+      if (i < targets.length - 1) {
+        stoppedByLimit = true;
+      }
+      break;
+    }
   }
 
-  return { downloadedCount, skippedCount };
+  return { downloadedCount, skippedCount, stoppedByLimit };
 }
 
 /**

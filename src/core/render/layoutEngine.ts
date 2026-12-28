@@ -2226,6 +2226,7 @@ export function layoutSongScene(
               width: box.width + 3,
               height: box.height + 3,
               position: rhy.position,
+              nextCaretX: box.nextCaretX,
               events: box.events,
             });
           });
@@ -2759,4 +2760,29 @@ export function layoutSongScene(
     height: isSingleLineStrip ? (pages[0]?.height ?? PAGE_HEIGHT) : PAGE_HEIGHT,
     pages,
   };
+}
+
+/**
+ * Computes the trimmed vertical page height used by both Visualization Mode and PDF Export,
+ * removing unused blank paper below the lowest musical content while preserving clean bottom padding
+ * (and space for the page number footer on multi-page charts).
+ */
+export function computeTrimmedPageHeight(page: RenderPage, totalPages: number): number {
+  if (page.measureBoxes.length === 0) return page.height;
+  let maxBottomY = 0;
+  for (const mb of page.measureBoxes) {
+    maxBottomY = Math.max(maxBottomY, mb.y + mb.height);
+    for (const ab of mb.annotations) {
+      maxBottomY = Math.max(maxBottomY, ab.y + ab.height);
+    }
+    for (const rb of mb.rhythmBoxes ?? []) {
+      maxBottomY = Math.max(maxBottomY, rb.y + rb.height);
+    }
+    if (mb.navJumpBox) {
+      maxBottomY = Math.max(maxBottomY, mb.navJumpBox.y + mb.navJumpBox.height);
+    }
+  }
+  if (maxBottomY <= 0) return page.height;
+  const bottomPad = totalPages > 1 ? 30 : 24;
+  return Math.min(page.height, Math.max(220, Math.ceil(maxBottomY + bottomPad)));
 }

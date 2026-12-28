@@ -4,7 +4,7 @@ import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import { createDemoLibrary, makeMeasure } from '../src/core/model/defaults';
 import { autoCompactMeasures } from '../src/core/patterns/patternEngine';
-import { layoutSongScene } from '../src/core/render/layoutEngine';
+import { computeTrimmedPageHeight, layoutSongScene } from '../src/core/render/layoutEngine';
 import { PAGE_HEIGHT, PAGE_WIDTH } from '../src/core/render/sceneTypes';
 import {
   exportSongsToPdfBytes,
@@ -64,8 +64,10 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     const parsedPdf = await PDFDocument.load(singlePdf);
     expect(parsedPdf.getPageCount()).toBe(1);
     const { width, height } = parsedPdf.getPage(0).getSize();
+    const expectedTrimmedHeight = computeTrimmedPageHeight(scene.pages[0], scene.pages.length);
     expect(width).toBeCloseTo(PAGE_WIDTH, 1);
-    expect(height).toBeCloseTo(PAGE_HEIGHT, 1);
+    expect(height).toBeCloseTo(expectedTrimmedHeight, 1);
+    expect(height).toBeLessThan(PAGE_HEIGHT);
 
     // Export full multi-song setlist songbook PDF (including auto-compacted Volta Casas 1 & 2 AND Stacked Complex Chords + Custom Widths!)
     const compactedDemo = {
@@ -993,5 +995,60 @@ describe('Unified RenderScene & 1:1 Vector PDF Parity', () => {
     const pdfBytes = await exportSongsToPdfBytes([song], fonts);
     const parsedPdf = await PDFDocument.load(pdfBytes);
     expect(parsedPdf.getPageCount()).toBe(2);
+
+    // Both pages match Visualization Mode trimmed heights (no empty blank paper at the bottom!)
+    const p0Size = parsedPdf.getPage(0).getSize();
+    const p1Size = parsedPdf.getPage(1).getSize();
+    expect(p0Size.width).toBeCloseTo(PAGE_WIDTH, 1);
+    expect(p0Size.height).toBeCloseTo(computeTrimmedPageHeight(scene.pages[0], 2), 1);
+    expect(p0Size.height).toBeLessThan(PAGE_HEIGHT);
+    expect(p1Size.width).toBeCloseTo(PAGE_WIDTH, 1);
+    expect(p1Size.height).toBeCloseTo(computeTrimmedPageHeight(scene.pages[1], 2), 1);
+    expect(p1Size.height).toBeLessThan(PAGE_HEIGHT);
+  });
+
+  it('embeds Visualization Mode form highlighter strokes behind musical ink on pure white PDF paper for single and setlist PDFs', async () => {
+    const { songs } = createDemoLibrary();
+    const songWithRepeats = songs[0]; // "O Mar Serenou" has repeat barlines |: and :|
+    const fonts = loadLocalFontBytes();
+
+    const plainBytes = await exportSongsToPdfBytes([songWithRepeats], fonts);
+    const highlightedBytes = await exportSongsToPdfBytes([songWithRepeats], fonts, {
+      formHighlightColor: 'yellow',
+      formHighlightGroups: { repeats: true, nav: true, voltasAndCounts: true },
+    });
+    const disabledGroupsBytes = await exportSongsToPdfBytes([songWithRepeats], fonts, {
+      formHighlightColor: 'yellow',
+      formHighlightGroups: { repeats: false, nav: false, voltasAndCounts: false },
+    });
+
+    const plainPdf = await PDFDocument.load(plainBytes);
+    const highlightedPdf = await PDFDocument.load(highlightedBytes);
+    const disabledGroupsPdf = await PDFDocument.load(disabledGroupsBytes);
+
+    expect(plainPdf.getPageCount()).toBe(1);
+    expect(highlightedPdf.getPageCount()).toBe(1);
+    expect(disabledGroupsPdf.getPageCount()).toBe(1);
+
+    // Highlighted PDF contains extra vector paths + ExtGState opacity definitions for the chisel-tip strokes
+    expect(highlightedBytes.byteLength).toBeGreaterThan(plainBytes.byteLength);
+    // When all highlight groups are unchecked, no highlighter strokes are drawn
+    expect(disabledGroupsBytes.byteLength).toBe(plainBytes.byteLength);
+
+    // Multi-song Setlist PDF with active highlighter preserves trimmed page heights on every song
+    const setlistBytes = await exportSongsToPdfBytes(songs, fonts, {
+      formHighlightColor: 'orange',
+      formHighlightGroups: { repeats: true, nav: true, voltasAndCounts: true },
+    });
+    const setlistPdf = await PDFDocument.load(setlistBytes);
+    expect(setlistPdf.getPageCount()).toBeGreaterThanOrEqual(songs.length);
+
+    if (process.env.CIFRA_WRITE_PREVIEW_DIR) {
+      fs.mkdirSync(process.env.CIFRA_WRITE_PREVIEW_DIR, { recursive: true });
+      fs.writeFileSync(
+        path.join(process.env.CIFRA_WRITE_PREVIEW_DIR, 'stage_highlighted_preview.pdf'),
+        highlightedBytes,
+      );
+    }
   });
 });

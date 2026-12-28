@@ -141,9 +141,27 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
     seekStageAutoScrollBeat(nextBeatTenths / 10);
   };
 
+  const isYouTubeAudio = audioRuntime.backend === 'youtube';
+
   const pitchBadge =
-    !useVirtualTimeline && hasAudioLinked && stageTransposeSemitones !== 0
+    !useVirtualTimeline && hasAudioLinked && !isYouTubeAudio && stageTransposeSemitones !== 0
       ? `${stageTransposeSemitones > 0 ? '+' : ''}${stageTransposeSemitones} st`
+      : null;
+
+  const ytStageBadge =
+    !useVirtualTimeline && hasAudioLinked && isYouTubeAudio
+      ? stageTransposeSemitones !== 0
+        ? {
+            testId: 'stage-yt-original-pitch-badge',
+            label: 'YT · tom orig.',
+            title:
+              'Áudio via YouTube toca no tom original (a cifra foi transposta apenas visualmente)',
+          }
+        : {
+            testId: 'stage-yt-badge',
+            label: 'YouTube',
+            title: 'Reproduzindo áudio via YouTube (tom original · sem transposição de áudio)',
+          }
       : null;
 
   const autoScrollBpmBadge = isLineMode
@@ -268,6 +286,16 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
             </span>
           )}
 
+          {ytStageBadge && (
+            <span
+              data-testid={ytStageBadge.testId}
+              title={ytStageBadge.title}
+              className="shrink-0 rounded-md bg-white/8 px-1.5 py-0.5 text-[10px] font-medium text-neutral-300 ring-1 ring-white/15 whitespace-nowrap"
+            >
+              {ytStageBadge.label}
+            </span>
+          )}
+
           <VolumePopoverButton
             audioController={audioController}
             testIdPrefix="stage"
@@ -323,6 +351,16 @@ export const StageMiniPlayer: React.FC<StageMiniPlayerProps> = ({ audioControlle
           </span>
         </div>
       </div>
+
+      {!useVirtualTimeline && audioRuntime.error && (
+        <div
+          data-testid="stage-audio-error"
+          className="mt-1 truncate text-[11px] text-rose-300"
+          title={audioRuntime.error}
+        >
+          {audioRuntime.error}
+        </div>
+      )}
     </footer>
   );
 };

@@ -84,7 +84,9 @@ export async function attachLocalAudioFileToActiveSong(
       }
     }
 
-    await saveAudioFileToDb(song.id, localAudioId, storedName, mimeType, bytes);
+    await saveAudioFileToDb(song.id, localAudioId, storedName, mimeType, bytes, {
+      origin: 'local',
+    });
 
     if (isNativeMacApp()) {
       const url = `/api/local-audio/save?songId=${encodeURIComponent(song.id)}&filename=${encodeURIComponent(storedName)}`;
@@ -129,7 +131,9 @@ export async function restoreLocalAudioFileForSong(song: SongDocument): Promise<
           const fileName = song.audio.localFileName || 'audio.mp3';
           const mimeType = res.headers.get('Content-Type') || 'audio/mpeg';
           const localAudioId = song.audio.localAudioId ?? genId('aud');
-          await saveAudioFileToDb(song.id, localAudioId, fileName, mimeType, bytes);
+          await saveAudioFileToDb(song.id, localAudioId, fileName, mimeType, bytes, {
+            origin: 'local',
+          });
           return new File([bytes], fileName, { type: mimeType });
         }
       }

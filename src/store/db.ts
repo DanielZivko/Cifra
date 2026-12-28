@@ -8,7 +8,34 @@ export interface StoredAudioFile {
   fileName: string;
   mimeType: string;
   bytes: ArrayBuffer;
+  /** Cached byte length so storage inspection never requires loading multiple ArrayBuffers at once */
+  sizeBytes?: number;
+  /** 'drive' when downloaded from Google Drive cache; 'local' when attached locally on this device */
+  origin?: 'drive' | 'local';
   updatedAt: number;
+}
+
+export interface LocalStorageUsageStats {
+  songCount: number;
+  songsBytes: number;
+  audioCount: number;
+  audioBytes: number;
+  evictableAudioCount: number;
+  evictableAudioBytes: number;
+}
+
+export interface StoredAudioEvictionCandidate {
+  songId: string;
+  sizeBytes: number;
+  updatedAt: number;
+  origin?: 'drive' | 'local';
+}
+
+export interface AudioCacheEvictionResult {
+  evictedSongIds: string[];
+  evictedBytes: number;
+  remainingBytes: number;
+  remainingCount: number;
 }
 
 export interface SyncedEntityMeta {
@@ -413,12 +440,312 @@ export async function replaceSyncedLibraryInDb(
   });
 }
 
+const localAudioStorageListeners = new Set<() => void>();
+
+export function subscribeLocalAudioStorageChange(listener: () => void): () => void {
+  localAudioStorageListeners.add(listener);
+  return () => {
+    localAudioStorageListeners.delete(listener);
+  };
+}
+
+function notifyLocalAudioStorageChange(): void {
+  localAudioStorageListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // Ignore listener error
+    }
+  });
+}
+
+const AUDIO_LAST_PLAYED_STORAGE_KEY = 'cifra_audio_last_played_v1';
+
+export function loadAudioLastPlayedMap(): Record<string, number> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(AUDIO_LAST_PLAYED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        clean[k] = v;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function recordAudioPlayedAt(songId: string, now = Date.now()): void {
+  if (!songId) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const map = loadAudioLastPlayedMap();
+    map[songId] = now;
+    localStorage.setItem(AUDIO_LAST_PLAYED_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearAudioLastPlayedForTests(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(AUDIO_LAST_PLAYED_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length * 2;
+}
+
+/**
+ * Pure deterministic LRU eviction planner:
+ * - Protects `protectSongId` (the file currently being downloaded/played).
+ * - Protects local-only files with no Google Drive backup against permanent data loss
+ *   (only evicts `origin === 'drive'`, songs present in `driveBackedSongIds`, or orphaned
+ *   cache records whose song no longer exists in `existingSongIds`).
+ * - Evicts the least-recently-played files first (`max(updatedAt, lastPlayedBySongId[songId])`),
+ *   freeing just enough space so `remainingBytes + incomingBytes <= maxBytes`.
+ */
+export function selectAudioFilesToEvictForLimit(
+  entries: StoredAudioEvictionCandidate[],
+  options: {
+    maxBytes: number;
+    incomingBytes: number;
+    protectSongId?: string;
+    lastPlayedBySongId?: Record<string, number>;
+    driveBackedSongIds?: Set<string>;
+    existingSongIds?: Set<string>;
+  },
+): AudioCacheEvictionResult {
+  const {
+    maxBytes,
+    incomingBytes,
+    protectSongId,
+    lastPlayedBySongId = {},
+    driveBackedSongIds,
+    existingSongIds,
+  } = options;
+
+  const safeMaxBytes = Math.max(0, maxBytes);
+  const safeIncoming = Math.max(0, incomingBytes);
+
+  // Exclude protectSongId from current total because it is about to be replaced/written with incomingBytes
+  const others = entries.filter((e) => e.songId !== protectSongId);
+  let totalBytes = others.reduce((acc, e) => acc + Math.max(0, e.sizeBytes), 0);
+  let remainingCount = others.length;
+
+  if (totalBytes + safeIncoming <= safeMaxBytes) {
+    return {
+      evictedSongIds: [],
+      evictedBytes: 0,
+      remainingBytes: totalBytes,
+      remainingCount,
+    };
+  }
+
+  const isEvictable = (entry: StoredAudioEvictionCandidate): boolean => {
+    if (entry.origin === 'drive') return true;
+    if (driveBackedSongIds?.has(entry.songId)) return true;
+    if (existingSongIds && !existingSongIds.has(entry.songId)) return true;
+    return false;
+  };
+
+  const candidates = others
+    .filter(isEvictable)
+    .map((entry) => ({
+      entry,
+      lastUsedAt: Math.max(entry.updatedAt || 0, lastPlayedBySongId[entry.songId] || 0),
+    }))
+    .sort((a, b) => {
+      if (a.lastUsedAt !== b.lastUsedAt) return a.lastUsedAt - b.lastUsedAt;
+      if (a.entry.updatedAt !== b.entry.updatedAt) return a.entry.updatedAt - b.entry.updatedAt;
+      return a.entry.songId.localeCompare(b.entry.songId);
+    });
+
+  const evictedSongIds: string[] = [];
+  let evictedBytes = 0;
+
+  for (const { entry } of candidates) {
+    if (totalBytes + safeIncoming <= safeMaxBytes) break;
+    const sz = Math.max(0, entry.sizeBytes);
+    evictedSongIds.push(entry.songId);
+    evictedBytes += sz;
+    totalBytes = Math.max(0, totalBytes - sz);
+    remainingCount = Math.max(0, remainingCount - 1);
+  }
+
+  return {
+    evictedSongIds,
+    evictedBytes,
+    remainingBytes: totalBytes,
+    remainingCount,
+  };
+}
+
+/**
+ * Inspects local device storage usage for charts (`cifraDb.songs`) and local audio files (`cifraDb.audioFiles`).
+ * Uses sequential IndexedDB cursors (`.each()`) so even gigabytes of cached audio never spike RAM.
+ */
+export async function getLocalStorageUsage(options?: {
+  fallbackSongs?: SongDocument[];
+  driveBackedSongIds?: Set<string>;
+  existingSongIds?: Set<string>;
+}): Promise<LocalStorageUsageStats> {
+  const fallbackSongs = options?.fallbackSongs ?? [];
+  const driveBackedSongIds = options?.driveBackedSongIds;
+  const existingSongIds = options?.existingSongIds;
+
+  let songCount = 0;
+  let songsBytes = 0;
+  let audioCount = 0;
+  let audioBytes = 0;
+  let evictableAudioCount = 0;
+  let evictableAudioBytes = 0;
+
+  if (!hasIndexedDb()) {
+    for (const song of fallbackSongs) {
+      songCount += 1;
+      songsBytes += utf8ByteLength(JSON.stringify(song));
+    }
+    return {
+      songCount,
+      songsBytes,
+      audioCount,
+      audioBytes,
+      evictableAudioCount,
+      evictableAudioBytes,
+    };
+  }
+
+  try {
+    await cifraDb.songs.each((song) => {
+      songCount += 1;
+      songsBytes += utf8ByteLength(JSON.stringify(song));
+    });
+    if (songCount === 0 && fallbackSongs.length > 0) {
+      for (const song of fallbackSongs) {
+        songCount += 1;
+        songsBytes += utf8ByteLength(JSON.stringify(song));
+      }
+    }
+    await cifraDb.audioFiles.each((rec) => {
+      const sz =
+        typeof rec.sizeBytes === 'number' && Number.isFinite(rec.sizeBytes) && rec.sizeBytes >= 0
+          ? rec.sizeBytes
+          : rec.bytes?.byteLength ?? 0;
+      audioCount += 1;
+      audioBytes += sz;
+      const canEvict =
+        rec.origin === 'drive' ||
+        Boolean(driveBackedSongIds?.has(rec.songId)) ||
+        Boolean(existingSongIds && !existingSongIds.has(rec.songId));
+      if (canEvict) {
+        evictableAudioCount += 1;
+        evictableAudioBytes += sz;
+      }
+    });
+  } catch {
+    if (songCount === 0 && fallbackSongs.length > 0) {
+      for (const song of fallbackSongs) {
+        songCount += 1;
+        songsBytes += utf8ByteLength(JSON.stringify(song));
+      }
+    }
+  }
+
+  return {
+    songCount,
+    songsBytes,
+    audioCount,
+    audioBytes,
+    evictableAudioCount,
+    evictableAudioBytes,
+  };
+}
+
+/**
+ * Enforces the user's local audio cache limit before persisting a newly downloaded Drive audio,
+ * evicting the least-recently-played Drive-backed audio files from IndexedDB.
+ */
+export async function evictOldestLocalAudiosForLimit(options: {
+  maxBytes: number;
+  incomingBytes: number;
+  protectSongId?: string;
+  driveBackedSongIds?: Set<string>;
+  existingSongIds?: Set<string>;
+  lastPlayedBySongId?: Record<string, number>;
+}): Promise<AudioCacheEvictionResult> {
+  if (!hasIndexedDb()) {
+    return {
+      evictedSongIds: [],
+      evictedBytes: 0,
+      remainingBytes: 0,
+      remainingCount: 0,
+    };
+  }
+
+  const entries: StoredAudioEvictionCandidate[] = [];
+  try {
+    await cifraDb.audioFiles.each((rec) => {
+      entries.push({
+        songId: rec.songId,
+        sizeBytes:
+          typeof rec.sizeBytes === 'number' && Number.isFinite(rec.sizeBytes) && rec.sizeBytes >= 0
+            ? rec.sizeBytes
+            : rec.bytes?.byteLength ?? 0,
+        updatedAt: rec.updatedAt ?? 0,
+        origin: rec.origin,
+      });
+    });
+  } catch {
+    return {
+      evictedSongIds: [],
+      evictedBytes: 0,
+      remainingBytes: 0,
+      remainingCount: 0,
+    };
+  }
+
+  const plan = selectAudioFilesToEvictForLimit(entries, {
+    maxBytes: options.maxBytes,
+    incomingBytes: options.incomingBytes,
+    protectSongId: options.protectSongId,
+    lastPlayedBySongId: options.lastPlayedBySongId ?? loadAudioLastPlayedMap(),
+    driveBackedSongIds: options.driveBackedSongIds,
+    existingSongIds: options.existingSongIds,
+  });
+
+  if (plan.evictedSongIds.length > 0) {
+    try {
+      await cifraDb.audioFiles.bulkDelete(plan.evictedSongIds);
+      notifyLocalAudioStorageChange();
+    } catch {
+      // Graceful no-op
+    }
+  }
+
+  return plan;
+}
+
 export async function saveAudioFileToDb(
   songId: string,
   localAudioId: string,
   fileName: string,
   mimeType: string,
   bytes: ArrayBuffer,
+  options: { origin?: 'drive' | 'local'; updatedAt?: number } = {},
 ): Promise<void> {
   if (!hasIndexedDb()) return;
   try {
@@ -428,8 +755,11 @@ export async function saveAudioFileToDb(
       fileName,
       mimeType,
       bytes,
-      updatedAt: Date.now(),
+      sizeBytes: bytes.byteLength,
+      origin: options.origin ?? 'local',
+      updatedAt: options.updatedAt ?? Date.now(),
     });
+    notifyLocalAudioStorageChange();
   } catch {
     // Graceful no-op
   }
@@ -448,6 +778,7 @@ export async function deleteAudioFileFromDb(songId: string): Promise<void> {
   if (!hasIndexedDb()) return;
   try {
     await cifraDb.audioFiles.delete(songId);
+    notifyLocalAudioStorageChange();
   } catch {
     // Graceful no-op
   }

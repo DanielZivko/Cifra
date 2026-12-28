@@ -58,6 +58,8 @@ import {
   parseIrealToCifraBundle,
 } from '../core/import/irealImporter';
 import {
+  computeFilteredAndSortedAllSongs,
+  getLibrarySongIndex,
   matchAndBuildIrealPlaylists,
   type IrealPlaylistInput,
   type RecreateIrealPlaylistsSummary,
@@ -165,12 +167,107 @@ export interface SecondaryChordEditState {
   text: string;
 }
 
+export interface RhythmSelectionRange {
+  anchorMeasure: number;
+  anchorRhythmId: string;
+  anchorEventIndex: number;
+  focusMeasure: number;
+  focusRhythmId: string;
+  focusEventIndex: number;
+}
+
 export interface RhythmEditState {
   measureIndex: number;
   rhythmId: string | null;
   position: 'above' | 'below';
   /** 0-based start offset in quarter-note beats inside the measure */
   startBeatOffset: number;
+  /** Currently selected event index inside active rhythm.events, or null when appending at end */
+  selectedEventIndex: number | null;
+  /** Optional multi-event selection range (same annotation or spanning across measures) */
+  selection: RhythmSelectionRange | null;
+  /** When true with a selected figure, entering a figure inserts BEFORE the selected figure instead of replacing */
+  insertMode: boolean;
+}
+
+export interface RhythmEventRef {
+  measureIndex: number;
+  rhythmId: string;
+  eventIndex: number;
+}
+
+export interface ResolvedRhythmSelection {
+  kind: 'none' | 'events';
+  events: RhythmEventRef[];
+}
+
+export function flattenSongRhythmEvents(
+  song: Pick<SongDocument, 'measures'>,
+  position?: 'above' | 'below',
+): RhythmEventRef[] {
+  const flat: RhythmEventRef[] = [];
+  for (let mIdx = 0; mIdx < song.measures.length; mIdx += 1) {
+    const list = song.measures[mIdx]?.rhythmAnnotations;
+    if (!list || list.length === 0) continue;
+    const ordered = [...list]
+      .filter((r) => !position || r.position === position)
+      .sort((a, b) => (a.startBeatOffset ?? 0) - (b.startBeatOffset ?? 0));
+    for (const rhy of ordered) {
+      for (let eIdx = 0; eIdx < rhy.events.length; eIdx += 1) {
+        flat.push({ measureIndex: mIdx, rhythmId: rhy.id, eventIndex: eIdx });
+      }
+    }
+  }
+  return flat;
+}
+
+export function resolveRhythmSelection(
+  song: Pick<SongDocument, 'measures'>,
+  edit: RhythmEditState | null,
+): ResolvedRhythmSelection {
+  if (!edit) return { kind: 'none', events: [] };
+
+  if (edit.selection) {
+    const sel = edit.selection;
+    const flat = flattenSongRhythmEvents(song);
+    const anchorFlat = flat.findIndex(
+      (it) =>
+        it.measureIndex === sel.anchorMeasure &&
+        it.rhythmId === sel.anchorRhythmId &&
+        it.eventIndex === sel.anchorEventIndex,
+    );
+    const focusFlat = flat.findIndex(
+      (it) =>
+        it.measureIndex === sel.focusMeasure &&
+        it.rhythmId === sel.focusRhythmId &&
+        it.eventIndex === sel.focusEventIndex,
+    );
+    if (anchorFlat !== -1 && focusFlat !== -1) {
+      const lo = Math.min(anchorFlat, focusFlat);
+      const hi = Math.max(anchorFlat, focusFlat);
+      return { kind: 'events', events: flat.slice(lo, hi + 1) };
+    }
+  }
+
+  if (edit.selectedEventIndex !== null && edit.rhythmId) {
+    const rhy = song.measures[edit.measureIndex]?.rhythmAnnotations?.find(
+      (r) => r.id === edit.rhythmId,
+    );
+    if (rhy && edit.selectedEventIndex >= 0 && edit.selectedEventIndex < rhy.events.length) {
+      return {
+        kind: 'events',
+        events: [
+          {
+            measureIndex: edit.measureIndex,
+            rhythmId: edit.rhythmId,
+            eventIndex: edit.selectedEventIndex,
+          },
+        ],
+      };
+    }
+  }
+
+  return { kind: 'none', events: [] };
 }
 
 export interface StaffSelectionRange {
@@ -322,7 +419,104 @@ function getNextAutoVersionLabel(songs: SongDocument[], normTitle: string): stri
   return `Versão ${Math.max(2, maxNum + 1)}`;
 }
 
+/**
+ * Stable navigation order snapshot used when stepping sequentially through "Todas as músicas"
+ * while sorted by "Última visualizada" (`lastViewed`), preventing `recordSongViewed` from
+ * reordering the list mid-swipe and causing an A <-> B ping-pong loop.
+ */
+let stageLastViewedNavSnapshot: {
+  criteriaSig: string;
+  songsRef: SongDocument[];
+  setlistsRef: Setlist[];
+  orderedSongIds: string[];
+} | null = null;
+
+function buildAllSongsCriteriaSignature(
+  settings: ReturnType<typeof useSettingsStore.getState>,
+): string {
+  return JSON.stringify([
+    settings.sidebarAllQuery.trim().toLowerCase(),
+    settings.allSongsFilterArtist,
+    settings.allSongsFilterGenre,
+    settings.allSongsFilterKey,
+    settings.allSongsFilterAudio,
+    settings.allSongsFilterOrphan,
+    settings.allSongsFilterMultiVersion,
+    settings.allSongsSortBy,
+    settings.allSongsSortDir,
+  ]);
+}
+
+/**
+ * Resolves the exact ordered song list for Visualization Mode navigation (swipe, arrows, StageViewBar):
+ * - When a setlist is active (`activeSetlistId !== null`), follows that setlist's entries.
+ * - When opened from "Todas as músicas" (`activeSetlistId === null`), respects ALL active filters,
+ *   search query, title grouping, and sort order selected by the user.
+ */
+export function resolveStageNavigationSongs(
+  songs: SongDocument[],
+  setlists: Setlist[],
+  activeSetlistId: string | null,
+  settings: ReturnType<typeof useSettingsStore.getState> = useSettingsStore.getState(),
+  options: { preserveLastViewedSnapshot?: boolean } = {},
+): SongDocument[] {
+  if (activeSetlistId !== null) {
+    const currentSl = setlists.find((sl) => sl.id === activeSetlistId);
+    if (currentSl) {
+      const entries = getSetlistEntries(currentSl, songs);
+      if (entries.length > 0) return entries.map((e) => e.song);
+    }
+  }
+
+  const criteriaSig = buildAllSongsCriteriaSignature(settings);
+  if (
+    settings.allSongsSortBy === 'lastViewed' &&
+    options.preserveLastViewedSnapshot &&
+    stageLastViewedNavSnapshot &&
+    stageLastViewedNavSnapshot.criteriaSig === criteriaSig &&
+    stageLastViewedNavSnapshot.songsRef === songs &&
+    stageLastViewedNavSnapshot.setlistsRef === setlists
+  ) {
+    const { songById } = getLibrarySongIndex(songs);
+    const resolved = stageLastViewedNavSnapshot.orderedSongIds
+      .map((id) => songById.get(id))
+      .filter((s): s is SongDocument => Boolean(s));
+    if (resolved.length > 0) return resolved;
+  }
+
+  const { orderedSongs, orderedSongIds } = computeFilteredAndSortedAllSongs(songs, setlists, {
+    query: settings.sidebarAllQuery,
+    artist: settings.allSongsFilterArtist,
+    genre: settings.allSongsFilterGenre,
+    key: settings.allSongsFilterKey,
+    audio: settings.allSongsFilterAudio,
+    orphan: settings.allSongsFilterOrphan,
+    multiVersion: settings.allSongsFilterMultiVersion,
+    sortBy: settings.allSongsSortBy,
+    sortDir: settings.allSongsSortDir,
+    lastViewedBySongId: settings.lastViewedBySongId,
+  });
+
+  if (settings.allSongsSortBy === 'lastViewed') {
+    stageLastViewedNavSnapshot = {
+      criteriaSig,
+      songsRef: songs,
+      setlistsRef: setlists,
+      orderedSongIds,
+    };
+  } else {
+    stageLastViewedNavSnapshot = null;
+  }
+
+  return orderedSongs.length > 0 ? orderedSongs : songs;
+}
+
+let steppingViaSetlistNavigation = false;
+
+export type AudioBackend = 'none' | 'local' | 'youtube';
+
 export interface AudioRuntimeState {
+  backend: AudioBackend;
   isPlaying: boolean;
   currentTimeMs: number;
   durationMs: number;
@@ -511,12 +705,31 @@ interface CifraStoreState {
   commitSecondaryChordEdit: (advanceToNextSlot?: boolean) => void;
   cancelSecondaryChordEdit: () => void;
   setSlotSecondaryChord: (measureIndex: number, slotIndex: number, text: string) => void;
-  startRhythmEdit: (measureIndex?: number, rhythmId?: string, slotIndex?: number) => void;
+  startRhythmEdit: (
+    measureIndex?: number,
+    rhythmId?: string,
+    slotIndex?: number,
+    eventIndex?: number | null,
+  ) => void;
   retargetRhythmEdit: (measureIndex: number, slotIndex?: number) => void;
+  selectRhythmEvent: (
+    measureIndex: number,
+    rhythmId: string,
+    eventIndex: number | null,
+    extend?: boolean,
+  ) => void;
+  selectAllRhythmEvents: () => void;
+  clearRhythmSelection: () => void;
+  toggleRhythmInsertMode: () => void;
+  stepRhythmCursor: (delta: -1 | 1, extend?: boolean) => void;
   stepRhythmCell: (delta: -1 | 1) => void;
   setRhythmStartOffset: (offsetQ: number) => void;
   closeRhythmEdit: () => void;
+  inputRhythmFigure: (duration: RhythmDuration, options?: { insertBefore?: boolean }) => void;
   appendRhythmFigure: (duration: RhythmDuration) => void;
+  toggleSelectedRhythmDot: () => void;
+  toggleSelectedRhythmTie: () => void;
+  toggleSelectedRhythmRest: () => void;
   toggleLastRhythmDot: () => void;
   toggleLastRhythmTie: () => void;
   toggleLastRhythmRest: () => void;
@@ -961,6 +1174,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     redoStack: [],
 
     audioRuntime: {
+      backend: 'none',
       isPlaying: false,
       currentTimeMs: 0,
       durationMs: 0,
@@ -1092,6 +1306,10 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
       saveLastActiveSongId(songId);
       useSettingsStore.getState().recordSongViewed(songId);
+      if (!steppingViaSetlistNavigation) {
+        // Manual song selection refreshes the `lastViewed` snapshot to match the freshly updated list
+        stageLastViewedNavSnapshot = null;
+      }
       set({
         ...(trimmedOutgoing ? { songs: nextSongs } : {}),
         activeSongId: songId,
@@ -2693,14 +2911,33 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const currentSl = state.activeSetlistId
         ? state.setlists.find((sl) => sl.id === state.activeSetlistId)
         : undefined;
-      const pool = currentSl
-        ? getSetlistEntries(currentSl, state.songs).map((e) => e.song)
-        : state.songs;
-      const effectivePool = pool.length > 0 ? pool : state.songs;
+      const effectivePool = resolveStageNavigationSongs(
+        state.songs,
+        state.setlists,
+        currentSl ? currentSl.id : null,
+        useSettingsStore.getState(),
+        { preserveLastViewedSnapshot: true },
+      );
+      if (effectivePool.length === 0) return;
       const idx = effectivePool.findIndex((s) => s.id === active.id);
-      if (idx === -1 || effectivePool.length <= 1) return;
+      if (idx === -1) {
+        const target = delta > 0 ? effectivePool[0] : effectivePool[effectivePool.length - 1];
+        steppingViaSetlistNavigation = true;
+        try {
+          state.selectSong(target.id, currentSl ? currentSl.id : null);
+        } finally {
+          steppingViaSetlistNavigation = false;
+        }
+        return;
+      }
+      if (effectivePool.length <= 1) return;
       const nextIdx = (idx + delta + effectivePool.length) % effectivePool.length;
-      state.selectSong(effectivePool[nextIdx].id, currentSl ? currentSl.id : null);
+      steppingViaSetlistNavigation = true;
+      try {
+        state.selectSong(effectivePool[nextIdx].id, currentSl ? currentSl.id : null);
+      } finally {
+        steppingViaSetlistNavigation = false;
+      }
     },
     toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
     toggleSidebarExpanded: () => set((s) => ({ sidebarExpanded: !s.sidebarExpanded })),
@@ -2800,7 +3037,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     cancelInlineTextEdit: () => set({ inlineTextEdit: null, editorMode: 'chord' }),
 
-    startRhythmEdit: (measureIndex, rhythmId, slotIndex) => {
+    startRhythmEdit: (measureIndex, rhythmId, slotIndex, eventIndex = null) => {
       const state = get();
       const song = state.getActiveSong();
       const mIdx = Math.max(
@@ -2817,6 +3054,10 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         if (existing) {
           const offsetQ = Math.max(0, existing.startBeatOffset ?? 0);
           const matchingSlot = startBeatOffsetToSlotIndex(m, offsetQ, ts);
+          const clampedEventIdx =
+            eventIndex !== null && eventIndex >= 0 && eventIndex < existing.events.length
+              ? eventIndex
+              : null;
           set({
             inlineTextEdit: null,
             secondaryChordEdit: null,
@@ -2828,6 +3069,9 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
               rhythmId: existing.id,
               position: existing.position,
               startBeatOffset: offsetQ,
+              selectedEventIndex: clampedEventIdx,
+              selection: null,
+              insertMode: false,
             },
             staffEdit: null,
           });
@@ -2859,6 +3103,9 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           rhythmId: matchingAtOffset?.id ?? null,
           position: matchingAtOffset?.position ?? 'above',
           startBeatOffset: matchingAtOffset ? (matchingAtOffset.startBeatOffset ?? 0) : offsetQ,
+          selectedEventIndex: null,
+          selection: null,
+          insertMode: false,
         },
         staffEdit: null,
       });
@@ -2899,8 +3146,302 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           rhythmId: matching?.id ?? null,
           position: matching?.position ?? state.rhythmEdit.position,
           startBeatOffset: matching ? (matching.startBeatOffset ?? 0) : offsetQ,
+          selectedEventIndex: null,
+          selection: null,
+          insertMode: false,
         },
       });
+    },
+
+    selectRhythmEvent: (measureIndex, rhythmId, eventIndex, extend = false) => {
+      const state = get();
+      const song = state.getActiveSong();
+      const mIdx = Math.max(0, Math.min(measureIndex, song.measures.length - 1));
+      const m = song.measures[mIdx];
+      const rhy = m?.rhythmAnnotations?.find((r) => r.id === rhythmId);
+      if (!m || !rhy) return;
+
+      if (!state.rhythmEdit) {
+        get().startRhythmEdit(mIdx, rhythmId, undefined, eventIndex);
+        return;
+      }
+
+      const ts = getEffectiveTimeSignature(song.measures, song.meta.timeSignature, mIdx);
+      const offsetQ = Math.max(0, rhy.startBeatOffset ?? 0);
+      const matchingSlot = startBeatOffsetToSlotIndex(m, offsetQ, ts);
+      const clampedIdx =
+        eventIndex !== null && eventIndex >= 0 && eventIndex < rhy.events.length
+          ? eventIndex
+          : null;
+
+      let nextSelection: RhythmSelectionRange | null = null;
+      if (extend && clampedIdx !== null) {
+        const prev = state.rhythmEdit;
+        const anchorMeasure = prev.selection?.anchorMeasure ?? prev.measureIndex;
+        const anchorRhythmId = prev.selection?.anchorRhythmId ?? prev.rhythmId ?? rhy.id;
+        const anchorEventIndex =
+          prev.selection !== null
+            ? prev.selection.anchorEventIndex
+            : prev.selectedEventIndex ?? clampedIdx;
+        nextSelection = {
+          anchorMeasure,
+          anchorRhythmId,
+          anchorEventIndex,
+          focusMeasure: mIdx,
+          focusRhythmId: rhy.id,
+          focusEventIndex: clampedIdx,
+        };
+      }
+
+      set({
+        cursor: { measureIndex: mIdx, slotIndex: matchingSlot },
+        selection: null,
+        rhythmEdit: {
+          ...state.rhythmEdit,
+          measureIndex: mIdx,
+          rhythmId: rhy.id,
+          position: rhy.position,
+          startBeatOffset: offsetQ,
+          selectedEventIndex: clampedIdx,
+          selection: nextSelection,
+          insertMode: clampedIdx === null || nextSelection !== null ? false : state.rhythmEdit.insertMode,
+        },
+      });
+    },
+
+    selectAllRhythmEvents: () => {
+      const state = get();
+      const edit = state.rhythmEdit;
+      if (!edit || !edit.rhythmId) return;
+      const song = state.getActiveSong();
+      const rhy = song.measures[edit.measureIndex]?.rhythmAnnotations?.find(
+        (r) => r.id === edit.rhythmId,
+      );
+      if (!rhy || rhy.events.length === 0) return;
+
+      const resolved = resolveRhythmSelection(song, edit);
+      const alreadyAllInCurrent =
+        resolved.events.length === rhy.events.length &&
+        resolved.events.every(
+          (e) => e.measureIndex === edit.measureIndex && e.rhythmId === rhy.id,
+        );
+
+      if (alreadyAllInCurrent) {
+        // Second Ctrl+A extends across contiguous measures containing rhythms in the same position
+        let loM = edit.measureIndex;
+        let hiM = edit.measureIndex;
+        const hasPosRhythm = (mi: number) =>
+          Boolean(
+            song.measures[mi]?.rhythmAnnotations?.some(
+              (r) => r.position === edit.position && r.events.length > 0,
+            ),
+          );
+        while (loM > 0 && hasPosRhythm(loM - 1)) loM -= 1;
+        while (hiM < song.measures.length - 1 && hasPosRhythm(hiM + 1)) hiM += 1;
+
+        const flat = flattenSongRhythmEvents(song, edit.position).filter(
+          (it) => it.measureIndex >= loM && it.measureIndex <= hiM,
+        );
+        if (flat.length > 0) {
+          const first = flat[0];
+          const last = flat[flat.length - 1];
+          set({
+            rhythmEdit: {
+              ...edit,
+              selectedEventIndex: last.eventIndex,
+              insertMode: false,
+              selection: {
+                anchorMeasure: first.measureIndex,
+                anchorRhythmId: first.rhythmId,
+                anchorEventIndex: first.eventIndex,
+                focusMeasure: last.measureIndex,
+                focusRhythmId: last.rhythmId,
+                focusEventIndex: last.eventIndex,
+              },
+            },
+          });
+          return;
+        }
+      }
+
+      set({
+        rhythmEdit: {
+          ...edit,
+          selectedEventIndex: rhy.events.length - 1,
+          insertMode: false,
+          selection: {
+            anchorMeasure: edit.measureIndex,
+            anchorRhythmId: rhy.id,
+            anchorEventIndex: 0,
+            focusMeasure: edit.measureIndex,
+            focusRhythmId: rhy.id,
+            focusEventIndex: rhy.events.length - 1,
+          },
+        },
+      });
+    },
+
+    clearRhythmSelection: () => {
+      const edit = get().rhythmEdit;
+      if (!edit) return;
+      set({
+        rhythmEdit: {
+          ...edit,
+          selectedEventIndex: null,
+          selection: null,
+          insertMode: false,
+        },
+      });
+    },
+
+    toggleRhythmInsertMode: () => {
+      const edit = get().rhythmEdit;
+      if (!edit) return;
+      if (edit.selectedEventIndex === null) {
+        set({ rhythmEdit: { ...edit, insertMode: false } });
+        return;
+      }
+      set({
+        rhythmEdit: {
+          ...edit,
+          selection: null,
+          insertMode: !edit.insertMode,
+        },
+      });
+    },
+
+    stepRhythmCursor: (delta, extend = false) => {
+      const state = get();
+      const edit = state.rhythmEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const m = song.measures[edit.measureIndex];
+      const activeRhy = edit.rhythmId
+        ? m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId)
+        : undefined;
+      const events = activeRhy?.events ?? [];
+
+      const findOrderedRhythmsInMeasure = (mi: number) =>
+        [...(song.measures[mi]?.rhythmAnnotations ?? [])]
+          .filter((r) => r.events.length > 0)
+          .sort((a, b) => (a.startBeatOffset ?? 0) - (b.startBeatOffset ?? 0));
+
+      if (extend) {
+        const flat = flattenSongRhythmEvents(song, edit.position);
+        if (flat.length === 0) return;
+
+        const focusM = edit.selection?.focusMeasure ?? edit.measureIndex;
+        const focusRhyId = edit.selection?.focusRhythmId ?? edit.rhythmId;
+        const focusE =
+          edit.selection?.focusEventIndex ??
+          edit.selectedEventIndex ??
+          (events.length > 0 ? events.length - 1 : 0);
+
+        let curFlatIdx = flat.findIndex(
+          (it) =>
+            it.measureIndex === focusM &&
+            it.rhythmId === focusRhyId &&
+            it.eventIndex === focusE,
+        );
+        if (curFlatIdx === -1) {
+          curFlatIdx = flat.reduce(
+            (best, it, idx) => (it.measureIndex <= focusM ? idx : best),
+            0,
+          );
+          if (delta < 0 && edit.selectedEventIndex === null && edit.selection === null) {
+            const target = flat[curFlatIdx];
+            get().selectRhythmEvent(target.measureIndex, target.rhythmId, target.eventIndex, true);
+            return;
+          }
+        }
+
+        const nextFlatIdx = Math.max(0, Math.min(flat.length - 1, curFlatIdx + delta));
+        const target = flat[nextFlatIdx];
+        get().selectRhythmEvent(target.measureIndex, target.rhythmId, target.eventIndex, true);
+        return;
+      }
+
+      if (delta < 0) {
+        if (edit.selectedEventIndex === null) {
+          if (activeRhy && events.length > 0) {
+            get().selectRhythmEvent(edit.measureIndex, activeRhy.id, events.length - 1, false);
+            return;
+          }
+        } else if (edit.selectedEventIndex > 0 && activeRhy) {
+          get().selectRhythmEvent(edit.measureIndex, activeRhy.id, edit.selectedEventIndex - 1, false);
+          return;
+        }
+
+        // Check for an earlier rhythm annotation in the same measure
+        if (activeRhy) {
+          const sameBar = findOrderedRhythmsInMeasure(edit.measureIndex);
+          const curRhyPos = sameBar.findIndex((r) => r.id === activeRhy.id);
+          if (curRhyPos > 0) {
+            const prevRhy = sameBar[curRhyPos - 1];
+            get().selectRhythmEvent(edit.measureIndex, prevRhy.id, prevRhy.events.length - 1, false);
+            return;
+          }
+        }
+
+        // Step to previous measure's last rhythm event (or retarget previous cell if none)
+        if (edit.measureIndex > 0) {
+          const prevBarRhythms = findOrderedRhythmsInMeasure(edit.measureIndex - 1);
+          const preferred =
+            [...prevBarRhythms].reverse().find((r) => r.position === edit.position) ??
+            prevBarRhythms[prevBarRhythms.length - 1];
+          if (preferred) {
+            get().selectRhythmEvent(edit.measureIndex - 1, preferred.id, preferred.events.length - 1, false);
+            return;
+          }
+        }
+        get().stepRhythmCell(-1);
+        return;
+      }
+
+      // delta > 0
+      if (edit.selectedEventIndex !== null && activeRhy) {
+        if (edit.selectedEventIndex < events.length - 1) {
+          get().selectRhythmEvent(edit.measureIndex, activeRhy.id, edit.selectedEventIndex + 1, false);
+          return;
+        }
+        // Step from last figure to live append caret at end of this rhythm annotation
+        set({
+          rhythmEdit: {
+            ...edit,
+            selectedEventIndex: null,
+            selection: null,
+            insertMode: false,
+          },
+        });
+        return;
+      }
+
+      // Currently at append caret: check for a later rhythm annotation in the same bar
+      if (activeRhy) {
+        const sameBar = findOrderedRhythmsInMeasure(edit.measureIndex);
+        const curRhyPos = sameBar.findIndex((r) => r.id === activeRhy.id);
+        if (curRhyPos !== -1 && curRhyPos < sameBar.length - 1) {
+          const nextRhy = sameBar[curRhyPos + 1];
+          get().selectRhythmEvent(edit.measureIndex, nextRhy.id, 0, false);
+          return;
+        }
+      }
+
+      // Step to next measure's first rhythm event (or retarget next bar/cell if none)
+      if (edit.measureIndex < song.measures.length - 1) {
+        const nextBarRhythms = findOrderedRhythmsInMeasure(edit.measureIndex + 1);
+        const preferred =
+          nextBarRhythms.find((r) => r.position === edit.position) ?? nextBarRhythms[0];
+        if (preferred) {
+          get().selectRhythmEvent(edit.measureIndex + 1, preferred.id, 0, false);
+          return;
+        }
+        if (activeRhy) {
+          get().retargetRhythmEdit(edit.measureIndex + 1, 0);
+          return;
+        }
+      }
+      get().stepRhythmCell(1);
     },
 
     stepRhythmCell: (delta) => {
@@ -2969,13 +3510,16 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           ...edit,
           rhythmId: existing?.id ?? null,
           startBeatOffset: clamped,
+          selectedEventIndex: null,
+          selection: null,
+          insertMode: false,
         },
       });
     },
 
     closeRhythmEdit: () => set({ rhythmEdit: null }),
 
-    appendRhythmFigure: (duration) => {
+    inputRhythmFigure: (duration, options = {}) => {
       const state = get();
       const song = state.getActiveSong();
       const fallbackTs = getEffectiveTimeSignature(
@@ -2987,104 +3531,165 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const fallbackOffset = fallbackM
         ? slotToStartBeatOffset(fallbackM, state.cursor.slotIndex, fallbackTs)
         : 0;
-      const activeEdit = state.rhythmEdit ?? {
+      const activeEdit: RhythmEditState = state.rhythmEdit ?? {
         measureIndex: state.cursor.measureIndex,
         rhythmId: null,
-        position: 'above' as const,
+        position: 'above',
         startBeatOffset: fallbackOffset,
+        selectedEventIndex: null,
+        selection: null,
+        insertMode: false,
       };
+
+      // 1. If one or more figures are selected: either INSERT BEFORE (insertMode / Shift) or REPLACE IN-PLACE!
+      const resolved = resolveRhythmSelection(song, activeEdit);
+      if (resolved.events.length > 0) {
+        const shouldInsertBefore = Boolean(options.insertBefore || activeEdit.insertMode);
+        if (shouldInsertBefore) {
+          const first = resolved.events[0];
+          commitSongChange(
+            (draft) => {
+              const target = draft.measures[first.measureIndex]?.rhythmAnnotations?.find(
+                (r) => r.id === first.rhythmId,
+              );
+              if (!target) return;
+              target.events.splice(first.eventIndex, 0, {
+                id: genId('rev'),
+                duration,
+              });
+            },
+            { keepRhythmEdit: true },
+          );
+          // Advance selectedEventIndex to the shifted original figure so consecutive inserts flow naturally left-to-right!
+          set({
+            rhythmEdit: {
+              ...activeEdit,
+              measureIndex: first.measureIndex,
+              rhythmId: first.rhythmId,
+              selectedEventIndex: first.eventIndex + 1,
+              selection: null,
+            },
+          });
+          return;
+        }
+
+        // Replace duration in-place on all selected figure(s) without disturbing the rest of the bar!
+        commitSongChange(
+          (draft) => {
+            for (const ref of resolved.events) {
+              const ev = draft.measures[ref.measureIndex]?.rhythmAnnotations?.find(
+                (r) => r.id === ref.rhythmId,
+              )?.events[ref.eventIndex];
+              if (ev) {
+                ev.duration = duration;
+              }
+            }
+          },
+          { keepRhythmEdit: true },
+        );
+        return;
+      }
+
+      // 2. Append mode (caret at end): append figure & auto-flow to next measure when full!
       let targetMeasureIdx = activeEdit.measureIndex;
       let resolvedId = activeEdit.rhythmId;
       let resolvedOffset = Math.max(0, activeEdit.startBeatOffset ?? 0);
       let resolvedSlotIdx = state.cursor.slotIndex;
       const pos = activeEdit.position;
 
-      commitSongChange((draft) => {
-        if (targetMeasureIdx < 0 || targetMeasureIdx >= draft.measures.length) return;
-        let m = draft.measures[targetMeasureIdx];
-        if (!m.rhythmAnnotations) m.rhythmAnnotations = [];
-
-        let target = resolvedId
-          ? m.rhythmAnnotations.find((r) => r.id === resolvedId)
-          : m.rhythmAnnotations.find(
-              (r) =>
-                r.position === pos &&
-                Math.abs((r.startBeatOffset ?? 0) - resolvedOffset) < 1e-4,
-            );
-
-        const ts = getEffectiveTimeSignature(draft.measures, draft.meta.timeSignature, targetMeasureIdx);
-        const capacityQ = measureCapacityInQuarterBeats(ts);
-        const targetOffsetQ = target ? Math.max(0, target.startBeatOffset ?? 0) : resolvedOffset;
-        const usedQ = target
-          ? target.events.reduce(
-              (acc, ev) => acc + effectiveEventQuarterBeats(ev.duration, ev.dotted, capacityQ),
-              0,
-            )
-          : 0;
-        const figQ = effectiveEventQuarterBeats(duration, false, capacityQ);
-
-        // Automatically flow into the next measure (beat 1) when the current measure has no room left
-        if (usedQ > 1e-6 && targetOffsetQ + usedQ + figQ > capacityQ + 1e-6) {
-          targetMeasureIdx += 1;
-          if (targetMeasureIdx >= draft.measures.length) {
-            draft.measures.push(createEmptyMeasure(ts));
-          }
-          m = draft.measures[targetMeasureIdx];
+      commitSongChange(
+        (draft) => {
+          if (targetMeasureIdx < 0 || targetMeasureIdx >= draft.measures.length) return;
+          let m = draft.measures[targetMeasureIdx];
           if (!m.rhythmAnnotations) m.rhythmAnnotations = [];
-          resolvedOffset = 0;
-          resolvedSlotIdx = 0;
 
-          const nextTs = getEffectiveTimeSignature(
+          let target = resolvedId
+            ? m.rhythmAnnotations.find((r) => r.id === resolvedId)
+            : m.rhythmAnnotations.find(
+                (r) =>
+                  r.position === pos &&
+                  Math.abs((r.startBeatOffset ?? 0) - resolvedOffset) < 1e-4,
+              );
+
+          const ts = getEffectiveTimeSignature(
             draft.measures,
             draft.meta.timeSignature,
             targetMeasureIdx,
           );
-          const nextCapQ = measureCapacityInQuarterBeats(nextTs);
-          const existingNext = m.rhythmAnnotations.find(
-            (r) => r.position === pos && Math.abs(r.startBeatOffset ?? 0) < 1e-4,
-          );
-          const nextUsedQ = existingNext
-            ? existingNext.events.reduce(
-                (acc, ev) => acc + effectiveEventQuarterBeats(ev.duration, ev.dotted, nextCapQ),
+          const capacityQ = measureCapacityInQuarterBeats(ts);
+          const targetOffsetQ = target ? Math.max(0, target.startBeatOffset ?? 0) : resolvedOffset;
+          const usedQ = target
+            ? target.events.reduce(
+                (acc, ev) => acc + effectiveEventQuarterBeats(ev.duration, ev.dotted, capacityQ),
                 0,
               )
             : 0;
-          if (
-            existingNext &&
-            nextUsedQ + effectiveEventQuarterBeats(duration, false, nextCapQ) <= nextCapQ + 1e-6
-          ) {
-            target = existingNext;
-            resolvedId = existingNext.id;
-          } else {
+          const figQ = effectiveEventQuarterBeats(duration, false, capacityQ);
+
+          // Automatically flow into the next measure (beat 1) when the current measure has no room left
+          if (usedQ > 1e-6 && targetOffsetQ + usedQ + figQ > capacityQ + 1e-6) {
+            targetMeasureIdx += 1;
+            if (targetMeasureIdx >= draft.measures.length) {
+              draft.measures.push(createEmptyMeasure(ts));
+            }
+            m = draft.measures[targetMeasureIdx];
+            if (!m.rhythmAnnotations) m.rhythmAnnotations = [];
+            resolvedOffset = 0;
+            resolvedSlotIdx = 0;
+
+            const nextTs = getEffectiveTimeSignature(
+              draft.measures,
+              draft.meta.timeSignature,
+              targetMeasureIdx,
+            );
+            const nextCapQ = measureCapacityInQuarterBeats(nextTs);
+            const existingNext = m.rhythmAnnotations.find(
+              (r) => r.position === pos && Math.abs(r.startBeatOffset ?? 0) < 1e-4,
+            );
+            const nextUsedQ = existingNext
+              ? existingNext.events.reduce(
+                  (acc, ev) => acc + effectiveEventQuarterBeats(ev.duration, ev.dotted, nextCapQ),
+                  0,
+                )
+              : 0;
+            if (
+              existingNext &&
+              nextUsedQ + effectiveEventQuarterBeats(duration, false, nextCapQ) <= nextCapQ + 1e-6
+            ) {
+              target = existingNext;
+              resolvedId = existingNext.id;
+            } else {
+              resolvedId = genId('rhy');
+              target = {
+                id: resolvedId,
+                position: pos,
+                events: [],
+              };
+              m.rhythmAnnotations.push(target);
+            }
+          } else if (!target) {
             resolvedId = genId('rhy');
             target = {
               id: resolvedId,
               position: pos,
+              ...(resolvedOffset > 1e-4 ? { startBeatOffset: resolvedOffset } : {}),
               events: [],
             };
             m.rhythmAnnotations.push(target);
+            resolvedSlotIdx = startBeatOffsetToSlotIndex(m, resolvedOffset, ts);
+          } else {
+            resolvedId = target.id;
+            resolvedOffset = Math.max(0, target.startBeatOffset ?? 0);
+            resolvedSlotIdx = startBeatOffsetToSlotIndex(m, resolvedOffset, ts);
           }
-        } else if (!target) {
-          resolvedId = genId('rhy');
-          target = {
-            id: resolvedId,
-            position: pos,
-            ...(resolvedOffset > 1e-4 ? { startBeatOffset: resolvedOffset } : {}),
-            events: [],
-          };
-          m.rhythmAnnotations.push(target);
-          resolvedSlotIdx = startBeatOffsetToSlotIndex(m, resolvedOffset, ts);
-        } else {
-          resolvedId = target.id;
-          resolvedOffset = Math.max(0, target.startBeatOffset ?? 0);
-          resolvedSlotIdx = startBeatOffsetToSlotIndex(m, resolvedOffset, ts);
-        }
 
-        target.events.push({
-          id: genId('rev'),
-          duration,
-        });
-      }, { keepRhythmEdit: true });
+          target.events.push({
+            id: genId('rev'),
+            duration,
+          });
+        },
+        { keepRhythmEdit: true },
+      );
 
       set({
         cursor: { measureIndex: targetMeasureIdx, slotIndex: resolvedSlotIdx },
@@ -3094,72 +3699,239 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
           rhythmId: resolvedId,
           position: pos,
           startBeatOffset: resolvedOffset,
+          selectedEventIndex: null,
+          selection: null,
+          insertMode: false,
         },
       });
     },
 
+    appendRhythmFigure: (duration) => {
+      get().inputRhythmFigure(duration);
+    },
+
+    toggleSelectedRhythmDot: () => {
+      const state = get();
+      const edit = state.rhythmEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveRhythmSelection(song, edit);
+      if (resolved.events.length > 0) {
+        const firstRef = resolved.events[0];
+        const firstEv = song.measures[firstRef.measureIndex]?.rhythmAnnotations?.find(
+          (r) => r.id === firstRef.rhythmId,
+        )?.events[firstRef.eventIndex];
+        const nextVal = !firstEv?.dotted;
+        commitSongChange(
+          (draft) => {
+            for (const ref of resolved.events) {
+              const ev = draft.measures[ref.measureIndex]?.rhythmAnnotations?.find(
+                (r) => r.id === ref.rhythmId,
+              )?.events[ref.eventIndex];
+              if (ev) ev.dotted = nextVal || undefined;
+            }
+          },
+          { keepRhythmEdit: true },
+        );
+        return;
+      }
+      if (!edit.rhythmId) return;
+      commitSongChange(
+        (draft) => {
+          const m = draft.measures[edit.measureIndex];
+          const target = m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
+          if (!target || target.events.length === 0) return;
+          const last = target.events[target.events.length - 1];
+          last.dotted = !last.dotted;
+        },
+        { keepRhythmEdit: true },
+      );
+    },
+
+    toggleSelectedRhythmTie: () => {
+      const state = get();
+      const edit = state.rhythmEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveRhythmSelection(song, edit);
+      if (resolved.events.length > 0) {
+        const firstSounding = resolved.events
+          .map(
+            (ref) =>
+              song.measures[ref.measureIndex]?.rhythmAnnotations?.find(
+                (r) => r.id === ref.rhythmId,
+              )?.events[ref.eventIndex],
+          )
+          .find((ev) => ev && !ev.isRest);
+        if (!firstSounding) return;
+        const nextVal = !firstSounding.tieToNext;
+        commitSongChange(
+          (draft) => {
+            for (const ref of resolved.events) {
+              const ev = draft.measures[ref.measureIndex]?.rhythmAnnotations?.find(
+                (r) => r.id === ref.rhythmId,
+              )?.events[ref.eventIndex];
+              if (ev && !ev.isRest) ev.tieToNext = nextVal || undefined;
+            }
+          },
+          { keepRhythmEdit: true },
+        );
+        return;
+      }
+      if (!edit.rhythmId) return;
+      commitSongChange(
+        (draft) => {
+          const m = draft.measures[edit.measureIndex];
+          const target = m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
+          if (!target || target.events.length === 0) return;
+          const last = target.events[target.events.length - 1];
+          if (last.isRest) return;
+          last.tieToNext = !last.tieToNext;
+        },
+        { keepRhythmEdit: true },
+      );
+    },
+
+    toggleSelectedRhythmRest: () => {
+      const state = get();
+      const edit = state.rhythmEdit;
+      if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveRhythmSelection(song, edit);
+      if (resolved.events.length > 0) {
+        const firstRef = resolved.events[0];
+        const firstEv = song.measures[firstRef.measureIndex]?.rhythmAnnotations?.find(
+          (r) => r.id === firstRef.rhythmId,
+        )?.events[firstRef.eventIndex];
+        const nextVal = !firstEv?.isRest;
+        commitSongChange(
+          (draft) => {
+            for (const ref of resolved.events) {
+              const ev = draft.measures[ref.measureIndex]?.rhythmAnnotations?.find(
+                (r) => r.id === ref.rhythmId,
+              )?.events[ref.eventIndex];
+              if (!ev) continue;
+              ev.isRest = nextVal || undefined;
+              if (ev.isRest) ev.tieToNext = false;
+            }
+          },
+          { keepRhythmEdit: true },
+        );
+        return;
+      }
+      if (!edit.rhythmId) return;
+      commitSongChange(
+        (draft) => {
+          const m = draft.measures[edit.measureIndex];
+          const target = m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
+          if (!target || target.events.length === 0) return;
+          const last = target.events[target.events.length - 1];
+          last.isRest = !last.isRest;
+          if (last.isRest) {
+            last.tieToNext = false;
+          }
+        },
+        { keepRhythmEdit: true },
+      );
+    },
+
     toggleLastRhythmDot: () => {
-      const edit = get().rhythmEdit;
-      if (!edit || !edit.rhythmId) return;
-      commitSongChange((draft) => {
-        const m = draft.measures[edit.measureIndex];
-        const target = m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
-        if (!target || target.events.length === 0) return;
-        const last = target.events[target.events.length - 1];
-        last.dotted = !last.dotted;
-      }, { keepRhythmEdit: true });
+      get().toggleSelectedRhythmDot();
     },
 
     toggleLastRhythmTie: () => {
-      const edit = get().rhythmEdit;
-      if (!edit || !edit.rhythmId) return;
-      commitSongChange((draft) => {
-        const m = draft.measures[edit.measureIndex];
-        const target = m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
-        if (!target || target.events.length === 0) return;
-        const last = target.events[target.events.length - 1];
-        if (last.isRest) return;
-        last.tieToNext = !last.tieToNext;
-      }, { keepRhythmEdit: true });
+      get().toggleSelectedRhythmTie();
     },
 
     toggleLastRhythmRest: () => {
-      const edit = get().rhythmEdit;
-      if (!edit || !edit.rhythmId) return;
-      commitSongChange((draft) => {
-        const m = draft.measures[edit.measureIndex];
-        const target = m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
-        if (!target || target.events.length === 0) return;
-        const last = target.events[target.events.length - 1];
-        last.isRest = !last.isRest;
-        if (last.isRest) {
-          last.tieToNext = false;
-        }
-      }, { keepRhythmEdit: true });
+      get().toggleSelectedRhythmRest();
     },
 
     backspaceRhythmEvent: () => {
-      const edit = get().rhythmEdit;
+      const state = get();
+      const edit = state.rhythmEdit;
       if (!edit) return;
+      const song = state.getActiveSong();
+      const resolved = resolveRhythmSelection(song, edit);
+
+      // 1. Delete explicit selection (1 or more selected figures across 1 or more bars)
+      if (resolved.events.length > 0) {
+        const isSingle = resolved.events.length === 1;
+        const first = resolved.events[0];
+        const grouped = new Map<string, { measureIndex: number; rhythmId: string; indices: number[] }>();
+        for (const ref of resolved.events) {
+          const key = `${ref.measureIndex}:${ref.rhythmId}`;
+          const bucket = grouped.get(key) ?? {
+            measureIndex: ref.measureIndex,
+            rhythmId: ref.rhythmId,
+            indices: [],
+          };
+          bucket.indices.push(ref.eventIndex);
+          grouped.set(key, bucket);
+        }
+
+        let remainingCountInFirst = 0;
+        commitSongChange(
+          (draft) => {
+            for (const { measureIndex, rhythmId, indices } of grouped.values()) {
+              const m = draft.measures[measureIndex];
+              if (!m?.rhythmAnnotations) continue;
+              const target = m.rhythmAnnotations.find((r) => r.id === rhythmId);
+              if (!target) continue;
+              const desc = [...indices].sort((a, b) => b - a);
+              for (const idx of desc) {
+                target.events.splice(idx, 1);
+              }
+              if (measureIndex === first.measureIndex && rhythmId === first.rhythmId) {
+                remainingCountInFirst = target.events.length;
+              }
+              if (target.events.length === 0) {
+                m.rhythmAnnotations = m.rhythmAnnotations.filter((r) => r.id !== rhythmId);
+              }
+            }
+          },
+          { keepRhythmEdit: true },
+        );
+
+        const nextSelIdx =
+          isSingle && remainingCountInFirst > 0
+            ? Math.min(first.eventIndex, remainingCountInFirst - 1)
+            : null;
+        set({
+          rhythmEdit: {
+            ...edit,
+            measureIndex: first.measureIndex,
+            rhythmId: remainingCountInFirst > 0 ? first.rhythmId : null,
+            selectedEventIndex: nextSelIdx,
+            selection: null,
+            insertMode: nextSelIdx === null ? false : edit.insertMode,
+          },
+        });
+        return;
+      }
+
+      // 2. Append caret mode: pop last event (or step back into previous bar's rhythm)
       if (!edit.rhythmId) {
-        // Step back into previous measure's rhythm if available
         if (edit.measureIndex > 0) {
           get().retargetRhythmEdit(edit.measureIndex - 1);
         }
         return;
       }
       let emptied = false;
-      commitSongChange((draft) => {
-        const m = draft.measures[edit.measureIndex];
-        if (!m?.rhythmAnnotations) return;
-        const target = m.rhythmAnnotations.find((r) => r.id === edit.rhythmId);
-        if (!target) return;
-        target.events.pop();
-        if (target.events.length === 0) {
-          m.rhythmAnnotations = m.rhythmAnnotations.filter((r) => r.id !== edit.rhythmId);
-          emptied = true;
-        }
-      }, { keepRhythmEdit: true });
+      commitSongChange(
+        (draft) => {
+          const m = draft.measures[edit.measureIndex];
+          if (!m?.rhythmAnnotations) return;
+          const target = m.rhythmAnnotations.find((r) => r.id === edit.rhythmId);
+          if (!target) return;
+          target.events.pop();
+          if (target.events.length === 0) {
+            m.rhythmAnnotations = m.rhythmAnnotations.filter((r) => r.id !== edit.rhythmId);
+            emptied = true;
+          }
+        },
+        { keepRhythmEdit: true },
+      );
       if (emptied) {
         set({
           rhythmEdit: {
@@ -3167,6 +3939,9 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
             rhythmId: null,
             position: edit.position,
             startBeatOffset: edit.startBeatOffset,
+            selectedEventIndex: null,
+            selection: null,
+            insertMode: false,
           },
         });
       }
@@ -3176,13 +3951,16 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const edit = get().rhythmEdit;
       if (!edit) return;
       if (edit.rhythmId) {
-        commitSongChange((draft) => {
-          const m = draft.measures[edit.measureIndex];
-          const target = m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
-          if (target) {
-            target.position = position;
-          }
-        }, { keepRhythmEdit: true });
+        commitSongChange(
+          (draft) => {
+            const m = draft.measures[edit.measureIndex];
+            const target = m?.rhythmAnnotations?.find((r) => r.id === edit.rhythmId);
+            if (target) {
+              target.position = position;
+            }
+          },
+          { keepRhythmEdit: true },
+        );
       }
       set({ rhythmEdit: { ...edit, position } });
     },
@@ -3192,11 +3970,14 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       const mIdx = measureIndex ?? edit?.measureIndex;
       const targetId = rhythmId ?? edit?.rhythmId;
       if (mIdx === undefined || !targetId) return;
-      commitSongChange((draft) => {
-        const m = draft.measures[mIdx];
-        if (!m?.rhythmAnnotations) return;
-        m.rhythmAnnotations = m.rhythmAnnotations.filter((r) => r.id !== targetId);
-      }, { keepRhythmEdit: true });
+      commitSongChange(
+        (draft) => {
+          const m = draft.measures[mIdx];
+          if (!m?.rhythmAnnotations) return;
+          m.rhythmAnnotations = m.rhythmAnnotations.filter((r) => r.id !== targetId);
+        },
+        { keepRhythmEdit: true },
+      );
       if (edit && edit.measureIndex === mIdx && edit.rhythmId === targetId) {
         set({
           rhythmEdit: {
@@ -3204,6 +3985,9 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
             rhythmId: null,
             position: edit.position,
             startBeatOffset: edit.startBeatOffset,
+            selectedEventIndex: null,
+            selection: null,
+            insertMode: false,
           },
         });
       }

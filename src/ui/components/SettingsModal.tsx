@@ -1,36 +1,31 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Check,
   Cloud,
   CloudDownload,
   CloudUpload,
+  FileMusic,
   HardDrive,
-  Highlighter,
+  Headphones,
   Loader2,
   Settings,
   Trash2,
   X,
 } from 'lucide-react';
-import { FORM_HIGHLIGHT_GROUP_ITEMS } from '../../core/render/formHighlight';
 import {
+  formatAudioLimitMb,
+  LOCAL_AUDIO_LIMIT_STOPS_MB,
+  localAudioLimitMbToStopIndex,
   useSettingsStore,
-  type FormHighlightColor,
 } from '../../store/useSettingsStore';
 import { useGoogleSyncStore } from '../../sync/useGoogleSyncStore';
 import { useCifraStore } from '../../store/useCifraStore';
 import { formatBytesCompact } from '../../sync/audioDriveSync';
-
-const HIGHLIGHT_OPTIONS: Array<{
-  id: FormHighlightColor | null;
-  label: string;
-  swatchClass: string;
-}> = [
-  { id: null, label: 'Desligado', swatchClass: 'bg-neutral-600' },
-  { id: 'yellow', label: 'Amarelo', swatchClass: 'bg-[#fef08a]' },
-  { id: 'orange', label: 'Laranja', swatchClass: 'bg-[#fed7aa]' },
-  { id: 'green', label: 'Verde', swatchClass: 'bg-[#bbf7d0]' },
-  { id: 'blue', label: 'Azul', swatchClass: 'bg-[#bae6fd]' },
-];
+import {
+  getLocalStorageUsage,
+  subscribeLocalAudioStorageChange,
+  type LocalStorageUsageStats,
+} from '../../store/db';
+import { AppSlider } from './CustomControls';
 
 export const SettingsModal: React.FC = () => {
   const open = useSettingsStore((s) => s.settingsModalOpen);
@@ -44,10 +39,8 @@ const SettingsModalInner: React.FC = () => {
   const setSyncAudioWithDrive = useSettingsStore((s) => s.setSyncAudioWithDrive);
   const autoDownloadDriveAudio = useSettingsStore((s) => s.autoDownloadDriveAudio);
   const setAutoDownloadDriveAudio = useSettingsStore((s) => s.setAutoDownloadDriveAudio);
-  const formHighlightColor = useSettingsStore((s) => s.formHighlightColor);
-  const formHighlightGroups = useSettingsStore((s) => s.formHighlightGroups);
-  const setFormHighlightColor = useSettingsStore((s) => s.setFormHighlightColor);
-  const toggleFormHighlightGroup = useSettingsStore((s) => s.toggleFormHighlightGroup);
+  const localAudioLimitMb = useSettingsStore((s) => s.localAudioLimitMb);
+  const setLocalAudioLimitMb = useSettingsStore((s) => s.setLocalAudioLimitMb);
 
   const session = useGoogleSyncStore((s) => s.session);
   const login = useGoogleSyncStore((s) => s.login);
@@ -63,9 +56,36 @@ const SettingsModalInner: React.FC = () => {
   const showToast = useCifraStore((s) => s.showToast);
 
   const [confirmDisableOpen, setConfirmDisableOpen] = useState(false);
+  const [localUsage, setLocalUsage] = useState<LocalStorageUsageStats | null>(null);
 
-  const driveLinkedSongCount = songs.filter((s) => Boolean(s.audio?.driveAudioFileId)).length;
+  const driveLinkedSongCount = useMemo(
+    () => songs.filter((s) => Boolean(s.audio?.driveAudioFileId)).length,
+    [songs],
+  );
   const isBusy = Boolean(audioSyncProgress);
+
+  const refreshLocalUsage = useCallback(async () => {
+    const driveBackedSongIds = new Set(
+      songs.filter((s) => Boolean(s.audio?.driveAudioFileId)).map((s) => s.id),
+    );
+    const existingSongIds = new Set(songs.map((s) => s.id));
+    const stats = await getLocalStorageUsage({
+      fallbackSongs: songs,
+      driveBackedSongIds,
+      existingSongIds,
+    });
+    setLocalUsage(stats);
+  }, [songs]);
+
+  useEffect(() => {
+    void refreshLocalUsage();
+  }, [refreshLocalUsage, audioSyncProgress]);
+
+  useEffect(() => {
+    return subscribeLocalAudioStorageChange(() => {
+      void refreshLocalUsage();
+    });
+  }, [refreshLocalUsage]);
 
   useEffect(() => {
     if (session) {
@@ -106,9 +126,26 @@ const SettingsModalInner: React.FC = () => {
     }
   };
 
+  const limitBytes = localAudioLimitMb * 1024 * 1024;
+  const audioBytes = localUsage?.audioBytes ?? 0;
+  const audioFillPct =
+    limitBytes > 0 ? Math.min(100, Math.round((audioBytes / limitBytes) * 100)) : 0;
+  const isOverLimit = audioBytes > limitBytes;
+  const protectedLocalAudioBytes = Math.max(
+    0,
+    audioBytes - (localUsage?.evictableAudioBytes ?? 0),
+  );
+  const protectedLocalAudioCount = Math.max(
+    0,
+    (localUsage?.audioCount ?? 0) - (localUsage?.evictableAudioCount ?? 0),
+  );
+  const sliderStopIdx = localAudioLimitMbToStopIndex(localAudioLimitMb);
+  const default500Pct =
+    (localAudioLimitMbToStopIndex(500) / Math.max(1, LOCAL_AUDIO_LIMIT_STOPS_MB.length - 1)) * 100;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 safe-area-screen backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-4 safe-area-screen backdrop-blur-xs"
       onClick={() => setOpen(false)}
     >
       <div
@@ -116,11 +153,11 @@ const SettingsModalInner: React.FC = () => {
         aria-modal="true"
         aria-label="Configurações do Cifra"
         data-testid="settings-modal"
-        className="w-full max-w-lg max-h-[85vh] overflow-y-auto rounded-2xl bg-[#2a2a2a] p-5 text-neutral-100 shadow-2xl ring-1 ring-white/15 space-y-5"
+        className="flex flex-col w-full max-w-lg max-h-[88dvh] overflow-hidden rounded-2xl bg-[#2a2a2a] text-neutral-100 shadow-2xl ring-1 ring-white/15"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3">
+        {/* Sticky Header — stays pinned visible when scrolling on short smartphone screens */}
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 px-4 sm:px-5 py-3">
           <div className="flex items-center gap-2">
             <Settings className="h-4.5 w-4.5 text-amber-400" />
             <h2 className="text-sm font-bold text-neutral-100">Configurações</h2>
@@ -129,16 +166,168 @@ const SettingsModalInner: React.FC = () => {
             type="button"
             aria-label="Fechar configurações"
             onClick={() => setOpen(false)}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-400 hover:bg-white/10 hover:text-white transition"
+            className="flex h-8 w-8 [@media(hover:none)]:h-10 [@media(hover:none)]:w-10 items-center justify-center rounded-lg text-neutral-400 hover:bg-white/10 hover:text-white transition cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Section 1: Google Drive Audio Sync */}
+        {/* Scrollable Content */}
+        <div className="flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4">
+
+        {/* Section 1: Local Device Storage & Audio Cache Limiter */}
+        <section
+          data-testid="settings-local-storage-section"
+          className="rounded-xl bg-[#222222] p-3.5 ring-1 ring-white/10 space-y-3"
+        >
+          <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
+            <HardDrive className="h-4 w-4 shrink-0" />
+            <span>Armazenamento Local no Dispositivo</span>
+          </div>
+
+          {/* Local Usage Summary: Cifras + Áudios */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div
+              data-testid="settings-local-songs-usage"
+              className="flex items-center justify-between gap-2 rounded-lg bg-[#2a2a2a] px-3 py-2 ring-1 ring-white/6"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <FileMusic className="h-4 w-4 shrink-0 text-amber-300/90" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-neutral-100">Cifras</div>
+                  <div className="text-[10.5px] text-neutral-400 tabular-nums">
+                    {localUsage
+                      ? `${localUsage.songCount} ${localUsage.songCount === 1 ? 'cifra' : 'cifras'}`
+                      : 'Calculando...'}
+                  </div>
+                </div>
+              </div>
+              <span className="shrink-0 font-mono text-xs font-semibold text-neutral-100 tabular-nums">
+                {localUsage ? formatBytesCompact(localUsage.songsBytes) : '—'}
+              </span>
+            </div>
+
+            <div
+              data-testid="settings-local-audio-usage"
+              className="flex items-center justify-between gap-2 rounded-lg bg-[#2a2a2a] px-3 py-2 ring-1 ring-white/6"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Headphones className="h-4 w-4 shrink-0 text-sky-300/90" />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-neutral-100">Áudios</div>
+                  <div className="text-[10.5px] text-neutral-400 tabular-nums">
+                    {localUsage
+                      ? `${localUsage.audioCount} ${localUsage.audioCount === 1 ? 'áudio' : 'áudios'}`
+                      : 'Calculando...'}
+                  </div>
+                </div>
+              </div>
+              <span
+                className={`shrink-0 font-mono text-xs font-semibold tabular-nums ${
+                  isOverLimit ? 'text-amber-300' : 'text-neutral-100'
+                }`}
+              >
+                {localUsage ? formatBytesCompact(localUsage.audioBytes) : '—'}
+              </span>
+            </div>
+          </div>
+
+          {/* Local Audio Storage Limiter (20 MB .. 2 GB) */}
+          <div className="pt-2.5 border-t border-white/10 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-neutral-100">
+                Limite de armazenamento para áudios
+              </div>
+              <span
+                data-testid="settings-audio-limit-value"
+                className="rounded-md bg-amber-400/15 px-2 py-0.5 font-mono text-xs font-bold text-amber-300 ring-1 ring-amber-400/35 tabular-nums"
+              >
+                {formatAudioLimitMb(localAudioLimitMb)}
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              <AppSlider
+                ariaLabel="Limite de armazenamento local para áudios"
+                min={0}
+                max={LOCAL_AUDIO_LIMIT_STOPS_MB.length - 1}
+                step={1}
+                value={sliderStopIdx}
+                onChange={(idx) => {
+                  const nextMb = LOCAL_AUDIO_LIMIT_STOPS_MB[idx] ?? 500;
+                  setLocalAudioLimitMb(nextMb);
+                }}
+              />
+              <div className="relative h-4 text-[10px] font-mono text-neutral-400 tabular-nums">
+                <button
+                  type="button"
+                  onClick={() => setLocalAudioLimitMb(20)}
+                  className="absolute left-0 top-0 hover:text-amber-300 transition cursor-pointer"
+                >
+                  20 MB
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLocalAudioLimitMb(500)}
+                  style={{ left: `${default500Pct.toFixed(2)}%` }}
+                  className="absolute top-0 -translate-x-1/2 hover:text-amber-300 transition cursor-pointer"
+                >
+                  500 MB
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLocalAudioLimitMb(2048)}
+                  className="absolute right-0 top-0 hover:text-amber-300 transition cursor-pointer"
+                >
+                  2 GB
+                </button>
+              </div>
+            </div>
+
+            {/* Visual usage bar against configured audio limit */}
+            {localUsage && (
+              <div className="space-y-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className={`h-full rounded-full transition-all duration-200 ${
+                      isOverLimit ? 'bg-amber-400' : 'bg-sky-400'
+                    }`}
+                    style={{ width: `${audioFillPct}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[10.5px] text-neutral-400">
+                  <span>
+                    {formatBytesCompact(audioBytes)} de {formatAudioLimitMb(localAudioLimitMb)} usados
+                  </span>
+                  {isOverLimit && (
+                    <span className="font-medium text-amber-300">
+                      Acima do limite
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <p className="text-[11px] leading-relaxed text-neutral-400">
+              Ao baixar um novo áudio do Google Drive, os áudios tocados há mais tempo são
+              apagados automaticamente do dispositivo para respeitar o limite. Áudios locais sem
+              cópia no Drive são sempre preservados.
+            </p>
+
+            {protectedLocalAudioCount > 0 && protectedLocalAudioBytes > limitBytes && (
+              <p className="rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] text-amber-200 ring-1 ring-amber-400/25">
+                {protectedLocalAudioCount} áudio(s) local(is) sem backup no Drive (
+                {formatBytesCompact(protectedLocalAudioBytes)}) excedem o limite atual e estão
+                protegidos contra exclusão.
+              </p>
+            )}
+          </div>
+        </section>
+
+        {/* Section 2: Google Drive Audio Sync */}
         <section className="rounded-xl bg-[#222222] p-3.5 ring-1 ring-white/10 space-y-3">
           <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
-            <Cloud className="h-4 w-4" />
+            <Cloud className="h-4 w-4 shrink-0" />
             <span>Sincronização de Áudios no Google Drive</span>
           </div>
 
@@ -149,7 +338,7 @@ const SettingsModalInner: React.FC = () => {
               </div>
               <p className="text-[11px] leading-relaxed text-neutral-400">
                 Envia seus áudios locais e MP3s baixados do YouTube para{' '}
-                <span className="font-mono text-neutral-300">Meu Drive/Cifra/Audio</span>,
+                <span className="ml-0.5 font-mono text-neutral-300">Meu Drive/Cifra/Audio</span>,
                 permitindo ouvir as mesmas músicas no Android e em outros dispositivos.
               </p>
             </div>
@@ -234,7 +423,7 @@ const SettingsModalInner: React.FC = () => {
                     setConfirmDisableOpen(false);
                     showToast('Sincronização de áudios desligada. Arquivos no Drive mantidos.');
                   }}
-                  className="flex-1 rounded-lg bg-[#323232] px-2.5 py-2 text-xs font-semibold text-neutral-100 hover:bg-white/15 transition"
+                  className="flex-1 rounded-lg bg-[#323232] px-2.5 py-2 text-xs font-semibold text-neutral-100 hover:bg-white/15 transition cursor-pointer"
                 >
                   Manter no Drive
                 </button>
@@ -245,7 +434,7 @@ const SettingsModalInner: React.FC = () => {
                     setConfirmDisableOpen(false);
                     void deleteDriveAudiosAndDisable();
                   }}
-                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-rose-500/20 px-2.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/35 transition"
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-rose-500/20 px-2.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/35 transition cursor-pointer"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   <span>Apagar do Drive</span>
@@ -253,7 +442,7 @@ const SettingsModalInner: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setConfirmDisableOpen(false)}
-                  className="rounded-lg bg-[#272727] px-2.5 py-2 text-xs text-neutral-400 hover:text-neutral-200 transition"
+                  className="rounded-lg bg-[#272727] px-2.5 py-2 text-xs text-neutral-400 hover:text-neutral-200 transition cursor-pointer"
                 >
                   Cancelar
                 </button>
@@ -263,24 +452,24 @@ const SettingsModalInner: React.FC = () => {
 
           {/* Account / Usage / Actions */}
           {!session ? (
-            <div className="flex items-center justify-between gap-2 rounded-lg bg-[#2b2b2b] px-3 py-2 text-[11px] text-neutral-300">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#2b2b2b] px-3 py-2 text-[11px] text-neutral-300">
               <span>Conecte sua conta Google para sincronizar cifras e áudios.</span>
               <button
                 type="button"
                 onClick={() => void login()}
-                className="shrink-0 rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-neutral-950 hover:bg-amber-300 transition"
+                className="shrink-0 rounded-lg bg-amber-400 px-3 py-1.5 [@media(hover:none)]:py-2 text-[11px] font-bold text-neutral-950 hover:bg-amber-300 transition cursor-pointer"
               >
                 Conectar
               </button>
             </div>
           ) : (
             <div className="space-y-2.5 pt-1 border-t border-white/10">
-              <div className="flex items-center justify-between text-[11px] text-neutral-400">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-400">
                 <span className="flex items-center gap-1.5">
-                  <HardDrive className="h-3.5 w-3.5 text-neutral-400" />
-                  Espaço em Cifra/Audio
+                  <Cloud className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+                  Espaço em Cifra/Audio (Drive)
                 </span>
-                <span className="font-mono font-semibold text-neutral-200">
+                <span className="font-mono font-semibold text-neutral-200 tabular-nums">
                   {audioUsage
                     ? `${audioUsage.fileCount} arquivo(s) · ${formatBytesCompact(audioUsage.totalBytes)}`
                     : `${driveLinkedSongCount} música(s) vinculada(s)`}
@@ -335,7 +524,7 @@ const SettingsModalInner: React.FC = () => {
                     type="button"
                     disabled={isBusy}
                     onClick={() => void syncAudiosNow()}
-                    className="flex flex-1 min-w-[140px] items-center justify-center gap-1.5 rounded-lg bg-[#333333] px-3 py-2 text-xs font-semibold text-neutral-100 hover:bg-white/15 disabled:opacity-45 transition"
+                    className="flex flex-1 min-w-[140px] items-center justify-center gap-1.5 rounded-lg bg-[#333333] px-3 py-2 text-xs font-semibold text-neutral-100 hover:bg-white/15 disabled:opacity-45 transition cursor-pointer"
                   >
                     <CloudUpload className="h-3.5 w-3.5 text-emerald-300" />
                     <span>Sincronizar áudios</span>
@@ -346,7 +535,7 @@ const SettingsModalInner: React.FC = () => {
                     type="button"
                     disabled={isBusy}
                     onClick={() => void downloadAllDriveAudios()}
-                    className="flex flex-1 min-w-[140px] items-center justify-center gap-1.5 rounded-lg bg-[#333333] px-3 py-2 text-xs font-semibold text-neutral-100 hover:bg-white/15 disabled:opacity-45 transition"
+                    className="flex flex-1 min-w-[140px] items-center justify-center gap-1.5 rounded-lg bg-[#333333] px-3 py-2 text-xs font-semibold text-neutral-100 hover:bg-white/15 disabled:opacity-45 transition cursor-pointer"
                   >
                     <CloudDownload className="h-3.5 w-3.5 text-sky-300" />
                     <span>Baixar todos offline</span>
@@ -356,65 +545,7 @@ const SettingsModalInner: React.FC = () => {
             </div>
           )}
         </section>
-
-        {/* Section 2: Visualization Mode Preferences */}
-        <section className="rounded-xl bg-[#222222] p-3.5 ring-1 ring-white/10 space-y-2.5">
-          <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
-            <Highlighter className="h-4 w-4" />
-            <span>Modo Visualizador — Destaque de Símbolos de Forma</span>
-          </div>
-          <p className="text-[11px] text-neutral-400">
-            Aplica marca-texto pastel atrás de Segno, Coda, D.S./D.C., Fine, retornellos e casas
-            apenas no modo visualizador (não altera a cifra nem o PDF).
-          </p>
-          <div className="flex flex-wrap gap-1.5">
-            {HIGHLIGHT_OPTIONS.map((opt) => {
-              const active = formHighlightColor === opt.id;
-              return (
-                <button
-                  key={opt.id ?? 'off'}
-                  type="button"
-                  onClick={() => setFormHighlightColor(opt.id)}
-                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                    active
-                      ? 'bg-amber-400/20 text-amber-200 ring-1 ring-amber-400/60'
-                      : 'bg-[#2f2f2f] text-neutral-300 hover:bg-white/10'
-                  }`}
-                >
-                  <span className={`h-3 w-3 rounded-full ${opt.swatchClass} ring-1 ring-black/20`} />
-                  <span>{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="pt-1.5 border-t border-white/10 space-y-1">
-            {FORM_HIGHLIGHT_GROUP_ITEMS.map((grp) => {
-              const checked = formHighlightGroups[grp.id];
-              return (
-                <button
-                  key={grp.id}
-                  type="button"
-                  role="checkbox"
-                  aria-checked={checked}
-                  onClick={() => toggleFormHighlightGroup(grp.id)}
-                  className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-white/5 transition"
-                >
-                  <span
-                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
-                      checked
-                        ? 'border-amber-400 bg-amber-400 text-neutral-950'
-                        : 'border-neutral-600 bg-transparent'
-                    }`}
-                  >
-                    {checked && <Check className="h-3 w-3 stroke-[3]" />}
-                  </span>
-                  <span className="font-medium text-neutral-200">{grp.label}</span>
-                  <span className="text-[10.5px] text-neutral-400 truncate">· {grp.hint}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+        </div>
       </div>
     </div>
   );

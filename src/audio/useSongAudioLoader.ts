@@ -4,32 +4,21 @@ import type { CifraAudioController } from './audioController';
 import { deleteAudioFileFromDb, loadAudioFileFromDb } from '../store/db';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { useGoogleSyncStore } from '../sync/useGoogleSyncStore';
-import {
-  isCachedAudioValidForSong,
-  isSuspiciousRemoteAudioSize,
-} from '../sync/audioDriveSync';
+import { isCachedAudioValidForSong } from '../sync/audioDriveSync';
 import {
   buildLocalAudioSourceKey,
   restoreLocalAudioFileForSong,
 } from './localAudioPersistence';
-import {
-  ensureYouTubeMp3Cached,
-  isYouTubeMp3DownloadSupported,
-} from './ytCacheManager';
 
 /** Deduplicate concurrent on-demand Drive downloads per song ID (e.g. double-tapping Play). */
 const inFlightDriveAudioDownloads = new Map<string, Promise<File | null>>();
 
 /**
- * Automatically loads the active song's locally cached audio (local file from IndexedDB/macOS
- * or cached YouTube MP3) in BOTH Visualization Mode and Editor Mode.
- *
- * Google Drive audio download policy:
- * - By default (`autoDownloadDriveAudio === false`), Drive-backed MP3/audio files are NEVER
- *   downloaded just by opening/browsing a chart — they are downloaded lazily ONLY when the user
- *   presses Play (saving mobile data and keeping navigation instant).
- * - If the user enables `autoDownloadDriveAudio` in Settings, Drive audios download automatically
- *   upon opening a song whenever not yet cached offline.
+ * Automatically loads the active song's audio in BOTH Visualization Mode and Editor Mode:
+ * - Local files (`sourceType === 'local'`): IndexedDB / macOS backup / Google Drive lazy download (Web Audio + WSOLA pitch).
+ * - YouTube links with existing offline IndexedDB or Google Drive MP3: uses that MP3 (offline + WSOLA pitch).
+ * - All other YouTube links (new or without local/Drive MP3): loads directly via subtle YouTube IFrame Player API
+ *   (fast low-quality startup, full beat/measure sync, original pitch in Visualization Mode, works on all platforms).
  */
 export function useSongAudioLoader(audioController: CifraAudioController | null): void {
   const songs = useCifraStore((s) => s.songs);
@@ -181,8 +170,8 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
         return;
       }
 
-      // Stop previous song's audio immediately while checking offline cache
-      audioController.unload();
+      // Stop previous song's audio immediately while preserving a warm YouTube iframe across YT->YT switches
+      audioController.pauseForTrackSwitchPreserveYouTube();
       audioController.setMediaNeededHandler(null);
       updateAudioRuntime({
         isPlaying: false,
@@ -191,6 +180,14 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
         ready: false,
         error: null,
       });
+
+      const loadViaYouTubeIframe = (autoPlay: boolean): void => {
+        if (cancelled || useCifraStore.getState().activeSongId !== songId) return;
+        audioController.setMediaNeededHandler(null);
+        audioController.setLoadedSourceKey(ytKey);
+        updateAudioRuntime({ error: null });
+        void audioController.loadYouTube(ytId, autoPlay);
+      };
 
       const tryLoadLocalOfflineCache = async (): Promise<boolean> => {
         const cachedDb = await loadAudioFileFromDb(songId);
@@ -203,7 +200,7 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
               cachedDb.fileName || `yt__${ytId}.mp3`,
             )
           ) {
-            // Evict truncated or stale offline cache so a repaired Drive MP3 is fetched cleanly
+            // Evict truncated or stale offline cache so a repaired Drive MP3 or IFrame loads cleanly
             await deleteAudioFileFromDb(songId);
             return false;
           }
@@ -220,107 +217,59 @@ export function useSongAudioLoader(audioController: CifraAudioController | null)
         return false;
       };
 
-      if (!isYouTubeMp3DownloadSupported()) {
-        const localCachePromise = tryLoadLocalOfflineCache();
+      const localCachePromise = tryLoadLocalOfflineCache();
 
-        // Register Play handler synchronously so tapping Play immediately works without waiting for DB read
-        if (song.audio?.driveAudioFileId) {
-          audioController.setMediaNeededHandler(() => {
-            playRequestedWhileChecking = true;
-            void localCachePromise.then((loadedLocal) => {
-              if (loadedLocal || cancelled || useCifraStore.getState().activeSongId !== songId) {
-                return;
-              }
-              void downloadFromDriveAndLoad(
-                ytKey,
-                true,
-                'Baixando MP3 do Google Drive...',
-              );
-            });
-          });
-        }
-
-        // Mobile (Android/iOS): play offline IndexedDB cache immediately, or download from Drive only on Play (unless auto-download is enabled)
+      // Register synchronous Play handler so tapping Play right after opening a song is never lost
+      const hasDriveMp3 = Boolean(song.audio?.driveAudioFileId);
+      audioController.setMediaNeededHandler(() => {
+        playRequestedWhileChecking = true;
+        if (!hasDriveMp3) return;
         void localCachePromise.then(async (loadedLocal) => {
-          if (loadedLocal || cancelled || useCifraStore.getState().activeSongId !== songId) return;
-
-          if (song.audio?.driveAudioFileId) {
-            if ((autoDownloadDriveAudio || playRequestedWhileChecking) && useGoogleSyncStore.getState().session) {
-              const loadedDrive = await downloadFromDriveAndLoad(
-                ytKey,
-                playRequestedWhileChecking,
-                'Baixando MP3 do Google Drive...',
-              );
-              if (loadedDrive || cancelled || useCifraStore.getState().activeSongId !== songId) {
-                return;
-              }
-            } else {
-              // Wait until user presses Play to download from Drive!
+          if (loadedLocal || cancelled || useCifraStore.getState().activeSongId !== songId) {
+            return;
+          }
+          if (useGoogleSyncStore.getState().session) {
+            const loadedDrive = await downloadFromDriveAndLoad(
+              ytKey,
+              true,
+              'Baixando MP3 do Google Drive...',
+            );
+            if (loadedDrive || cancelled || useCifraStore.getState().activeSongId !== songId) {
               return;
             }
           }
-
-          updateAudioRuntime({
-            error:
-              'MP3 do YouTube ainda não sincronizado. Ative "Sincronizar áudios no Google Drive" nas Configurações no Mac para trazer o MP3 automaticamente, ou vincule um arquivo local.',
-          });
+          // If Drive isn't connected or download fails, play seamlessly via YouTube IFrame API
+          loadViaYouTubeIframe(true);
         });
-        return () => {
-          cancelled = true;
-          audioController.setMediaNeededHandler(null);
-        };
-      }
+      });
 
-      // Desktop/Web: join or start background yt-dlp MP3 cache download, falling back to Drive on demand or if auto-download is enabled
-      void ensureYouTubeMp3Cached(ytId).then(async (res) => {
-        if (cancelled || useCifraStore.getState().activeSongId !== songId) return;
-        if (res.ok && res.audioUrl) {
-          audioController.setMediaNeededHandler(null);
-          audioController.setLoadedSourceKey(ytKey);
-          audioController.loadAudioUrl(res.audioUrl, playRequestedWhileChecking);
-          updateAudioRuntime({ error: null });
-          // If opt-in Drive audio sync is enabled and this YouTube MP3 isn't in Drive yet
-          // (or its Drive copy has a suspicious/truncated size), back it up / repair it in background
-          if (
-            (!song.audio?.driveAudioFileId ||
-              isSuspiciousRemoteAudioSize(
-                song.audio.driveAudioSizeBytes,
-                song.audio.driveAudioFileName,
-              )) &&
-            useSettingsStore.getState().syncAudioWithDrive &&
-            useGoogleSyncStore.getState().session
-          ) {
-            void useGoogleSyncStore.getState().syncAudiosNow({ silent: true });
-          }
-        } else {
-          const loadedLocal = await tryLoadLocalOfflineCache();
-          if (loadedLocal || cancelled || useCifraStore.getState().activeSongId !== songId) return;
-          if (song.audio?.driveAudioFileId) {
-            if ((autoDownloadDriveAudio || playRequestedWhileChecking) && useGoogleSyncStore.getState().session) {
-              const loadedDrive = await downloadFromDriveAndLoad(
-                ytKey,
-                playRequestedWhileChecking,
-                'Baixando MP3 do Google Drive...',
-              );
-              if (loadedDrive || cancelled || useCifraStore.getState().activeSongId !== songId) {
-                return;
-              }
-            } else {
-              audioController.setMediaNeededHandler(() => {
-                void downloadFromDriveAndLoad(
-                  ytKey,
-                  true,
-                  'Baixando MP3 do Google Drive...',
-                );
-              });
+      void localCachePromise.then(async (loadedLocal) => {
+        if (loadedLocal || cancelled || useCifraStore.getState().activeSongId !== songId) return;
+
+        // If this YouTube song already has a backed-up MP3 in Google Drive and user is signed in,
+        // preserve lazy/auto Drive MP3 support (with offline cache & WSOLA pitch shift).
+        if (hasDriveMp3 && useGoogleSyncStore.getState().session) {
+          if (autoDownloadDriveAudio || playRequestedWhileChecking) {
+            const loadedDrive = await downloadFromDriveAndLoad(
+              ytKey,
+              playRequestedWhileChecking,
+              'Baixando MP3 do Google Drive...',
+            );
+            if (loadedDrive || cancelled || useCifraStore.getState().activeSongId !== songId) {
               return;
             }
+            // Drive download failed -> fall back cleanly to YouTube IFrame API
+            loadViaYouTubeIframe(playRequestedWhileChecking);
+            return;
           }
-          updateAudioRuntime({
-            error: res.error ?? 'Não foi possível baixar o MP3 do YouTube.',
-          });
+          // Lazy Drive download enabled: wait until user presses Play!
+          return;
         }
+
+        // Default for all YouTube links without local/Drive MP3: subtle YouTube IFrame Player API
+        loadViaYouTubeIframe(playRequestedWhileChecking);
       });
+
       return () => {
         cancelled = true;
         audioController.setMediaNeededHandler(null);
