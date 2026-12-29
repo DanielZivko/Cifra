@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import { useCifraStore } from '../src/store/useCifraStore';
-import { createDemoLibrary, getMeasureLineBreakState } from '../src/core/model/defaults';
+import { createDemoLibrary, createEmptyMeasure, getMeasureLineBreakState } from '../src/core/model/defaults';
+import { computeSongSystemRows } from '../src/core/render/layoutEngine';
 import {
   isSupportedAudioFile,
   buildLocalAudioSourceKey,
@@ -617,5 +618,109 @@ describe('Ultra-fast writing shortcuts & smart section paste in store', () => {
     useCifraStore.getState().toggleFocusMode(); // Back to Editor Mode
     useCifraStore.getState().selectSong(otherSongId); // Switch songs
     expect(useCifraStore.getState().songs.find((x) => x.id === unsyncedId)!.measures.length).toBe(8);
+  });
+
+  it('navigates ArrowUp/ArrowDown across actual visual system rows (6 bars/line, custom widths, section/line breaks, and sticky column)', () => {
+    const st = useCifraStore.getState();
+    // 1. 6 bars per line produced via measureWidthScale=0.66 while meta.barsPerSystem stays 4!
+    st.addSong('setlist_1', 'Seis Por Linha', 'Bossa Nova'); // 4/4, barsPerSystem=4, 8 measures
+    const songId = useCifraStore.getState().activeSongId;
+    useCifraStore.setState((s) => ({
+      songs: s.songs.map((x) =>
+        x.id === songId
+          ? {
+              ...x,
+              meta: { ...x.meta, barsPerSystem: 4, measureWidthScale: 0.66, breakOnSection: false },
+              measures: Array.from({ length: 18 }, () => createEmptyMeasure({ beats: 4, beatType: 4 })),
+            }
+          : x,
+      ),
+    }));
+
+    const rows6 = computeSongSystemRows(useCifraStore.getState().getActiveSong());
+    expect(rows6.map((r) => r.measureIndices.length)).toEqual([6, 6, 6]);
+
+    // Start at row 0, col 1, beat 3 (slotIndex=2)
+    useCifraStore.getState().setCursor({ measureIndex: 1, slotIndex: 2 });
+    // ArrowUp on first row stays put (does not jump sideways!)
+    useCifraStore.getState().moveCursor('up');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 1, slotIndex: 2 });
+
+    // ArrowDown moves to row 1 col 1 (measure 7, NOT measure 5!), keeping slot 2
+    useCifraStore.getState().moveCursor('down');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 7, slotIndex: 2 });
+
+    // ArrowDown moves to row 2 col 1 (measure 13), keeping slot 2
+    useCifraStore.getState().moveCursor('down');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 13, slotIndex: 2 });
+
+    // ArrowDown on last row stays put (does not jump sideways to measure 17!)
+    useCifraStore.getState().moveCursor('down');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 13, slotIndex: 2 });
+
+    // ArrowUp moves straight back up row-by-row (13 -> 7 -> 1)
+    useCifraStore.getState().moveCursor('up');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 7, slotIndex: 2 });
+    useCifraStore.getState().moveCursor('up');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 1, slotIndex: 2 });
+
+    // Shift+ArrowDown extends selection from measure 1 down to measure 7 (exact visual line!)
+    useCifraStore.getState().moveCursor('down', true);
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 7, slotIndex: 2 });
+    expect(useCifraStore.getState().selection).toEqual({ startMeasure: 1, endMeasure: 7 });
+
+    // 2. Per-measure widthScale=0.66 with barsPerSystem=4 (e.g. iReal / custom widths) -> 6 bars/line
+    useCifraStore.setState((s) => ({
+      songs: s.songs.map((x) =>
+        x.id === songId
+          ? {
+              ...x,
+              meta: { ...x.meta, barsPerSystem: 4, measureWidthScale: 1.0, breakOnSection: false },
+              measures: Array.from({ length: 12 }, () =>
+                createEmptyMeasure({ beats: 4, beatType: 4 }, { widthScale: 0.66 }),
+              ),
+            }
+          : x,
+      ),
+    }));
+    expect(
+      computeSongSystemRows(useCifraStore.getState().getActiveSong()).map((r) => r.measureIndices.length),
+    ).toEqual([6, 6]);
+    useCifraStore.getState().setCursor({ measureIndex: 0, slotIndex: 0 });
+    useCifraStore.getState().moveCursor('down');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 6, slotIndex: 0 });
+    useCifraStore.getState().moveCursor('up');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 0, slotIndex: 0 });
+
+    // 3. Mixed row lengths (O Mar Serenou: Intro 4 bars with lineBreakAfter, Section A 8 bars, Section B 8 bars)
+    useCifraStore.getState().selectSong('song_o_mar_serenou');
+    expect(
+      computeSongSystemRows(useCifraStore.getState().getActiveSong()).map((r) => r.measureIndices.length),
+    ).toEqual([4, 8, 8]);
+
+    // Row 0 bar 0 -> Row 1 bar 4 (NOT bar 8!) -> Row 2 bar 12
+    useCifraStore.getState().setCursor({ measureIndex: 0, slotIndex: 0 });
+    useCifraStore.getState().moveCursor('down');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 4, slotIndex: 0 });
+    useCifraStore.getState().moveCursor('down');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 12, slotIndex: 0 });
+
+    // Sticky horizontal column across a shorter row:
+    // Row 2 col 6 (measure 18) -> Up -> Row 1 col 6 (measure 10) -> Up -> Row 0 rightmost bar (measure 3, beat 1)
+    // -> Down -> restores Row 1 col 6 (measure 10)!
+    useCifraStore.getState().setCursor({ measureIndex: 18, slotIndex: 0 });
+    useCifraStore.getState().moveCursor('up');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 10, slotIndex: 0 });
+    useCifraStore.getState().moveCursor('up');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 3, slotIndex: 0 });
+    useCifraStore.getState().moveCursor('down');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 10, slotIndex: 0 });
+
+    // Moving horizontally resets the sticky anchor so Down uses the new column
+    useCifraStore.getState().moveCursor('up');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 3, slotIndex: 0 });
+    useCifraStore.getState().moveCursor('left'); // measure 2, slot 1
+    useCifraStore.getState().moveCursor('down');
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 6, slotIndex: 1 });
   });
 });

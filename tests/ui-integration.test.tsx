@@ -4862,4 +4862,50 @@ describe('Cifra App UI & KeyEngine integration', () => {
       downloadSpy.mockRestore();
     }
   });
+
+  it('moves the orange cursor box directly between visual lines via ArrowDown/ArrowUp on a 6-bars-per-line sheet even when barsPerSystem is 4', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      st.addSong('setlist_1', 'Navegacao 6 Comp', 'Bossa Nova');
+      const songId = useCifraStore.getState().activeSongId;
+      useCifraStore.setState((s) => ({
+        songs: s.songs.map((x) =>
+          x.id === songId
+            ? {
+                ...x,
+                meta: { ...x.meta, barsPerSystem: 4, measureWidthScale: 0.66, breakOnSection: false },
+                measures: Array.from({ length: 18 }, (_, idx) => ({
+                  ...x.measures[0],
+                  id: `m_nav6_${idx}`,
+                  section: undefined,
+                  lineBreakAfter: undefined,
+                  slots: [1, 2, 3, 4].map((beat) => ({
+                    id: `s_nav6_${idx}_${beat}`,
+                    beat,
+                    rawText: '',
+                  })),
+                })),
+              }
+            : x,
+        ),
+      }));
+      useCifraStore.getState().setCursor({ measureIndex: 2, slotIndex: 0 });
+    });
+
+    // ArrowDown jumps to measure 8 (row 1, col 2), NOT measure 6 (+4)!
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 8, slotIndex: 0 });
+
+    // ArrowDown again jumps to measure 14 (row 2, col 2)
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 14, slotIndex: 0 });
+
+    // ArrowUp jumps back to measure 8, then measure 2
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 8, slotIndex: 0 });
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 2, slotIndex: 0 });
+  });
 });

@@ -105,6 +105,7 @@ import {
 } from '../core/patterns/navTextParser';
 import {
   computeFullPageMeasureCapacity,
+  findVerticalCursorTarget,
   layoutSongScene,
 } from '../core/render/layoutEngine';
 import {
@@ -1050,6 +1051,15 @@ const initialDemo = createDemoLibrary();
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useCifraStore = create<CifraStoreState>((set, get) => {
+  // Sticky horizontal anchor preserved across consecutive ArrowUp/ArrowDown presses
+  // so navigating past shorter/mixed-width rows doesn't drift columns horizontally.
+  let verticalNavAnchor: {
+    songRef: SongDocument;
+    measureIndex: number;
+    slotIndex: number;
+    x: number;
+  } | null = null;
+
   const commitSongChange = (
     updater: (draft: SongDocument) => void,
     options: {
@@ -5236,6 +5246,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     },
 
     setCursor: (pos, extendSelection = false) => {
+      verticalNavAnchor = null;
       const song = get().getActiveSong();
       const mIdx = Math.max(0, Math.min(song.measures.length - 1, pos.measureIndex));
       const m = song.measures[mIdx];
@@ -5295,14 +5306,26 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
             extendSelection,
           );
         }
-      } else if (dir === 'down') {
-        const step = song.meta.barsPerSystem || 4;
-        const target = Math.min(song.measures.length - 1, measureIndex + step);
-        state.setCursor({ measureIndex: target, slotIndex: 0 }, extendSelection);
-      } else if (dir === 'up') {
-        const step = song.meta.barsPerSystem || 4;
-        const target = Math.max(0, measureIndex - step);
-        state.setCursor({ measureIndex: target, slotIndex: 0 }, extendSelection);
+      } else if (dir === 'down' || dir === 'up') {
+        const preferredX =
+          verticalNavAnchor &&
+          verticalNavAnchor.songRef === song &&
+          verticalNavAnchor.measureIndex === measureIndex &&
+          verticalNavAnchor.slotIndex === slotIndex
+            ? verticalNavAnchor.x
+            : null;
+        const target = findVerticalCursorTarget(song, measureIndex, slotIndex, dir, preferredX);
+        if (!target) return;
+        state.setCursor(
+          { measureIndex: target.measureIndex, slotIndex: target.slotIndex },
+          extendSelection,
+        );
+        verticalNavAnchor = {
+          songRef: song,
+          measureIndex: target.measureIndex,
+          slotIndex: target.slotIndex,
+          x: target.anchorX,
+        };
       }
     },
 

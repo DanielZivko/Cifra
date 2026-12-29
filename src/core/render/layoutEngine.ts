@@ -54,12 +54,18 @@ import { isSamePitch, pitchToStaffOffset, resolveOssiaKeySignature } from '../st
 const BLACK = '#111111';
 const MUTED = '#3a3a3a';
 
+const PAGE_MARGIN_LEFT = 24;
+const PAGE_MARGIN_RIGHT = 22;
+const PAGE_CONTENT_WIDTH = PAGE_WIDTH - PAGE_MARGIN_LEFT - PAGE_MARGIN_RIGHT;
+const PAGE_GRID_LEFT = PAGE_MARGIN_LEFT + 16;
+export const STANDARD_GRID_WIDTH = PAGE_CONTENT_WIDTH - 16;
+
 /** Repeat-count ("3x", "4x", etc.) snug anchoring next to the repeat-end (:}) wings */
 const REPEAT_COUNT_RIGHT_INSET = 8.5;
 const REPEAT_COUNT_ABOVE_Y_OFFSET = 1.5;
 const REPEAT_COUNT_BELOW_TOP_GAP = 0.6;
 
-interface SystemRow {
+export interface SystemRow {
   measureIndices: number[];
   widths: number[];
 }
@@ -688,6 +694,107 @@ function groupIntoSystems(song: SongDocument, gridWidth: number): {
   return { rows, nominalBarWidth };
 }
 
+/**
+ * Computes the exact visual system rows rendered on the page (accounting for
+ * `barsPerSystem`, global `measureWidthScale`, per-measure `widthScale`,
+ * `breakOnSection`, `lineBreakAfter`, and `pageBreakAfter`).
+ */
+export function computeSongSystemRows(song: SongDocument): SystemRow[] {
+  return groupIntoSystems(song, STANDARD_GRID_WIDTH).rows;
+}
+
+export interface VerticalCursorTarget {
+  measureIndex: number;
+  slotIndex: number;
+  anchorX: number;
+}
+
+/**
+ * Resolves the target measure and beat slot when navigating vertically (`up` / `down`)
+ * across the actual visual system rows rendered on the page.
+ *
+ * Returns `null` when already on the first row (moving `up`) or last row (moving `down`).
+ */
+export function findVerticalCursorTarget(
+  song: SongDocument,
+  currentMeasureIndex: number,
+  currentSlotIndex: number,
+  dir: 'up' | 'down',
+  preferredX?: number | null,
+): VerticalCursorTarget | null {
+  const rows = computeSongSystemRows(song);
+  if (rows.length === 0) return null;
+
+  let curRowIdx = -1;
+  let curColIdx = -1;
+  for (let r = 0; r < rows.length; r++) {
+    const c = rows[r].measureIndices.indexOf(currentMeasureIndex);
+    if (c !== -1) {
+      curRowIdx = r;
+      curColIdx = c;
+      break;
+    }
+  }
+  if (curRowIdx === -1) return null;
+
+  const targetRowIdx = dir === 'down' ? curRowIdx + 1 : curRowIdx - 1;
+  if (targetRowIdx < 0 || targetRowIdx >= rows.length) return null;
+
+  // Compute current slot's horizontal center within the row (independent of barline padding)
+  const curRow = rows[curRowIdx];
+  let curBarX = 0;
+  for (let c = 0; c < curColIdx; c++) {
+    curBarX += curRow.widths[c];
+  }
+  const curBarW = curRow.widths[curColIdx];
+  const curSlotCount = Math.max(1, song.measures[currentMeasureIndex]?.slots.length ?? 1);
+  const clampedCurSlot = Math.max(0, Math.min(curSlotCount - 1, currentSlotIndex));
+  const computedX = curBarX + ((clampedCurSlot + 0.5) / curSlotCount) * curBarW;
+  const anchorX = preferredX ?? computedX;
+
+  // Find the measure on the target row visually aligned with anchorX
+  const targetRow = rows[targetRowIdx];
+  let destColIdx = targetRow.measureIndices.length - 1;
+  let destBarX = 0;
+  let destBarW = targetRow.widths[destColIdx];
+  let hitWithinRow = false;
+
+  let runX = 0;
+  for (let c = 0; c < targetRow.measureIndices.length; c++) {
+    const w = targetRow.widths[c];
+    const rightX = runX + w;
+    if (anchorX <= rightX + 1e-6) {
+      destColIdx = c;
+      destBarX = runX;
+      destBarW = w;
+      hitWithinRow = true;
+      break;
+    }
+    runX = rightX;
+  }
+
+  const destMeasureIndex = targetRow.measureIndices[destColIdx];
+  const destSlotCount = Math.max(1, song.measures[destMeasureIndex]?.slots.length ?? 1);
+
+  let destSlotIndex: number;
+  if (hitWithinRow && destBarW > 0) {
+    const rel = Math.max(0, Math.min(1, (anchorX - destBarX) / destBarW));
+    destSlotIndex = Math.max(
+      0,
+      Math.min(destSlotCount - 1, Math.floor(rel * destSlotCount - 1e-6)),
+    );
+  } else {
+    // Target row ends to the left of anchorX: land on its rightmost measure keeping beat alignment
+    destSlotIndex = Math.max(0, Math.min(destSlotCount - 1, clampedCurSlot));
+  }
+
+  return {
+    measureIndex: destMeasureIndex,
+    slotIndex: destSlotIndex,
+    anchorX,
+  };
+}
+
 function drawLeftBarline(
   barline: Measure['leftBarline'],
   x: number,
@@ -861,13 +968,13 @@ export function layoutSongScene(
   const ghostFromIdx = options?.ghostFromMeasureIndex;
   const isSingleLineStrip = options?.singleLineStrip === true;
 
-  const marginLeft = 24;
-  const marginRight = 22;
+  const marginLeft = PAGE_MARGIN_LEFT;
+  const marginRight = PAGE_MARGIN_RIGHT;
   const marginTop = 26;
   const marginBottom = 24;
-  const contentWidth = PAGE_WIDTH - marginLeft - marginRight;
-  const gridLeft = marginLeft + 16;
-  const standardGridWidth = contentWidth - 16;
+  const contentWidth = PAGE_CONTENT_WIDTH;
+  const gridLeft = PAGE_GRID_LEFT;
+  const standardGridWidth = STANDARD_GRID_WIDTH;
 
   let rows: SystemRow[];
   let nominalBarWidth: number;
