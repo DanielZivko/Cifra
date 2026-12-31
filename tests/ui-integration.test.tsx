@@ -2854,13 +2854,24 @@ describe('Cifra App UI & KeyEngine integration', () => {
       fireEvent.click(screen.getByTestId('setlist-pin-btn'));
       expect(screen.getByTestId(`setlist-pinned-icon-${domSl.id}`)).toBeTruthy();
 
-      // Reorder active setlist via menu (move duplicate up above its immediate neighbor)
-      const neighborBeforeMove = useCifraStore
+      // Reorder active setlist via menu (Show Domingo was created at top & pinned, so its copy starts at index 0 of active: move down then back up!)
+      const activeBeforeMove = useCifraStore
         .getState()
         .setlists.filter((s) => !s.pinned && !s.archived)
         .sort((a, b) => a.order - b.order);
-      const neighborAboveId =
-        neighborBeforeMove[neighborBeforeMove.findIndex((s) => s.id === dupSl.id) - 1]!.id;
+      expect(activeBeforeMove[0].id).toBe(dupSl.id);
+      const neighborBelowId = activeBeforeMove[1]!.id;
+
+      fireEvent.click(screen.getByTestId(`setlist-menu-btn-${dupSl.id}`));
+      const moveDownBtn = screen.queryByTestId('setlist-move-down-btn');
+      expect(moveDownBtn).toBeTruthy();
+      fireEvent.click(moveDownBtn!);
+      expect(
+        useCifraStore.getState().setlists.find((s) => s.id === dupSl.id)!.order,
+      ).toBeGreaterThan(
+        useCifraStore.getState().setlists.find((s) => s.id === neighborBelowId)!.order,
+      );
+
       fireEvent.click(screen.getByTestId(`setlist-menu-btn-${dupSl.id}`));
       const moveUpBtn = screen.queryByTestId('setlist-move-up-btn');
       expect(moveUpBtn).toBeTruthy();
@@ -2869,7 +2880,7 @@ describe('Cifra App UI & KeyEngine integration', () => {
         .getState()
         .setlists.find((s) => s.id === dupSl.id)!;
       expect(reorderedDup.order).toBeLessThan(
-        useCifraStore.getState().setlists.find((s) => s.id === neighborAboveId)!.order,
+        useCifraStore.getState().setlists.find((s) => s.id === neighborBelowId)!.order,
       );
 
       // Archive duplicate setlist -> moves into collapsible "Arquivadas (1)" section
@@ -4907,5 +4918,52 @@ describe('Cifra App UI & KeyEngine integration', () => {
     expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 8, slotIndex: 0 });
     fireEvent.keyDown(window, { key: 'ArrowUp' });
     expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 2, slotIndex: 0 });
+  });
+
+  it('creates new song with last edited song genre and creates new setlist at the top in active rename mode', () => {
+    render(<App />);
+    act(() => {
+      const st = useCifraStore.getState();
+      if (st.focusMode) st.toggleFocusMode();
+      // Edit a song with genre 'Jazz'
+      st.selectSong('song_rascunho_linear');
+      st.updateMeta({ genre: 'Jazz' });
+      // View a Samba song without editing it
+      st.selectSong('song_o_mar_serenou');
+    });
+
+    // Click "+ Nova Música" in Sidebar -> new song inherits 'Jazz' from the last edited song
+    fireEvent.click(screen.getByTitle('Nova Música'));
+    expect(useCifraStore.getState().getActiveSong().meta.genre).toBe('Jazz');
+
+    // Switch to "Todas as músicas" tab, then click "Nova Setlist"
+    fireEvent.click(screen.getByRole('tab', { name: /Todas as músicas/i }));
+    fireEvent.click(screen.getByTitle('Nova Setlist'));
+
+    // New setlist is at the top of the list (order 0) AND its rename input is immediately mounted & focused!
+    const sortedAfterCreate = [...useCifraStore.getState().setlists].sort(
+      (a, b) => a.order - b.order,
+    );
+    const createdSl = sortedAfterCreate[0];
+    expect(createdSl.order).toBe(0);
+
+    const renameInput = screen.getByLabelText(
+      `Renomear setlist ${createdSl.name}`,
+    ) as HTMLInputElement;
+    expect(renameInput).toBeTruthy();
+    expect(document.activeElement).toBe(renameInput);
+
+    // Confirm it appears first in the rendered DOM active group
+    const activeGroup = screen.getByTestId('setlists-active-group');
+    expect(activeGroup.firstElementChild?.contains(renameInput)).toBe(true);
+
+    // Typing a new name and pressing Enter commits the rename cleanly
+    fireEvent.change(renameInput, { target: { value: 'Show Reveillon' } });
+    fireEvent.keyDown(renameInput, { key: 'Enter' });
+
+    const renamed = useCifraStore.getState().setlists.find((s) => s.id === createdSl.id)!;
+    expect(renamed.name).toBe('Show Reveillon');
+    expect(renamed.order).toBe(0);
+    expect(screen.queryByLabelText(`Renomear setlist ${createdSl.name}`)).toBeNull();
   });
 });

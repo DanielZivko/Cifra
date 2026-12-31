@@ -645,7 +645,7 @@ interface CifraStoreState {
   ) => void;
   reorderSongInSetlist: (setlistId: string, fromIndex: number, toIndex: number) => void;
   switchSetlistEntryVersion: (setlistId: string, currentSongId: string, targetSongId: string) => void;
-  addSetlist: (name?: string) => void;
+  addSetlist: (name?: string) => Setlist;
   duplicateSetlist: (setlistId: string) => Setlist | null;
   renameSetlist: (setlistId: string, name: string) => void;
   moveSetlistOrder: (setlistId: string, direction: 'up' | 'down') => void;
@@ -1060,6 +1060,32 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     x: number;
   } | null = null;
 
+  // Tracks the most recently edited song in this session (reference-checked so test/sync
+  // state resets automatically fall back to scanning `song.updatedAt`).
+  let lastEditedSong: { id: string; songRef: SongDocument } | null = null;
+
+  const resolveDefaultNewSongGenre = (songs: SongDocument[]): string => {
+    if (lastEditedSong) {
+      const live = songs.find((s) => s.id === lastEditedSong!.id);
+      if (live && live === lastEditedSong.songRef) {
+        const g = live.meta.genre?.trim();
+        if (g) return g;
+      }
+    }
+    let bestSong: SongDocument | null = null;
+    let bestUpdatedAt = -1;
+    for (const s of songs) {
+      const g = s.meta.genre?.trim();
+      if (!g) continue;
+      const ts = s.updatedAt ?? 0;
+      if (ts > bestUpdatedAt) {
+        bestUpdatedAt = ts;
+        bestSong = s;
+      }
+    }
+    return bestSong?.meta.genre.trim() || 'Samba';
+  };
+
   const commitSongChange = (
     updater: (draft: SongDocument) => void,
     options: {
@@ -1095,6 +1121,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     const nextSongs = state.songs.map((s) => (s.id === nextSong.id ? nextSong : s));
     const suggestions = computeLiveSuggestions(nextSong);
+    lastEditedSong = { id: nextSong.id, songRef: nextSong };
 
     set({
       songs: nextSongs,
@@ -1124,6 +1151,9 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       return { songs, trimmedSong: null };
     }
     cloned.updatedAt = Date.now();
+    if (lastEditedSong && lastEditedSong.id === cloned.id) {
+      lastEditedSong = { id: cloned.id, songRef: cloned };
+    }
     return {
       songs: songs.map((s) => (s.id === cloned.id ? cloned : s)),
       trimmedSong: cloned,
@@ -1205,6 +1235,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     initLibrary: async () => {
       try {
+        lastEditedSong = null;
         // loadOrSeedLibrary() already returns normalized setlists and ordered songs
         const { setlists: normalizedSetlists, songs } = await loadOrSeedLibrary();
         const savedId = loadLastActiveSongId();
@@ -1235,6 +1266,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
     },
 
     applySyncedLibrary: (incomingSetlists, incomingSongs) => {
+      lastEditedSong = null;
       const state = get();
       const safeSongs =
         incomingSongs.length > 0
@@ -1356,12 +1388,14 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       }
     },
 
-    addSong: (setlistId, title = 'Nova Música', genre = 'Samba') => {
+    addSong: (setlistId, title = 'Nova Música', genre) => {
       const state = get();
       const targetSetlistId =
         setlistId === undefined ? state.activeSetlistId : setlistId;
       const fallbackSlId = targetSetlistId ?? state.setlists[0]?.id ?? 'setlist_1';
-      const song = createNewSong(fallbackSlId, state.songs.length, title, genre);
+      const resolvedGenre = genre?.trim() || resolveDefaultNewSongGenre(state.songs);
+      const song = createNewSong(fallbackSlId, state.songs.length, title, resolvedGenre);
+      lastEditedSong = { id: song.id, songRef: song };
 
       let nextSetlists = state.setlists;
       let updatedSl: Setlist | undefined;
@@ -2098,6 +2132,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       set({
         songs: state.songs.map((s) => (s.id === songId ? updated : s)),
       });
+      lastEditedSong = { id: updated.id, songRef: updated };
       void saveSongToDb(updated);
       get().showToast(
         trimmed
@@ -2454,16 +2489,42 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
 
     addSetlist: (name) => {
       const state = get();
+      const now = Date.now();
       const sl: Setlist = {
         id: genId('setlist'),
         name: name?.trim() || `Setlist ${state.setlists.length + 1}`,
-        order: state.setlists.length,
+        order: 0,
         collapsed: false,
-        updatedAt: Date.now(),
+        updatedAt: now,
         entries: [],
       };
-      set({ setlists: [...state.setlists, sl] });
-      void saveSetlistToDb(sl);
+      const pinned = state.setlists
+        .filter((s) => !s.archived && s.pinned)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      const active = state.setlists
+        .filter((s) => !s.archived && !s.pinned)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      const archived = state.setlists
+        .filter((s) => s.archived)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+
+      const combined = [...pinned, sl, ...active, ...archived];
+      const changed: Setlist[] = [];
+      const nextSetlists = combined.map((item, idx) => {
+        if (item.id === sl.id) {
+          const created = { ...item, order: idx };
+          changed.push(created);
+          return created;
+        }
+        if (item.order === idx) return item;
+        const updated = { ...item, order: idx, updatedAt: now };
+        changed.push(updated);
+        return updated;
+      });
+      const createdSl = nextSetlists.find((item) => item.id === sl.id) ?? sl;
+      set({ setlists: nextSetlists });
+      for (const item of changed) void saveSetlistToDb(item);
+      return createdSl;
     },
 
     duplicateSetlist: (setlistId) => {
@@ -6520,6 +6581,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         ),
         ghostSectionPaste: null,
       });
+      lastEditedSong = { id: previous.id, songRef: previous };
       void saveSongToDb(previous);
     },
 
@@ -6550,6 +6612,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
         ),
         ghostSectionPaste: null,
       });
+      lastEditedSong = { id: nextSnap.id, songRef: nextSnap };
       void saveSongToDb(nextSnap);
     },
 
@@ -6586,6 +6649,7 @@ export const useCifraStore = create<CifraStoreState>((set, get) => {
       set({
         songs: state.songs.map((s) => (s.id === songId ? updatedSong : s)),
       });
+      lastEditedSong = { id: updatedSong.id, songRef: updatedSong };
       void saveSongToDb(updatedSong);
     },
 

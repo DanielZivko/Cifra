@@ -723,4 +723,61 @@ describe('Ultra-fast writing shortcuts & smart section paste in store', () => {
     useCifraStore.getState().moveCursor('down');
     expect(useCifraStore.getState().cursor).toEqual({ measureIndex: 6, slotIndex: 1 });
   });
+
+  it('defaults new song genre to the last edited song genre and inserts new setlists at the top of the list', () => {
+    // 1. Edit "Rascunho Linear" (Bossa Nova), then merely view "O Mar Serenou" (Samba) without editing it
+    useCifraStore.getState().selectSong('song_rascunho_linear');
+    useCifraStore.getState().setSlotText(0, 0, 'Fmaj7', false);
+    useCifraStore.getState().selectSong('song_o_mar_serenou');
+
+    // Creating a new song without explicit genre inherits 'Bossa Nova' (from the last edited song!)
+    useCifraStore.getState().addSong('setlist_1');
+    let created = useCifraStore.getState().getActiveSong();
+    expect(created.meta.genre).toBe('Bossa Nova');
+    expect(created.meta.timeSignature).toEqual({ beats: 4, beatType: 4 });
+    expect(created.meta.barsPerSystem).toBe(4);
+
+    // Changing the active song's genre to 'Valsa' and creating another song inherits 'Valsa' (3/4)
+    useCifraStore.getState().updateMeta({ genre: 'Valsa' });
+    useCifraStore.getState().addSong('setlist_1');
+    created = useCifraStore.getState().getActiveSong();
+    expect(created.meta.genre).toBe('Valsa');
+    expect(created.meta.timeSignature).toEqual({ beats: 3, beatType: 4 });
+
+    // Explicit genre argument still overrides default
+    useCifraStore.getState().addSong('setlist_1', 'Explicit Choro', 'Choro');
+    created = useCifraStore.getState().getActiveSong();
+    expect(created.meta.genre).toBe('Choro');
+    expect(created.meta.timeSignature).toEqual({ beats: 2, beatType: 4 });
+
+    // After fresh session state (no in-memory lastEditedSong ref), falls back to highest updatedAt song
+    const freshDemo = createDemoLibrary();
+    freshDemo.songs[0].updatedAt = 1000; // Samba
+    freshDemo.songs[1].updatedAt = 5000; // Bossa Nova (most recently edited)
+    freshDemo.songs[2].updatedAt = 2000; // MPB
+    useCifraStore.setState({
+      setlists: freshDemo.setlists,
+      songs: freshDemo.songs,
+      activeSongId: freshDemo.songs[0].id,
+    });
+    useCifraStore.getState().addSong('setlist_1');
+    expect(useCifraStore.getState().getActiveSong().meta.genre).toBe('Bossa Nova');
+
+    // 2. addSetlist inserts new setlist at top of active setlists (order 0 when none pinned, or right after pinned)
+    const slNew = useCifraStore.getState().addSetlist('Show Topo');
+    let sorted = [...useCifraStore.getState().setlists].sort((a, b) => a.order - b.order);
+    expect(sorted[0].id).toBe(slNew.id);
+    expect(sorted[0].order).toBe(0);
+    expect(sorted.map((s) => s.order)).toEqual(sorted.map((_, i) => i));
+
+    // Pin the second setlist, then create another new setlist -> placed right after pinned (top of active group)
+    const toPin = sorted[1];
+    useCifraStore.getState().toggleSetlistPinned(toPin.id);
+    const slSecond = useCifraStore.getState().addSetlist('Show Abaixo Fixada');
+    sorted = [...useCifraStore.getState().setlists].sort((a, b) => a.order - b.order);
+    expect(sorted[0].id).toBe(toPin.id);
+    expect(sorted[0].pinned).toBe(true);
+    expect(sorted[1].id).toBe(slSecond.id);
+    expect(sorted[2].id).toBe(slNew.id);
+  });
 });

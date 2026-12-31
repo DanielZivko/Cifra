@@ -566,6 +566,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
 
   useEffect(() => {
     if (editingSetlistId) {
+      renameInputRef.current?.scrollIntoView?.({ block: 'nearest' });
       renameInputRef.current?.focus();
       renameInputRef.current?.select();
     }
@@ -2121,8 +2122,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
         }
       }
 
-      // When searching, hide setlists that have zero matching songs (unless title matched)
-      if (normalizedSetlistQ && entries.length === 0 && !titleMatchesQ) {
+      // When searching, hide setlists that have zero matching songs (unless title matched or being renamed)
+      if (normalizedSetlistQ && entries.length === 0 && !titleMatchesQ && editingSetlistId !== sl.id) {
         return null;
       }
     }
@@ -3390,7 +3391,13 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({ resizable = true })
             title="Nova Setlist"
             onClick={() => {
               if (!isExpanded) setTab('setlists');
-              addSetlist();
+              if (setlistQuery) setSetlistQuery('');
+              if (searchActiveSetlistOnly) setSearchActiveSetlistOnly(false);
+              useSettingsStore.getState().setSidebarScrollTop('setlists', 0, true);
+              latestScrollTopRef.current.setlists = 0;
+              if (setlistsScrollRef.current) setlistsScrollRef.current.scrollTop = 0;
+              const created = addSetlist();
+              startRenameSetlist(created);
             }}
             className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#2a2a2a] text-neutral-300 hover:bg-neutral-600 hover:text-white transition cursor-pointer"
           >
